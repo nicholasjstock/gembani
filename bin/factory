@@ -6,7 +6,8 @@
 #   factory setup    connect this machine: where the server is and its token, the projects'
 #                    source, and Claude Code's connection to it
 #   factory mcp      the local MCP server an agent session is connected to (stdin/stdout)
-#   factory sync     bring this machine's copy of each project's source up to date
+#   factory sync     bring this machine's copy of each project's source up to date now
+#                    (--watch: keep doing so, for a machine with no session open)
 #   factory status   what this machine is connected to and what it has
 #   factory work     run jobs for Factory on this machine (optional; needs Paneyard here)
 #
@@ -116,7 +117,7 @@ module Factory
   # changed is left exactly as it is, and said to be.
   class Source
     NAME = /\A[A-Za-z0-9][A-Za-z0-9._-]*\z/.freeze
-    FRESH_SECONDS = 60
+    FRESH_SECONDS = 300
 
     attr_reader :root
 
@@ -163,11 +164,14 @@ module Factory
       return result.merge("problem" => "the server named no origin") if origin.empty? || origin.start_with?("-")
 
       path = result["path"]
+      FileUtils.mkdir_p(root)
+      lock = File.open(File.join(root, ".#{name}.lock"), File::RDWR | File::CREAT, 0o600)
+      lock.flock(File::LOCK_EX) # one session at a time brings a copy up to date
       if File.directory?(File.join(path, ".git"))
         has = git(path, "remote", "get-url", "origin").strip
         return result.merge("problem" => "#{path} is a clone of #{has}, not of #{origin}") unless addresses(origin).include?(has)
 
-        git(path, "fetch", "--quiet", "--prune", "origin") if force || stale?(path)
+        git(path, "fetch", "--quiet", "--prune", "origin") if force || stale?(path) || behind?(path, project)
       else
         return result.merge("problem" => "#{path} exists and is not a clone") if File.exist?(path)
 
@@ -186,6 +190,8 @@ module Factory
         "fetched_at" => fetched(path))
     rescue Problem => error
       result.merge("problem" => error.message)
+    ensure
+      lock.close if lock
     end
 
     # The machine's own credentials decide how it reaches GitHub: the address the server
@@ -206,6 +212,16 @@ module Factory
         end
       end
       raise Problem, "#{problems.first} This machine's git cannot read #{origin}: sign it in to GitHub (a credential helper, `gh auth login`, or an SSH key)."
+    end
+
+    # The server says where it last knew origin's base to be: a copy that has not got
+    # that commit is behind, however lately it fetched.
+    def behind?(path, project)
+      known = project["base_commit"].to_s
+      return false unless known.match?(/\A[0-9a-f]{40}\z/)
+
+      _, _, status = Open3.capture3("git", "-C", path, "cat-file", "-e", "#{known}^{commit}")
+      !status.success?
     end
 
     def stale?(path)
@@ -254,7 +270,26 @@ module Factory
       @output.sync = true
     end
 
+    # While a session is open its machine's copies follow origin by themselves: looked at
+    # every FOLLOW_SECONDS (the server is asked where each base is; git fetches only when
+    # a copy is behind or has not fetched for a while).
+    FOLLOW_SECONDS = 30
+
+    def follow
+      Thread.new do
+        loop do
+          begin
+            @source.sync if @settings.connected?
+          rescue StandardError
+            nil # the next look tries again; the source tool says what is wrong when asked
+          end
+          sleep((ENV["FACTORY_FOLLOW_SECONDS"] || FOLLOW_SECONDS).to_f)
+        end
+      end
+    end
+
     def run
+      follow
       while (line = @input.gets)
         line = line.strip
         next if line.empty?
@@ -328,7 +363,7 @@ module Factory
       case @arguments.first
       when "mcp" then Mcp.new(@settings).run
       when "setup" then setup
-      when "sync" then report(true)
+      when "sync" then @arguments.include?("--watch") ? watch : report(true)
       when "status" then report(false)
       when "work" then work
       else
@@ -375,6 +410,26 @@ module Factory
       list.each do |project|
         state = project["problem"] ? "PROBLEM: #{project['problem']}" : "#{project['base_branch']} at #{project['commit'].to_s[0, 12]}"
         @out.puts "  #{project['project']}: #{project['path']} (#{state})#{" #{project['note']}" if project['note']}"
+      end
+    end
+
+    def watch
+      raise Problem, "This machine is not connected to Factory: run `factory setup`." unless @settings.connected?
+
+      source = Source.new(Server.new(@settings))
+      at = {}
+      loop do
+        begin
+          source.sync.first.each do |project|
+            now = project["problem"] || project["commit"]
+            @out.puts "#{Time.now.strftime('%H:%M:%S')} #{project['project']}: #{project['problem'] ? "PROBLEM: #{now}" : "#{project['base_branch']} at #{now.to_s[0, 12]}"}" if at[project["project"]] != now
+            at[project["project"]] = now
+          end
+        rescue Problem => error
+          @out.puts "#{Time.now.strftime('%H:%M:%S')} #{error.message}"
+        end
+        @out.flush
+        sleep((ENV["FACTORY_FOLLOW_SECONDS"] || Mcp::FOLLOW_SECONDS).to_f)
       end
     end
 

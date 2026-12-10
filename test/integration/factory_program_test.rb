@@ -34,7 +34,7 @@ class FactoryProgramTest < ActionDispatch::IntegrationTest
     assert_equal [ "sim", File.join(@source, "sim"), @first ], project.values_at("project", "path", "commit")
     assert_equal "one", File.read(File.join(@source, "sim", "README.md"))
     assert_empty `git -C #{project["path"]} branch --format='%(refname)'`.lines.grep(/refs\/heads/), "no local branch to fall behind"
-    assert_equal [ "POST /mcp", "GET /machine/repositories" ], @seen.map(&:first), "the source call itself never went to the server's MCP"
+    assert_equal [ "POST /mcp" ], @seen.map(&:first) - [ "GET /machine/repositories" ], "the source call itself never went to the server's MCP"
     assert_equal [ "Bearer fm_good" ], @seen.map(&:last).uniq
 
     refused = mcp({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "source", arguments: { project: "other" } } }).sole
@@ -71,6 +71,18 @@ class FactoryProgramTest < ActionDispatch::IntegrationTest
     assert_match "PROBLEM: git clone failed: fatal: no This machine's git cannot read https://github.com/nobody-at-all/no-such-repository.git: sign it in", said
     tried = File.readlines(File.join(@sandbox, "git.log")).grep(/clone/).map { |line| line.split[-2] }
     assert_equal [ "https://github.com/nobody-at-all/no-such-repository.git", "git@github.com:nobody-at-all/no-such-repository.git" ], tried
+  end
+
+  test "while a session is open its copy follows origin by itself, as soon as the server knows the base moved" do
+    assert_match "main at #{@first[0, 12]}", factory("sync")
+    second = commit("README.md" => "two")
+    @projects.first[:base_commit] = second
+    Open3.popen2(@environment.merge("FACTORY_FOLLOW_SECONDS" => "0.2"), "ruby", program, "mcp") do |input, _, _|
+      40.times { break if File.read(File.join(@source, "sim", "README.md")) == "two"; sleep 0.1 }
+      input.close
+    end
+    assert_equal "two", File.read(File.join(@source, "sim", "README.md")), "nobody asked: it had fetched a moment before, and followed anyway"
+    assert_not_includes @seen.map(&:first), "POST /mcp"
   end
 
   test "setup saves where the server is and the token for the owner alone, fetches the source, and never shows the token" do
