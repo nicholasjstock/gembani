@@ -14,9 +14,11 @@ class LocalMcpTest < ActiveSupport::TestCase
         head = +""
         head << client.gets until head.end_with?("\r\n\r\n")
         body = client.read(head[/Content-Length: (\d+)/i, 1].to_i)
-        @seen << [ head[/Authorization: (.*)\r/, 1], body ]
-        message = JSON.parse(body)
-        status, answer = if head.exclude?("Bearer fm_good") then [ "401 Unauthorized", "" ]
+        posted = head.start_with?("POST /mcp ")
+        @seen << [ head[/Authorization: (.*)\r/, 1], body ] if posted
+        message = posted ? JSON.parse(body) : {}
+        status, answer = if !posted then [ "404 Not Found", "" ] # its look at the projects, by itself
+        elsif head.exclude?("Bearer fm_good") then [ "401 Unauthorized", "" ]
         elsif message["id"] then [ "200 OK", JSON.generate({ jsonrpc: "2.0", id: message["id"], result: { echoed: message["method"] } }) ]
         else [ "202 Accepted", "" ]
         end
