@@ -14,7 +14,8 @@
 #   FACTORY_URL, FACTORY_TOKEN     or     ~/.config/factory/machine.env
 #   FACTORY_ENV                    another file to read them from
 #
-# Plain Ruby, no Rails: it starts at once and needs only the standard library.
+# Plain Ruby, no Rails: it starts at once, needs only the standard library, and
+# runs on the Ruby a Mac ships with (2.6), so it can be copied to a machine as one file.
 require "json"
 require "net/http"
 require "uri"
@@ -31,7 +32,7 @@ url = ENV["FACTORY_URL"].to_s.empty? ? settings["FACTORY_URL"].to_s : ENV["FACTO
 token = ENV["FACTORY_TOKEN"].to_s.empty? ? settings["FACTORY_TOKEN"].to_s : ENV["FACTORY_TOKEN"]
 
 $stdout.sync = true
-answer = ->(id, message) { $stdout.puts(JSON.generate({ jsonrpc: "2.0", id:, error: { code: -32000, message: } })) }
+answer = ->(id, message) { $stdout.puts(JSON.generate({ "jsonrpc" => "2.0", "id" => id, "error" => { "code" => -32000, "message" => message } })) }
 
 while (line = $stdin.gets)
   line = line.strip
