@@ -1,66 +1,7 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# The local MCP server of this machine: what an agent session (Claude Code,
-# Codex) on it is connected to. It speaks MCP over stdin and stdout and passes
-# each message on to the Factory server with this machine's token, so the
-# session holds no token of its own, and the work it starts is this machine's
-# and its person's.
-#
-#   claude mcp add --scope user factory -- /path/to/lab/bin/factory-mcp
-#
-# Where the server is and the token come from the environment, else from the
-# machine's own file (the one bin/machine uses):
-#   FACTORY_URL, FACTORY_TOKEN     or     ~/.config/factory/machine.env
-#   FACTORY_ENV                    another file to read them from
-#
-# Plain Ruby, no Rails: it starts at once, needs only the standard library, and
-# runs on the Ruby a Mac ships with (2.6), so it can be copied to a machine as one file.
-require "json"
-require "net/http"
-require "uri"
-
-settings = {}
-file = File.expand_path(ENV["FACTORY_ENV"].to_s.empty? ? "~/.config/factory/machine.env" : ENV["FACTORY_ENV"])
-if File.file?(file)
-  File.foreach(file) do |line|
-    name, value = line.strip.sub(/\Aexport\s+/, "").split("=", 2)
-    settings[name] = value.to_s.gsub(/\A["']|["']\z/, "") if name.to_s.match?(/\A[A-Z_]+\z/) && value
-  end
-end
-url = ENV["FACTORY_URL"].to_s.empty? ? settings["FACTORY_URL"].to_s : ENV["FACTORY_URL"]
-token = ENV["FACTORY_TOKEN"].to_s.empty? ? settings["FACTORY_TOKEN"].to_s : ENV["FACTORY_TOKEN"]
-
-$stdout.sync = true
-answer = ->(id, message) { $stdout.puts(JSON.generate({ "jsonrpc" => "2.0", "id" => id, "error" => { "code" => -32000, "message" => message } })) }
-
-while (line = $stdin.gets)
-  line = line.strip
-  next if line.empty?
-
-  id = begin
-    JSON.parse(line)["id"]
-  rescue JSON::ParserError, TypeError, NoMethodError
-    next
-  end
-  if url.empty? || token.empty?
-    answer.call(id, "This machine is not connected to Factory: set FACTORY_URL and FACTORY_TOKEN in #{file}.") if id
-    next
-  end
-
-  begin
-    uri = URI("#{url.chomp('/')}/mcp")
-    request = Net::HTTP::Post.new(uri, "Content-Type" => "application/json", "Accept" => "application/json", "Authorization" => "Bearer #{token}")
-    request.body = line
-    response = Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", open_timeout: 10, read_timeout: 300) { |http| http.request(request) }
-    next unless id # a notification: nothing to say back
-
-    case response.code.to_i
-    when 200 then $stdout.puts(response.body.to_s.strip)
-    when 401 then answer.call(id, "Factory refused this machine's token. Is it registered, and does it belong to someone signed in?")
-    else answer.call(id, "Factory answered #{response.code}.")
-    end
-  rescue SystemCallError, SocketError, Timeout::Error, IOError, OpenSSL::SSL::SSLError => error
-    answer.call(id, "Factory could not be reached at #{url}: #{error.message}") if id
-  end
-end
+# The older name of `factory mcp` (bin/factory), kept for the sessions already set up with it.
+$PROGRAM_NAME = File.expand_path("factory", __dir__)
+ARGV.unshift("mcp")
+load $PROGRAM_NAME

@@ -1,0 +1,407 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# factory: the one program a machine needs to work with Factory.
+#
+#   factory setup    connect this machine: where the server is and its token, the projects'
+#                    source, and Claude Code's connection to it
+#   factory mcp      the local MCP server an agent session is connected to (stdin/stdout)
+#   factory sync     bring this machine's copy of each project's source up to date
+#   factory status   what this machine is connected to and what it has
+#   factory work     run jobs for Factory on this machine (optional; needs Paneyard here)
+#
+# Every machine keeps its own copy of each project's source, cloned from GitHub with the
+# machine's own git credentials and kept at GitHub's base branch: an agent session reads
+# real files, and the server never hands out code. `factory mcp` passes each MCP message on
+# to the server with this machine's token, which the session never holds, and adds one
+# tool of its own, `source`, answered here from those copies.
+#
+# Where the server is and the token: FACTORY_URL, FACTORY_TOKEN, else the machine's file,
+# ~/.config/factory/machine.env (FACTORY_ENV names another). The source is kept under
+# ~/.local/share/factory/source (FACTORY_SOURCE names another).
+#
+# Plain Ruby, standard library only, and it runs on the Ruby a Mac ships with (2.6): it
+# can be copied to a machine as this one file.
+require "json"
+require "net/http"
+require "uri"
+require "open3"
+require "fileutils"
+require "rbconfig"
+require "time"
+
+module Factory
+  class Problem < StandardError; end
+
+  # Where the server is and this machine's token. The token is never printed.
+  class Settings
+    attr_reader :file, :url, :token
+
+    def initialize
+      @file = File.expand_path(ENV["FACTORY_ENV"].to_s.empty? ? "~/.config/factory/machine.env" : ENV["FACTORY_ENV"])
+      saved = read
+      @url = (ENV["FACTORY_URL"].to_s.empty? ? saved["FACTORY_URL"].to_s : ENV["FACTORY_URL"]).chomp("/")
+      @token = ENV["FACTORY_TOKEN"].to_s.empty? ? saved["FACTORY_TOKEN"].to_s : ENV["FACTORY_TOKEN"]
+    end
+
+    def connected?
+      !url.empty? && !token.empty?
+    end
+
+    def read
+      saved = {}
+      return saved unless File.file?(file)
+
+      File.foreach(file) do |line|
+        name, value = line.strip.sub(/\Aexport\s+/, "").split("=", 2)
+        saved[name] = value.to_s.gsub(/\A["']|["']\z/, "") if name.to_s.match?(/\A[A-Z_]+\z/) && value
+      end
+      saved
+    end
+
+    # Keeps whatever else the file holds; readable by its owner only.
+    def write(url, token)
+      saved = read.merge("FACTORY_URL" => url, "FACTORY_TOKEN" => token)
+      FileUtils.mkdir_p(File.dirname(file))
+      File.open(file, File::WRONLY | File::CREAT | File::TRUNC, 0o600) { |out| saved.each { |name, value| out.puts("#{name}=#{value}") } }
+      File.chmod(0o600, file)
+      @url = url
+      @token = token
+    end
+  end
+
+  # The server, as this machine reaches it. The machine always calls out.
+  class Server
+    class Refused < Problem; end
+    class Unreachable < Problem; end
+
+    def initialize(settings)
+      @settings = settings
+    end
+
+    def get(path)
+      answer = send_request(Net::HTTP::Get.new(URI("#{@settings.url}#{path}"), headers), 30)
+      code = answer.code.to_i
+      raise Refused, "Factory refused this machine's token. Is it registered, and does it belong to someone signed in?" if code == 401
+      raise Unreachable, "Factory answered #{answer.code}." unless code == 200
+
+      JSON.parse(answer.body)
+    rescue JSON::ParserError
+      raise Unreachable, "Factory's answer could not be read."
+    end
+
+    # One MCP message, passed on as it is.
+    def mcp(line)
+      request = Net::HTTP::Post.new(URI("#{@settings.url}/mcp"), headers.merge("Content-Type" => "application/json", "Accept" => "application/json"))
+      request.body = line
+      send_request(request, 300)
+    end
+
+    private
+
+    def headers
+      { "Authorization" => "Bearer #{@settings.token}" }
+    end
+
+    def send_request(request, wait)
+      uri = request.uri
+      Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", open_timeout: 10, read_timeout: wait) { |http| http.request(request) }
+    rescue SystemCallError, SocketError, Timeout::Error, IOError, OpenSSL::SSL::SSLError => error
+      raise Unreachable, "Factory could not be reached at #{@settings.url}: #{error.message}"
+    end
+  end
+
+  # This machine's copy of each project's source: a clone of its origin with the base
+  # branch as GitHub has it checked out (no local branch), for reading. A copy somebody
+  # changed is left exactly as it is, and said to be.
+  class Source
+    NAME = /\A[A-Za-z0-9][A-Za-z0-9._-]*\z/.freeze
+    FRESH_SECONDS = 60
+
+    attr_reader :root
+
+    def initialize(server)
+      @server = server
+      @root = File.expand_path(ENV["FACTORY_SOURCE"].to_s.empty? ? "~/.local/share/factory/source" : ENV["FACTORY_SOURCE"])
+    end
+
+    # The projects this machine's person works on, as the server says; when it cannot be
+    # asked, as it last said.
+    def projects
+      list = @server.get("/machine/repositories").fetch("repositories")
+      FileUtils.mkdir_p(root)
+      File.write(remembered, JSON.generate(list))
+      [ list, nil ]
+    rescue Problem, KeyError => error
+      raise unless File.file?(remembered)
+
+      [ JSON.parse(File.read(remembered)), "#{error.message} These are the projects it last named." ]
+    end
+
+    # Each wanted project (or the one named), brought up to date: { "project", "path",
+    # "base_branch", "commit", "fetched_at", "note", "problem" }.
+    def sync(only = nil, force: false)
+      list, note = projects
+      list = list.select { |project| project["name"] == only } if only
+      raise Problem, "No project #{only} here: #{projects.first.map { |project| project['name'] }.join(', ')}" if only && list.empty?
+
+      [ list.map { |project| sync_one(project, force) }, note ]
+    end
+
+    private
+
+    def remembered
+      File.join(root, "projects.json")
+    end
+
+    def sync_one(project, force)
+      name = project["name"].to_s
+      base = project["base_branch"].to_s
+      origin = project["origin"].to_s
+      result = { "project" => name, "path" => File.join(root, name), "base_branch" => base }
+      return result.merge("problem" => "not a name this machine will make a directory for") unless name.match?(NAME) && base.match?(/\A[\w.\/-]+\z/) && !base.start_with?("-")
+      return result.merge("problem" => "the server named no origin") if origin.empty? || origin.start_with?("-")
+
+      path = result["path"]
+      if File.directory?(File.join(path, ".git"))
+        has = git(path, "remote", "get-url", "origin").strip
+        return result.merge("problem" => "#{path} is a clone of #{has}, not of #{origin}") unless has == origin
+
+        git(path, "fetch", "--quiet", "--prune", "origin") if force || stale?(path)
+      else
+        return result.merge("problem" => "#{path} exists and is not a clone") if File.exist?(path)
+
+        FileUtils.mkdir_p(root)
+        git(root, "clone", "--quiet", "--no-checkout", origin, path)
+        cloned = true
+      end
+      if cloned || git(path, "status", "--porcelain").strip.empty?
+        git(path, "checkout", "--quiet", "--detach", "origin/#{base}")
+        # A new clone's own branch would only fall behind origin's: it keeps none.
+        git(path, "update-ref", "-d", "refs/heads/#{git(path, 'rev-parse', '--abbrev-ref', 'origin/HEAD').strip.sub(%r{\Aorigin/}, '')}") if cloned
+      else
+        result["note"] = "It has changes somebody made here, so it was left as it is: it may not be at origin's #{base}."
+      end
+      result.merge("commit" => git(path, "rev-parse", "HEAD").strip, "origin_base" => git(path, "rev-parse", "origin/#{base}").strip,
+        "fetched_at" => fetched(path))
+    rescue Problem => error
+      result.merge("problem" => error.message)
+    end
+
+    def stale?(path)
+      at = fetched_time(path)
+      at.nil? || Time.now - at > FRESH_SECONDS
+    end
+
+    def fetched_time(path)
+      [ "FETCH_HEAD", "HEAD" ].map { |file| File.join(path, ".git", file) }.select { |file| File.exist?(file) }.map { |file| File.mtime(file) }.first
+    end
+
+    def fetched(path)
+      at = fetched_time(path)
+      at && at.utc.iso8601
+    end
+
+    def git(directory, *arguments)
+      out, err, status = Open3.capture3({ "GIT_TERMINAL_PROMPT" => "0" }, "git", "-C", directory, *arguments)
+      raise Problem, "git #{arguments.first} failed: #{err.strip.lines.last.to_s.strip}" unless status.success?
+
+      out
+    rescue SystemCallError => error
+      raise Problem, "git could not be run: #{error.message}"
+    end
+  end
+
+  # The local MCP server: every message goes to the server with the machine's token,
+  # except the one tool answered here.
+  class Mcp
+    TOOL = {
+      "name" => "source",
+      "description" => "Where a project's source code is ON THIS MACHINE, brought up to date first: read it with your own file " \
+        "tools (read, grep, git log). Each project is this machine's own clone of its GitHub repository, at origin's base branch; " \
+        "every branch is fetched too, so a PR's change reads as `git -C <path> diff origin/<base>...origin/<its branch>` (get kind pr " \
+        "gives the branch). It is for reading: change nothing in it, work goes through start_workflow. Free, and answered by this " \
+        "machine alone: the server is asked only which projects there are. project: one project; without it, all of them.",
+      "inputSchema" => { "type" => "object", "properties" => { "project" => { "type" => "string", "description" => "A project's name, as get (kind projects) lists them." } } }
+    }.freeze
+
+    def initialize(settings, input: $stdin, output: $stdout)
+      @settings = settings
+      @server = Server.new(settings)
+      @source = Source.new(@server)
+      @input = input
+      @output = output
+      @output.sync = true
+    end
+
+    def run
+      while (line = @input.gets)
+        line = line.strip
+        next if line.empty?
+
+        message = begin
+          JSON.parse(line)
+        rescue JSON::ParserError
+          next
+        end
+        next unless message.is_a?(Hash)
+
+        handle(line, message)
+      end
+    end
+
+    private
+
+    def handle(line, message)
+      id = message["id"]
+      return say(id, source(message.dig("params", "arguments") || {})) if message["method"] == "tools/call" && message.dig("params", "name") == TOOL["name"] && id
+      return refuse(id, "This machine is not connected to Factory: run `factory setup` (or set FACTORY_URL and FACTORY_TOKEN in #{@settings.file}).") unless @settings.connected?
+
+      response = @server.mcp(line)
+      return unless id # a notification: nothing to say back
+
+      case response.code.to_i
+      when 200 then @output.puts(message["method"] == "tools/list" ? with_tool(response.body.to_s.strip) : response.body.to_s.strip)
+      when 401 then refuse(id, "Factory refused this machine's token. Is it registered, and does it belong to someone signed in?")
+      else refuse(id, "Factory answered #{response.code}.")
+      end
+    rescue Problem => error
+      refuse(id, error.message)
+    end
+
+    def with_tool(body)
+      answer = JSON.parse(body)
+      answer["result"]["tools"] = answer["result"]["tools"] + [ TOOL ] if answer.dig("result", "tools").is_a?(Array)
+      JSON.generate(answer)
+    rescue JSON::ParserError
+      body
+    end
+
+    def source(arguments)
+      project = arguments["project"].to_s.strip
+      list, note = @source.sync(project.empty? ? nil : project)
+      result = { "projects" => list }
+      result["note"] = note if note
+      { "content" => [ { "type" => "text", "text" => JSON.generate(result) } ], "structuredContent" => result, "isError" => false }
+    rescue Problem => error
+      { "content" => [ { "type" => "text", "text" => error.message } ], "isError" => true }
+    end
+
+    def say(id, result)
+      @output.puts(JSON.generate({ "jsonrpc" => "2.0", "id" => id, "result" => result }))
+    end
+
+    def refuse(id, text)
+      @output.puts(JSON.generate({ "jsonrpc" => "2.0", "id" => id, "error" => { "code" => -32_000, "message" => text } })) if id
+    end
+  end
+
+  # The commands a person types.
+  class Cli
+    def initialize(arguments, out: $stdout)
+      @arguments = arguments
+      @out = out
+      @settings = Settings.new
+    end
+
+    def run
+      case @arguments.first
+      when "mcp" then Mcp.new(@settings).run
+      when "setup" then setup
+      when "sync" then report(true)
+      when "status" then report(false)
+      when "work" then work
+      else
+        @out.puts File.read(__FILE__)[/^# factory: .*?(?=^# Every machine)/m].gsub(/^# ?/, "")
+        exit(@arguments.empty? || %w[help -h --help].include?(@arguments.first) ? 0 : 2)
+      end
+    rescue Problem => error
+      warn "factory: #{error.message}"
+      exit 1
+    end
+
+    private
+
+    def option(name)
+      at = @arguments.index(name)
+      at && @arguments[at + 1]
+    end
+
+    # Asks only for what it was not given. The token is read without showing it, or
+    # from FACTORY_TOKEN, never from an argument (arguments show in a process list).
+    def setup
+      url = option("--url") || ask("Where is Factory? (e.g. https://factory.example.com)", @settings.url)
+      token = ENV["FACTORY_TOKEN"].to_s
+      token = ask_secret("This machine's token (the operator's `machine:register` printed it)") if token.empty? && (@settings.token.empty? || @arguments.include?("--new-token"))
+      token = @settings.token if token.empty?
+      raise Problem, "Setup needs where Factory is and this machine's token." if url.to_s.strip.empty? || token.empty?
+
+      @settings.write(url.strip.chomp("/"), token.strip)
+      machine = Server.new(@settings).get("/machine/repositories")
+      @out.puts "Connected to #{@settings.url} as #{machine['machine']}. Saved in #{@settings.file} (yours alone to read)."
+      report(true)
+      connect_claude unless @arguments.include?("--no-claude")
+      @out.puts "This machine can direct work now. To also run jobs here it needs Paneyard and a signed-in agent CLI: `factory work`."
+    end
+
+    def report(sync)
+      raise Problem, "This machine is not connected to Factory: run `factory setup`." unless @settings.connected?
+
+      source = Source.new(Server.new(@settings))
+      list, note = source.sync(nil, force: sync)
+      @out.puts "Factory: #{@settings.url}" unless sync
+      @out.puts note if note
+      @out.puts "No projects yet: the server names those your GitHub account can write to." if list.empty?
+      list.each do |project|
+        state = project["problem"] ? "PROBLEM: #{project['problem']}" : "#{project['base_branch']} at #{project['commit'].to_s[0, 12]}"
+        @out.puts "  #{project['project']}: #{project['path']} (#{state})#{" #{project['note']}" if project['note']}"
+      end
+    end
+
+    def connect_claude
+      command = [ RbConfig.ruby, File.expand_path(__FILE__), "mcp" ]
+      unless on_path?("claude")
+        @out.puts "Claude Code is not on this PATH. Where it is, run: claude mcp add --scope user factory -- #{command.join(' ')}"
+        return
+      end
+      _, status = Open3.capture2e("claude", "mcp", "get", "factory")
+      Open3.capture2e("claude", "mcp", "remove", "--scope", "user", "factory") if status.success?
+      said, status = Open3.capture2e("claude", "mcp", "add", "--scope", "user", "factory", "--", *command)
+      @out.puts status.success? ? "Claude Code is connected: new sessions have Factory's tools." : "Claude Code could not be connected: #{said.strip.lines.last}"
+    end
+
+    # The part that runs jobs still needs Lab's own code beside it.
+    def work
+      raise Problem, "This machine is not connected to Factory: run `factory setup`." unless @settings.connected?
+
+      machine = File.expand_path("machine", ENV["FACTORY_LAB"].to_s.empty? ? __dir__ : File.join(ENV["FACTORY_LAB"], "bin"))
+      raise Problem, "Running jobs still needs a checkout of Lab on this machine (FACTORY_LAB=/path/to/lab): it is not yet part of this one file." unless File.file?(machine)
+
+      exec({ "FACTORY_URL" => @settings.url, "FACTORY_TOKEN" => @settings.token }, machine)
+    end
+
+    def on_path?(program)
+      ENV["PATH"].to_s.split(File::PATH_SEPARATOR).any? { |directory| File.executable?(File.join(directory, program)) }
+    end
+
+    def ask(question, default)
+      $stderr.print(default.to_s.empty? ? "#{question}: " : "#{question} [#{default}]: ")
+      said = $stdin.gets.to_s.strip
+      said.empty? ? default : said
+    end
+
+    def ask_secret(question)
+      $stderr.print("#{question}: ")
+      said = begin
+        require "io/console"
+        $stdin.tty? ? $stdin.noecho(&:gets) : $stdin.gets
+      rescue LoadError
+        $stdin.gets
+      end
+      $stderr.puts
+      said.to_s.strip
+    end
+  end
+end
+
+Factory::Cli.new(ARGV).run if $PROGRAM_NAME == __FILE__
