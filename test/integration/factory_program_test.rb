@@ -61,6 +61,18 @@ class FactoryProgramTest < ActionDispatch::IntegrationTest
     assert_match "could not be reached", away.dig("result", "structuredContent", "note")
   end
 
+  test "a machine that cannot read a GitHub address over HTTPS is tried over SSH, and told plainly when neither works" do
+    @projects = [ { name: "sim", origin: "https://github.com/nobody-at-all/no-such-repository.git", base_branch: "main", branches: [] } ]
+    fake = File.join(@sandbox, "bin")
+    FileUtils.mkdir_p(fake)
+    File.write(File.join(fake, "git"), "#!/bin/sh\necho \"$*\" >> #{@sandbox}/git.log\necho 'fatal: no' >&2\nexit 128\n")
+    File.chmod(0o755, File.join(fake, "git"))
+    said, = Open3.capture2e(@environment.merge("PATH" => "#{fake}:#{ENV['PATH']}"), "ruby", program, "sync")
+    assert_match "PROBLEM: git clone failed: fatal: no This machine's git cannot read https://github.com/nobody-at-all/no-such-repository.git: sign it in", said
+    tried = File.readlines(File.join(@sandbox, "git.log")).grep(/clone/).map { |line| line.split[-2] }
+    assert_equal [ "https://github.com/nobody-at-all/no-such-repository.git", "git@github.com:nobody-at-all/no-such-repository.git" ], tried
+  end
+
   test "setup saves where the server is and the token for the owner alone, fetches the source, and never shows the token" do
     FileUtils.rm_f(@file)
     said, status = Open3.capture2e(@environment.merge("FACTORY_TOKEN" => "fm_good"), "ruby", program, "setup", "--url", "http://127.0.0.1:#{@server.addr[1]}/", "--no-claude")

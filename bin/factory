@@ -165,14 +165,14 @@ module Factory
       path = result["path"]
       if File.directory?(File.join(path, ".git"))
         has = git(path, "remote", "get-url", "origin").strip
-        return result.merge("problem" => "#{path} is a clone of #{has}, not of #{origin}") unless has == origin
+        return result.merge("problem" => "#{path} is a clone of #{has}, not of #{origin}") unless addresses(origin).include?(has)
 
         git(path, "fetch", "--quiet", "--prune", "origin") if force || stale?(path)
       else
         return result.merge("problem" => "#{path} exists and is not a clone") if File.exist?(path)
 
         FileUtils.mkdir_p(root)
-        git(root, "clone", "--quiet", "--no-checkout", origin, path)
+        clone(origin, path)
         cloned = true
       end
       if cloned || git(path, "status", "--porcelain").strip.empty?
@@ -186,6 +186,26 @@ module Factory
         "fetched_at" => fetched(path))
     rescue Problem => error
       result.merge("problem" => error.message)
+    end
+
+    # The machine's own credentials decide how it reaches GitHub: the address the server
+    # named, else the same repository over SSH, for a machine set up with a key only.
+    def addresses(origin)
+      ssh = origin[%r{\Ahttps://github\.com/([^/]+/[^/]+?)(\.git)?/?\z}, 1]
+      ssh ? [ origin, "git@github.com:#{ssh}.git" ] : [ origin ]
+    end
+
+    def clone(origin, path)
+      problems = []
+      addresses(origin).each do |address|
+        begin
+          return git(root, "clone", "--quiet", "--no-checkout", address, path)
+        rescue Problem => error
+          problems << error.message
+          FileUtils.rm_rf(path) if File.directory?(path) && path.start_with?(File.join(root, ""))
+        end
+      end
+      raise Problem, "#{problems.first} This machine's git cannot read #{origin}: sign it in to GitHub (a credential helper, `gh auth login`, or an SSH key)."
     end
 
     def stale?(path)
@@ -203,7 +223,7 @@ module Factory
     end
 
     def git(directory, *arguments)
-      out, err, status = Open3.capture3({ "GIT_TERMINAL_PROMPT" => "0" }, "git", "-C", directory, *arguments)
+      out, err, status = Open3.capture3({ "GIT_TERMINAL_PROMPT" => "0", "GIT_SSH_COMMAND" => "ssh -o BatchMode=yes -o ConnectTimeout=10" }, "git", "-C", directory, *arguments)
       raise Problem, "git #{arguments.first} failed: #{err.strip.lines.last.to_s.strip}" unless status.success?
 
       out
