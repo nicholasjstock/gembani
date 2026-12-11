@@ -9,7 +9,9 @@
 # machine's own git credentials and kept at GitHub's base branch: an agent session reads
 # real files, and the server never hands out code. `mcp` passes each MCP message on
 # to the server with this machine's token, which the session never holds, and adds one
-# tool of its own, `source`, answered here from those copies.
+# tool of its own, `source`, answered here from those copies. `preview` serves a PR or branch
+# here, for this machine's person, from the project's factory.yml `services:` (Preview, below),
+# and its MCP tools are answered here too.
 #
 # Where the server is and the token: FACTORY_URL, FACTORY_TOKEN, else the machine's file,
 # ~/.config/factory/machine.env (FACTORY_ENV names another). `login` puts them there: the
@@ -32,7 +34,7 @@ module Factory
   # their places under ~/.config/factory and ~/.local/share/factory.)
   PROGRAM = "factory"
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.0"
+  VERSION = "2.1"
 
   USAGE = <<~TEXT
     #{PROGRAM} #{VERSION}: use Factory from this machine.
@@ -49,6 +51,14 @@ module Factory
       #{PROGRAM} sync                 bring this machine's copy of each project's source up to date now
                                    (--watch: keep doing so, for a machine with no session open)
       #{PROGRAM} mcp                  the local MCP server an agent session is connected to (stdin/stdout)
+      #{PROGRAM} preview <project> <pr-number|branch> [service]
+                                   serve a PR or branch on this machine, from the project's factory.yml
+                                   `services:`, and print its http://localhost:<port> address
+                                   (--timeout SECONDS to wait for it to answer; the same again after
+                                   its head moved starts it again there)
+      #{PROGRAM} preview list         what is being previewed here, and whether its head has moved since
+      #{PROGRAM} preview stop [id|all]  stop one: everything it started, and its copy of the project
+      #{PROGRAM} preview log <id>     the end of its log (--lines N)
       #{PROGRAM} work                 also run jobs on this machine (optional: it needs Paneyard here;
                                    using Factory from Claude does not)
       #{PROGRAM} version              print the version
@@ -317,8 +327,289 @@ module Factory
     end
   end
 
+  # What a repository says its services are: `services:` in its factory.yml, beside
+  # `commands:`, each a name and the command that serves it on "$FACTORY_PORT", given as
+  # the command alone or as { run, setup } (setup: a command or a list, run first in the
+  # preview's copy). The same shape as MachineRole::Repositories#services; anything else
+  # is left out, as a malformed command is. { name => { "run" =>, "setup" => [...] } }
+  module Services
+    NAME = /\A[\w.-]{1,60}\z/.freeze
+
+    def self.from(document)
+      services = document.is_a?(Hash) ? document["services"] : nil
+      return {} unless services.is_a?(Hash)
+
+      services.each_with_object({}) do |(name, entry), kept|
+        entry = { "run" => entry } if entry.is_a?(String)
+        next unless name.to_s.match?(NAME) && entry.is_a?(Hash) && entry["run"].is_a?(String) && !entry["run"].strip.empty?
+
+        setup = entry["setup"].is_a?(String) ? [ entry["setup"] ] : entry["setup"] || []
+        next unless setup.is_a?(Array) && setup.all? { |step| step.is_a?(String) && !step.strip.empty? }
+
+        kept[name.to_s] = { "run" => entry["run"], "setup" => setup }
+      end
+    end
+  end
+
+  # A PR or branch served on this machine, for its person to look at: a copy of the
+  # project made from this machine's clone (`git clone --shared`, so the clone itself is
+  # left as it is) at the PR's head on GitHub, the service's setup run in it, then the
+  # service started in its own process group on a free port, as $FACTORY_PORT. What the
+  # service runs is read from factory.yml on origin's base branch, as a machine's checks
+  # are: never from the PR, nor from the server. Each preview is a directory under
+  # ~/.local/share/factory/previews (FACTORY_PREVIEWS names another): its copy, its record
+  # and its log, which stays after it is stopped. It spends nothing and needs no `work`.
+  class Preview
+    WAIT_SECONDS = 120
+    BRANCH = %r{\A(?!-)[\w./-]{1,200}\z}.freeze
+
+    attr_reader :root
+
+    def initialize(server, source, settings)
+      @server = server
+      @source = source
+      @settings = settings
+      @root = File.expand_path(ENV["FACTORY_PREVIEWS"].to_s.empty? ? "~/.local/share/factory/previews" : ENV["FACTORY_PREVIEWS"])
+    end
+
+    # Starts it, or says it is already up at the PR's head; a preview of the same PR or
+    # branch and service at an older head is stopped and started again at the new one.
+    # `said` hears each step as it happens.
+    def start(project, target, service = nil, wait: WAIT_SECONDS, said: nil)
+      clone = clone_of(project)
+      services = services_in(clone)
+      service = pick(services, service, clone)
+      ref, label = ref_of(target)
+      id = [ clone["project"], label, service ].join("-").gsub(/[^\w.-]+/, "-")
+      origin = git(clone["path"], "remote", "get-url", "origin").strip
+      head = head_of(origin, ref) or raise Problem, "#{label} is not on origin (#{ref})."
+      if (now = record(id))
+        return now.merge("state" => "already up") if alive?(now) && now["commit"] == head
+
+        say(said, alive?(now) ? "#{id} is at #{now['commit'][0, 12]} and the head is now #{head[0, 12]}: starting it again there." : "#{id} had stopped: starting it again.")
+        stop_one(now)
+      end
+
+      directory = File.join(root, id)
+      copy = File.join(directory, "copy")
+      log = File.join(directory, "preview.log")
+      FileUtils.mkdir_p(directory)
+      FileUtils.rm_rf(copy)
+      File.open(log, "a") { |out| out.puts "--- #{Time.now.utc.iso8601} #{clone['project']} #{label} at #{head} (#{service})" }
+      say(said, "Copying #{clone['project']} at #{head[0, 12]} into #{copy}")
+      git(directory, "clone", "--quiet", "--shared", "--no-checkout", clone["path"], copy)
+      git(copy, "fetch", "--quiet", "--no-tags", origin, "+#{ref}:refs/factory/preview")
+      git(copy, "checkout", "--quiet", "--detach", head)
+      port = free_port
+      environment = { "FACTORY_PORT" => port.to_s }
+      services[service]["setup"].each do |step|
+        say(said, "Setting up: #{step}")
+        ok = system(environment, "/bin/sh", "-c", step, chdir: copy, in: File::NULL, out: [ log, "a" ], err: [ log, "a" ])
+        next if ok
+
+        FileUtils.rm_rf(copy)
+        raise Problem, "Its setup `#{step}` failed. The end of #{log}:\n#{tail(log, 20)}"
+      end
+      say(said, "Starting #{service} on port #{port}: #{services[service]['run']}")
+      pid = Process.spawn(environment, "/bin/sh", "-c", services[service]["run"], chdir: copy, pgroup: true, in: File::NULL, out: [ log, "a" ], err: [ log, "a" ])
+      Process.detach(pid)
+      entry = { "id" => id, "project" => clone["project"], "target" => label, "ref" => ref, "service" => service, "commit" => head,
+        "port" => port, "url" => "http://localhost:#{port}", "pid" => pid, "started_at" => Time.now.utc.iso8601, "origin" => origin, "copy" => copy, "log" => log }
+      entry["pull_request"] = ref[%r{\Arefs/pull/(\d+)/head\z}, 1].to_i if ref.start_with?("refs/pull/")
+      entry["branch"] = ref.sub(%r{\Arefs/heads/}, "") if ref.start_with?("refs/heads/")
+      File.write(File.join(directory, "preview.json"), JSON.pretty_generate(entry))
+      unless answers?(port, pid, wait)
+        ended = alive?(entry) ? "" : " (it ended)"
+        stop_one(entry)
+        raise Problem, "#{service} did not answer on port #{port} within #{wait.to_i} seconds#{ended}. The end of #{log}:\n#{tail(log, 20)}"
+      end
+      entry.merge("state" => "started")
+    end
+
+    # Every preview here, with whether it still runs and whether its PR or branch has
+    # moved on GitHub since it started (`moved_to`), when that can be asked.
+    def list(look: true)
+      Dir.glob(File.join(root, "*", "preview.json")).sort.map do |file|
+        entry = JSON.parse(File.read(file))
+        entry["running"] = alive?(entry)
+        if look
+          now = begin
+            head_of(entry["origin"], entry["ref"])
+          rescue Problem
+            nil
+          end
+          entry["moved_to"] = now if now && now != entry["commit"]
+          entry["head_unknown"] = true unless now
+        end
+        entry
+      end
+    end
+
+    # Stops one (or `all`): its whole process group, then its copy. Its log stays.
+    def stop(which)
+      running = list(look: false)
+      chosen = which == "all" ? running : running.select { |entry| entry["id"] == which }
+      chosen = running if which.to_s.empty? && running.size == 1
+      raise Problem, "Which preview? #{running.map { |entry| entry['id'] }.join(', ')} (or all)." if which.to_s.empty? && running.size > 1
+      raise Problem, "No preview #{which} here#{running.empty? ? '' : ": #{running.map { |entry| entry['id'] }.join(', ')}"}." if chosen.empty? && !which.to_s.empty? && which != "all"
+
+      chosen.each { |entry| stop_one(entry) }
+      chosen
+    end
+
+    # One preview in a line, as `list` and the MCP tool say it.
+    def self.line(entry)
+      what = entry["pull_request"] ? "PR ##{entry['pull_request']}" : "branch #{entry['branch']}"
+      state = if !entry["running"] then " STOPPED: its process ended (the log says why: #{PROGRAM} preview log #{entry['id']})"
+      elsif entry["moved_to"] then " MOVED: the head is now #{entry['moved_to'][0, 12]}; `#{PROGRAM} preview #{entry['project']} #{entry['pull_request'] || entry['branch']} #{entry['service']}` starts it again there"
+      elsif entry["head_unknown"] then " (whether the head moved is not known: origin could not be asked)"
+      else ""
+      end
+      "#{entry['id']}: #{entry['project']} #{what} (#{entry['service']}) at #{entry['commit'][0, 12]} on #{entry['url']} since #{entry['started_at']}#{state}"
+    end
+
+    def log(id, lines = 100)
+      file = File.join(root, id.to_s, "preview.log")
+      raise Problem, "No preview #{id} here: `#{PROGRAM} preview list` names them." unless id.to_s.match?(/\A[\w.-]+\z/) && File.file?(file)
+
+      tail(file, lines)
+    end
+
+    # Tells the server what is up here, so a PR's page can say so. Only what it shows
+    # (no paths, no log); never in the way of the preview itself.
+    def report
+      return unless @settings.connected?
+
+      shown = list(look: false).select { |entry| entry["running"] }.map do |entry|
+        entry.select { |key, _| %w[project service commit port started_at pull_request branch].include?(key) }
+      end
+      @server.post("/machine/previews", "previews" => shown)
+    rescue Problem
+      nil
+    end
+
+    private
+
+    def say(said, text)
+      said.call(text) if said
+    end
+
+    def clone_of(project)
+      raise Problem, "No project named." if project.to_s.empty?
+
+      list, = @source.sync(project, force: true)
+      clone = list.first
+      raise Problem, "#{project}: #{clone['problem']}" if clone["problem"]
+
+      clone
+    end
+
+    def services_in(clone)
+      text, _, status = Open3.capture3("git", "-C", clone["path"], "cat-file", "blob", "origin/#{clone['base_branch']}:factory.yml")
+      require "yaml"
+      status.success? ? Services.from(YAML.safe_load(text)) : {}
+    rescue Psych::Exception
+      {}
+    end
+
+    def pick(services, service, clone)
+      where = "factory.yml on origin's #{clone['base_branch']} of #{clone['project']}"
+      raise Problem, "#{where} names no services: add `services:` beside `commands:` (e.g. `site: bin/rails s -p \"$FACTORY_PORT\"`)." if services.empty?
+      return service if service && services.key?(service)
+      raise Problem, "#{where} names no service #{service}: #{services.keys.join(', ')}." if service
+      raise Problem, "#{where} names #{services.size} services: say which (#{services.keys.join(', ')})." if services.size > 1
+
+      services.keys.first
+    end
+
+    # A PR (its number, as GitHub has it) or a branch, as the ref origin has it at.
+    def ref_of(target)
+      target = target.to_s.strip
+      number = target[/\A(?:#|pr-?)?(\d+)\z/i, 1]
+      return [ "refs/pull/#{number}/head", "pr-#{number}" ] if number
+      raise Problem, "#{target.inspect} is neither a PR number nor a branch name." unless target.match?(BRANCH) && !target.include?("..")
+
+      [ "refs/heads/#{target}", target ]
+    end
+
+    def head_of(origin, ref)
+      FileUtils.mkdir_p(root)
+      line = git(root, "ls-remote", origin, ref).lines.map(&:split).find { |_, name| name == ref }
+      line && line.first
+    end
+
+    def record(id)
+      file = File.join(root, id, "preview.json")
+      File.file?(file) ? JSON.parse(File.read(file)) : nil
+    end
+
+    def alive?(entry)
+      Process.kill(0, -entry["pid"].to_i)
+      true
+    rescue Errno::ESRCH, Errno::EPERM, RangeError
+      false
+    end
+
+    def stop_one(entry)
+      group = -entry["pid"].to_i
+      [ "TERM", "KILL" ].each do |signal|
+        break unless alive?(entry)
+
+        begin
+          Process.kill(signal, group)
+        rescue Errno::ESRCH, Errno::EPERM
+          break
+        end
+        50.times { break unless alive?(entry); sleep 0.1 }
+      end
+      directory = File.join(root, entry["id"].to_s)
+      raise Problem, "#{directory} is not a preview's directory." unless entry["id"].to_s.match?(/\A[\w.-]+\z/) && File.dirname(directory) == root
+
+      FileUtils.rm_rf(File.join(directory, "copy"))
+      FileUtils.rm_f(File.join(directory, "preview.json"))
+    end
+
+    def free_port
+      server = TCPServer.new("127.0.0.1", 0)
+      server.addr[1]
+    ensure
+      server.close if server
+    end
+
+    def answers?(port, pid, wait)
+      deadline = Time.now + wait.to_f
+      while Time.now < deadline
+        %w[127.0.0.1 ::1].each do |host|
+          begin
+            Socket.tcp(host, port, connect_timeout: 1).close
+            return true
+          rescue SystemCallError, SocketError, IOError
+            nil
+          end
+        end
+        return false unless alive?("pid" => pid)
+
+        sleep 0.2
+      end
+      false
+    end
+
+    def tail(file, lines)
+      File.file?(file) ? File.readlines(file).last(lines.to_i).join : ""
+    end
+
+    def git(directory, *arguments)
+      out, err, status = Open3.capture3({ "GIT_TERMINAL_PROMPT" => "0", "GIT_SSH_COMMAND" => "ssh -o BatchMode=yes -o ConnectTimeout=10" }, "git", "-C", directory, *arguments)
+      raise Problem, "git #{arguments.first} failed: #{err.strip.lines.last.to_s.strip}" unless status.success?
+
+      out
+    rescue SystemCallError => error
+      raise Problem, "git could not be run: #{error.message}"
+    end
+  end
+
   # The local MCP server: every message goes to the server with the machine's token,
-  # except the one tool answered here.
+  # except the tools answered here.
   class Mcp
     TOOL = {
       "name" => "source",
@@ -329,6 +620,32 @@ module Factory
         "machine alone: the server is asked only which projects there are. project: one project; without it, all of them.",
       "inputSchema" => { "type" => "object", "properties" => { "project" => { "type" => "string", "description" => "A project's name, as get (kind projects) lists them." } } }
     }.freeze
+
+    # Previews, answered here too: they run on this machine, for its person to look at.
+    PREVIEW_TOOLS = [
+      { "name" => "preview",
+        "description" => "Serve a PR or branch ON THIS MACHINE for the person here to look at, and give its http://localhost address: a copy of " \
+          "the project at the PR's head on GitHub (or the branch's), the service's setup run in it, the service started on a free port " \
+          "($FACTORY_PORT). The services are the project's factory.yml `services:` on origin's base branch. Asked again after the head " \
+          "moved, it starts it again there; at the same head it says it is already up. Free (no job, no model), and it never reaches " \
+          "the server's machines. Open one when the person asks to see a change; tell them the url. project, target (a PR number or a " \
+          "branch), service (needed when the project has several), timeout (seconds to wait for it to answer, default 120).",
+        "inputSchema" => { "type" => "object", "required" => %w[project target], "properties" => {
+          "project" => { "type" => "string" }, "target" => { "type" => "string", "description" => "A GitHub PR number, or a branch on origin." },
+          "service" => { "type" => "string" }, "timeout" => { "type" => "number" } } } },
+      { "name" => "preview_list",
+        "description" => "The previews running on this machine: project, PR or branch, service, commit, url, since, whether it still runs, " \
+          "and moved_to when its head has moved on GitHub since (preview again with the same arguments to follow it). Free.",
+        "inputSchema" => { "type" => "object", "properties" => {} } },
+      { "name" => "preview_stop",
+        "description" => "Stop a preview on this machine: everything it started (its process group) ends and its copy is removed; its log " \
+          "stays. id from preview_list, or all. Only when the person asks.",
+        "inputSchema" => { "type" => "object", "required" => %w[id], "properties" => { "id" => { "type" => "string" } } } },
+      { "name" => "preview_log",
+        "description" => "The end of a preview's log on this machine (setup and service output, every start of it). id from preview_list; lines (100).",
+        "inputSchema" => { "type" => "object", "required" => %w[id], "properties" => { "id" => { "type" => "string" }, "lines" => { "type" => "integer" } } } }
+    ].freeze
+    LOCAL = ([ TOOL["name"] ] + PREVIEW_TOOLS.map { |tool| tool["name"] }).freeze
 
     def initialize(settings, input: $stdin, output: $stdout)
       @settings = settings
@@ -378,7 +695,8 @@ module Factory
 
     def handle(line, message)
       id = message["id"]
-      return say(id, source(message.dig("params", "arguments") || {})) if message["method"] == "tools/call" && message.dig("params", "name") == TOOL["name"] && id
+      name = message.dig("params", "name")
+      return say(id, local(name, message.dig("params", "arguments") || {})) if message["method"] == "tools/call" && LOCAL.include?(name) && id
       return refuse(id, "This machine is not connected to Factory: run `#{PROGRAM} setup` (or set FACTORY_URL and FACTORY_TOKEN in #{@settings.file}).") unless @settings.connected?
 
       response = @server.mcp(line)
@@ -395,10 +713,29 @@ module Factory
 
     def with_tool(body)
       answer = JSON.parse(body)
-      answer["result"]["tools"] = answer["result"]["tools"] + [ TOOL ] if answer.dig("result", "tools").is_a?(Array)
+      answer["result"]["tools"] = answer["result"]["tools"] + [ TOOL ] + PREVIEW_TOOLS if answer.dig("result", "tools").is_a?(Array)
       JSON.generate(answer)
     rescue JSON::ParserError
       body
+    end
+
+    def local(name, arguments)
+      return source(arguments) if name == TOOL["name"]
+
+      previews = Preview.new(@server, @source, @settings)
+      result = case name
+      when "preview"
+        previews.start(arguments["project"].to_s, arguments["target"].to_s, arguments["service"].to_s.empty? ? nil : arguments["service"].to_s,
+          wait: (arguments["timeout"] || Preview::WAIT_SECONDS).to_f)
+      when "preview_list" then { "previews" => previews.list.map { |entry| entry.merge("said" => Preview.line(entry)) } }
+      when "preview_stop" then { "stopped" => previews.stop(arguments["id"].to_s.empty? ? "-" : arguments["id"].to_s).map { |entry| entry["id"] } }
+      when "preview_log" then { "log" => previews.log(arguments["id"].to_s, (arguments["lines"] || 100).to_i) }
+      end
+      { "content" => [ { "type" => "text", "text" => JSON.generate(result) } ], "structuredContent" => result, "isError" => false }
+    rescue Problem => error
+      { "content" => [ { "type" => "text", "text" => error.message } ], "isError" => true }
+    ensure
+      previews.report if previews && name != "preview_log"
     end
 
     def source(arguments)
@@ -441,6 +778,7 @@ module Factory
       when "sync" then @arguments.include?("--watch") ? watch : report(true)
       when "status" then status
       when "work" then work
+      when "preview" then preview
       when "version", "--version" then @out.puts VERSION
       else
         @out.puts USAGE
@@ -624,6 +962,36 @@ module Factory
         @out.flush
         sleep((ENV["FACTORY_FOLLOW_SECONDS"] || Mcp::FOLLOW_SECONDS).to_f)
       end
+    end
+
+    # Previews run here, for this machine's person: no `work` role, nothing spent. Lab is
+    # told what is up afterwards, whatever happened.
+    def preview
+      raise not_connected unless @settings.connected?
+
+      previews = Preview.new(server, Source.new(server), @settings)
+      words = @arguments.drop(1).each_with_index.reject { |word, at| word.start_with?("--") || %w[--timeout --lines].include?(@arguments[at]) }.map(&:first)
+      case words.first
+      when "list"
+        list = previews.list
+        @out.puts "Nothing is being previewed here." if list.empty?
+        list.each { |entry| @out.puts Preview.line(entry) }
+      when "stop"
+        previews.stop(words[1]).each { |entry| @out.puts "Stopped #{entry['id']}: its processes ended and its copy is removed (its log stays: #{entry['log']})." }
+      when "log"
+        @out.puts previews.log(words[1], (option("--lines") || 100).to_i)
+      when nil
+        raise Problem, "Usage: #{PROGRAM} preview <project> <pr-number|branch> [service] | list | stop [id|all] | log <id>"
+      else
+        raise Problem, "Usage: #{PROGRAM} preview <project> <pr-number|branch> [service]" unless words[1]
+
+        entry = previews.start(words[0], words[1], words[2], wait: (option("--timeout") || Preview::WAIT_SECONDS).to_f,
+          said: ->(text) { @out.puts(text); @out.flush })
+        @out.puts entry["state"] == "already up" ? "Already up at #{entry['commit'][0, 12]} (the head): #{entry['id']}." : "Up: #{entry['id']} at #{entry['commit'][0, 12]}, its log in #{entry['log']}. Stop it with `#{PROGRAM} preview stop #{entry['id']}`."
+        @out.puts entry["url"]
+      end
+    ensure
+      previews.report if previews
     end
 
     def connect_claude
