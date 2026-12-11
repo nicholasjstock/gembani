@@ -29,7 +29,7 @@ class FactoryProgramTest < ActionDispatch::IntegrationTest
   test "the local MCP server adds a source tool, answered on the machine from its own clone at origin's base" do
     listed, called = mcp({ jsonrpc: "2.0", id: 1, method: "tools/list" },
       { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "source", arguments: { project: "sim" } } })
-    assert_equal %w[get source], listed.dig("result", "tools").map { |tool| tool["name"] }
+    assert_equal %w[get source preview preview_list preview_stop preview_log], listed.dig("result", "tools").map { |tool| tool["name"] }
     project = called.dig("result", "structuredContent", "projects").sole
     assert_equal [ "sim", File.join(@source, "sim"), @first ], project.values_at("project", "path", "commit")
     assert_equal "one", File.read(File.join(@source, "sim", "README.md"))
