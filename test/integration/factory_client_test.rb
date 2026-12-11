@@ -134,6 +134,18 @@ class FactoryClientTest < ActionDispatch::IntegrationTest
     assert adas.reload.revoked_at, "the operator may revoke any machine"
   end
 
+  test "revoking the default machine says new work then runs on the server's own Paneyard, and it does" do
+    box, = Machine.register!("box")
+    box.make_default!
+    get machines_path
+    assert_select "label", /Revoke box: .*It is the default machine: new work then runs on the server's own Paneyard/m
+    post revoke_machine_path(box), params: { confirm: "1" }
+    assert_not box.reload.default
+    assert_nil Machine.assigned
+    get machines_path
+    assert_select "label", { text: /It is the default machine/, count: 0 }
+  end
+
   test "a client too old to be answered is told to update; a current one, or Lab's own machine role, is answered" do
     machine, token = Machine.register!("laptop")
     old = { "Authorization" => "Bearer #{token}", FactoryClient::HEADER => "1.9" }
