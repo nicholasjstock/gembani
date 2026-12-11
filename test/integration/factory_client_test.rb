@@ -94,8 +94,12 @@ class FactoryClientTest < ActionDispatch::IntegrationTest
     travel 11.minutes do
       post approve_machine_path, params: { code: second["code"], name: "laptop-2" }
       assert_match "expired", flash[:alert]
-      assert_match "expired before it was approved", claim(second["secret"])["error"]
+      assert_match "The code expired", claim(second["secret"])["error"]
     end
+
+    late = start_login("late")
+    post approve_machine_path, params: { code: late["code"], name: "late" }
+    travel(11.minutes) { assert_match "The code expired", claim(late["secret"])["error"], "approved, but not claimed in time" }
 
     third = start_login("x")
     sign_in("eve")
