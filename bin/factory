@@ -1,37 +1,59 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# factory: the one program a machine needs to work with Factory.
-#
-#   factory setup    connect this machine: where the server is and its token, the projects'
-#                    source, and Claude Code's connection to it
-#   factory mcp      the local MCP server an agent session is connected to (stdin/stdout)
-#   factory sync     bring this machine's copy of each project's source up to date now
-#                    (--watch: keep doing so, for a machine with no session open)
-#   factory status   what this machine is connected to and what it has
-#   factory work     run jobs for Factory on this machine (optional; needs Paneyard here)
+# Factory's client: the one program a person installs to use Factory from a machine (usage:
+# Factory::USAGE, below). The server serves it as it is (GET /client/<name>, with an install
+# script at /client/install.sh), and `update` replaces it with the server's current one.
 #
 # Every machine keeps its own copy of each project's source, cloned from GitHub with the
 # machine's own git credentials and kept at GitHub's base branch: an agent session reads
-# real files, and the server never hands out code. `factory mcp` passes each MCP message on
+# real files, and the server never hands out code. `mcp` passes each MCP message on
 # to the server with this machine's token, which the session never holds, and adds one
 # tool of its own, `source`, answered here from those copies.
 #
 # Where the server is and the token: FACTORY_URL, FACTORY_TOKEN, else the machine's file,
-# ~/.config/factory/machine.env (FACTORY_ENV names another). The source is kept under
-# ~/.local/share/factory/source (FACTORY_SOURCE names another).
+# ~/.config/factory/machine.env (FACTORY_ENV names another). `login` puts them there: the
+# person approves this machine on the server, signed in with GitHub. The source is kept
+# under ~/.local/share/factory/source (FACTORY_SOURCE names another).
 #
 # Plain Ruby, standard library only, and it runs on the Ruby a Mac ships with (2.6): it
-# can be copied to a machine as this one file.
+# is one file, with no secret in it.
 require "json"
 require "net/http"
 require "uri"
 require "open3"
 require "fileutils"
 require "rbconfig"
+require "socket"
 require "time"
 
 module Factory
+  # What it is called: the name will change, and is said here only. (Its files keep
+  # their places under ~/.config/factory and ~/.local/share/factory.)
+  PROGRAM = "factory"
+  # Sent with every request; the server answers one it no longer accepts with how to update.
+  VERSION = "2.0"
+
+  USAGE = <<~TEXT
+    #{PROGRAM} #{VERSION}: use Factory from this machine.
+
+      #{PROGRAM} setup [server-url]   sign this machine in (as login), fetch the projects' source and
+                                   connect Claude Code to Factory
+      #{PROGRAM} login [server-url]   sign this machine in: it shows a code, you approve it on the server
+                                   signed in with GitHub, and this machine keeps its own token
+                                   (--name NAME, --no-browser)
+      #{PROGRAM} logout               forget this machine's token here and revoke it on the server
+      #{PROGRAM} status               the version, whether an update is available, what this machine
+                                   is connected to, what it can do and the source it has
+      #{PROGRAM} update               replace this program with the server's current version
+      #{PROGRAM} sync                 bring this machine's copy of each project's source up to date now
+                                   (--watch: keep doing so, for a machine with no session open)
+      #{PROGRAM} mcp                  the local MCP server an agent session is connected to (stdin/stdout)
+      #{PROGRAM} work                 also run jobs on this machine (optional: it needs Paneyard here;
+                                   using Factory from Claude does not)
+      #{PROGRAM} version              print the version
+  TEXT
+
   class Problem < StandardError; end
 
   # Where the server is and this machine's token. The token is never printed.
@@ -69,46 +91,93 @@ module Factory
       @url = url
       @token = token
     end
+
+    # Forgets the token here; where the server is stays.
+    def forget
+      saved = read.reject { |name, _| name == "FACTORY_TOKEN" }
+      File.open(file, File::WRONLY | File::CREAT | File::TRUNC, 0o600) { |out| saved.each { |name, value| out.puts("#{name}=#{value}") } } if File.file?(file)
+      @token = ""
+    end
   end
 
-  # The server, as this machine reaches it. The machine always calls out.
+  # The server, as this machine reaches it. The machine always calls out, and says which
+  # version of this program it is with every request.
   class Server
     class Refused < Problem; end
     class Unreachable < Problem; end
+    # The server no longer accepts this version: its own words say how to update.
+    class TooOld < Problem; end
 
-    def initialize(settings)
-      @settings = settings
+    REFUSED = "Factory refused this machine's token. Is it signed in (`#{PROGRAM} login`), and not revoked?"
+
+    attr_reader :url
+
+    def initialize(url, token = nil)
+      @url = url.to_s.chomp("/")
+      @token = token.to_s
     end
 
     def get(path)
-      answer = send_request(Net::HTTP::Get.new(URI("#{@settings.url}#{path}"), headers), 30)
+      read(send_request(Net::HTTP::Get.new(URI("#{@url}#{path}"), headers), 30))
+    end
+
+    def post(path, fields = {})
+      request = Net::HTTP::Post.new(URI("#{@url}#{path}"), headers.merge("Content-Type" => "application/json"))
+      request.body = JSON.generate(fields)
+      read(send_request(request, 30))
+    end
+
+    def delete(path)
+      read(send_request(Net::HTTP::Delete.new(URI("#{@url}#{path}"), headers), 30))
+    end
+
+    # A file as it is (the program itself, for `update`).
+    def file(path)
+      answer = send_request(Net::HTTP::Get.new(URI("#{@url}#{path}"), headers), 60)
+      raise Unreachable, "Factory answered #{answer.code} for #{path}." unless answer.code.to_i == 200
+
+      answer.body.to_s
+    end
+
+    # One MCP message, passed on as it is.
+    def mcp(line)
+      request = Net::HTTP::Post.new(URI("#{@url}/mcp"), headers.merge("Content-Type" => "application/json", "Accept" => "application/json"))
+      request.body = line
+      send_request(request, 300)
+    end
+
+    # What the server's error said, if it said one.
+    def self.said(answer)
+      JSON.parse(answer.body.to_s)["error"].to_s
+    rescue JSON::ParserError, TypeError
+      ""
+    end
+
+    private
+
+    def headers
+      said = { "X-Factory-Client" => VERSION, "User-Agent" => "#{PROGRAM}/#{VERSION}" }
+      @token.empty? ? said : said.merge("Authorization" => "Bearer #{@token}")
+    end
+
+    def read(answer)
       code = answer.code.to_i
-      raise Refused, "Factory refused this machine's token. Is it registered, and does it belong to someone signed in?" if code == 401
-      raise Unreachable, "Factory answered #{answer.code}." unless code == 200
+      said = Server.said(answer)
+      raise TooOld, said if code == 426
+      raise Refused, REFUSED if code == 401
+      raise Refused, said unless said.empty? || code < 400
+      raise Unreachable, "Factory answered #{answer.code}." unless (200..299).cover?(code)
 
       JSON.parse(answer.body)
     rescue JSON::ParserError
       raise Unreachable, "Factory's answer could not be read."
     end
 
-    # One MCP message, passed on as it is.
-    def mcp(line)
-      request = Net::HTTP::Post.new(URI("#{@settings.url}/mcp"), headers.merge("Content-Type" => "application/json", "Accept" => "application/json"))
-      request.body = line
-      send_request(request, 300)
-    end
-
-    private
-
-    def headers
-      { "Authorization" => "Bearer #{@settings.token}" }
-    end
-
     def send_request(request, wait)
       uri = request.uri
       Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", open_timeout: 10, read_timeout: wait) { |http| http.request(request) }
     rescue SystemCallError, SocketError, Timeout::Error, IOError, OpenSSL::SSL::SSLError => error
-      raise Unreachable, "Factory could not be reached at #{@settings.url}: #{error.message}"
+      raise Unreachable, "Factory could not be reached at #{@url}: #{error.message}"
     end
   end
 
@@ -263,7 +332,7 @@ module Factory
 
     def initialize(settings, input: $stdin, output: $stdout)
       @settings = settings
-      @server = Server.new(settings)
+      @server = Server.new(settings.url, settings.token)
       @source = Source.new(@server)
       @input = input
       @output = output
@@ -310,15 +379,15 @@ module Factory
     def handle(line, message)
       id = message["id"]
       return say(id, source(message.dig("params", "arguments") || {})) if message["method"] == "tools/call" && message.dig("params", "name") == TOOL["name"] && id
-      return refuse(id, "This machine is not connected to Factory: run `factory setup` (or set FACTORY_URL and FACTORY_TOKEN in #{@settings.file}).") unless @settings.connected?
+      return refuse(id, "This machine is not connected to Factory: run `#{PROGRAM} setup` (or set FACTORY_URL and FACTORY_TOKEN in #{@settings.file}).") unless @settings.connected?
 
       response = @server.mcp(line)
       return unless id # a notification: nothing to say back
 
       case response.code.to_i
       when 200 then @output.puts(message["method"] == "tools/list" ? with_tool(response.body.to_s.strip) : response.body.to_s.strip)
-      when 401 then refuse(id, "Factory refused this machine's token. Is it registered, and does it belong to someone signed in?")
-      else refuse(id, "Factory answered #{response.code}.")
+      when 401 then refuse(id, Server::REFUSED)
+      else refuse(id, Server.said(response).empty? ? "Factory answered #{response.code}." : Server.said(response))
       end
     rescue Problem => error
       refuse(id, error.message)
@@ -353,6 +422,9 @@ module Factory
 
   # The commands a person types.
   class Cli
+    # Where a machine's Paneyard says it is, when PANEYARD_URL does not.
+    PANEYARD_FILE = "~/.local/state/herdr/plugins/paneyard/url"
+
     def initialize(arguments, out: $stdout)
       @arguments = arguments
       @out = out
@@ -363,15 +435,19 @@ module Factory
       case @arguments.first
       when "mcp" then Mcp.new(@settings).run
       when "setup" then setup
+      when "login" then login(positional)
+      when "logout" then logout
+      when "update" then update
       when "sync" then @arguments.include?("--watch") ? watch : report(true)
-      when "status" then report(false)
+      when "status" then status
       when "work" then work
+      when "version", "--version" then @out.puts VERSION
       else
-        @out.puts File.read(__FILE__)[/^# factory: .*?(?=^# Every machine)/m].gsub(/^# ?/, "")
+        @out.puts USAGE
         exit(@arguments.empty? || %w[help -h --help].include?(@arguments.first) ? 0 : 2)
       end
     rescue Problem => error
-      warn "factory: #{error.message}"
+      warn "#{PROGRAM}: #{error.message}"
       exit 1
     end
 
@@ -382,27 +458,144 @@ module Factory
       at && @arguments[at + 1]
     end
 
-    # Asks only for what it was not given. The token is read without showing it, or
-    # from FACTORY_TOKEN, never from an argument (arguments show in a process list).
-    def setup
-      url = option("--url") || ask("Where is Factory? (e.g. https://factory.example.com)", @settings.url)
-      token = ENV["FACTORY_TOKEN"].to_s
-      token = ask_secret("This machine's token (the operator's `machine:register` printed it)") if token.empty? && (@settings.token.empty? || @arguments.include?("--new-token"))
-      token = @settings.token if token.empty?
-      raise Problem, "Setup needs where Factory is and this machine's token." if url.to_s.strip.empty? || token.empty?
+    # The first argument after the command that is neither a flag nor a flag's value.
+    def positional
+      rest = @arguments.drop(1)
+      rest.each_with_index { |word, at| return word unless word.start_with?("-") || %w[--url --name].include?(rest[at - 1]) && at.positive? }
+      option("--url")
+    end
 
-      @settings.write(url.strip.chomp("/"), token.strip)
-      machine = Server.new(@settings).get("/machine/repositories")
-      @out.puts "Connected to #{@settings.url} as #{machine['machine']}. Saved in #{@settings.file} (yours alone to read)."
+    def server
+      Server.new(@settings.url, @settings.token)
+    end
+
+    def not_connected
+      Problem.new("This machine is not signed in to Factory: run `#{PROGRAM} setup` (or `#{PROGRAM} login`).")
+    end
+
+    # Signs this machine in, as the person approves it, unless it already is. A token
+    # given in FACTORY_TOKEN (the operator's `machine:register`) is saved instead.
+    def setup
+      url = (positional || ask("Where is Factory? (e.g. https://factory.example.com)", @settings.url)).to_s.strip.chomp("/")
+      raise Problem, "Setup needs where Factory is." if url.empty?
+
+      if ENV["FACTORY_TOKEN"].to_s.empty?
+        login(url)
+      else
+        @settings.write(url, ENV["FACTORY_TOKEN"].strip)
+        @out.puts "Connected to #{url} as #{server.get('/machine/repositories')['machine']}. Saved in #{@settings.file} (yours alone to read)."
+      end
       report(true)
       connect_claude unless @arguments.include?("--no-claude")
-      @out.puts "This machine can direct work now. To also run jobs here it needs Paneyard and a signed-in agent CLI: `factory work`."
+      @out.puts "This machine can use Factory from Claude now. Running jobs here as well is optional: `#{PROGRAM} work` says what it needs."
+    end
+
+    # The device sign-in: a code the person approves on the server, signed in with GitHub.
+    # The token comes back once and goes straight to the machine's file, never to the screen.
+    def login(url)
+      url = (url || @settings.url).to_s.strip.chomp("/")
+      url = ask("Where is Factory? (e.g. https://factory.example.com)", nil).to_s.strip.chomp("/") if url.empty?
+      raise Problem, "Login needs where Factory is: `#{PROGRAM} login https://factory.example.com`." if url.empty?
+
+      if @settings.connected? && @settings.url == url
+        begin
+          name = server.get("/machine/repositories")["machine"]
+          return @out.puts("This machine is already signed in to #{url} as #{name}. `#{PROGRAM} logout` first to sign in again.")
+        rescue Server::Refused
+          nil # revoked or unknown: sign in afresh
+        end
+      end
+      anonymous = Server.new(url)
+      started = anonymous.post("/client/login", "name" => option("--name") || Socket.gethostname.split(".").first)
+      @out.puts "To sign this machine in, open\n\n  #{started['url']}\n\nsign in with GitHub, and approve the code #{started['code']} (for #{started['name']})."
+      @out.puts "It expires in #{started['expires_in'].to_i / 60} minutes. Waiting..."
+      @out.flush
+      open_browser(started["url"]) unless @arguments.include?("--no-browser")
+      deadline = Time.now + started["expires_in"].to_i
+      pause = (ENV["FACTORY_POLL_SECONDS"] || started["interval"] || 2).to_f
+      loop do
+        raise Problem, "Nobody approved the code in time: run `#{PROGRAM} login` again." if Time.now > deadline
+
+        sleep pause
+        answer = anonymous.post("/client/login/claim", "secret" => started["secret"])
+        next unless answer["state"] == "approved"
+
+        @settings.write(url, answer["token"])
+        @out.puts "Signed in to #{url}: this machine is #{answer['machine']}, #{answer['user']}'s. Its token is in #{@settings.file} (yours alone to read)."
+        return
+      end
+    end
+
+    # Forgets the token here, and revokes it on the server so a copy is no use either.
+    def logout
+      raise not_connected unless @settings.connected?
+
+      said = begin
+        name = server.delete("/machine")["machine"]
+        "#{name} is signed out of #{@settings.url}: its token is revoked there and forgotten here."
+      rescue Server::Refused
+        "The server no longer knows this token; it is forgotten here."
+      rescue Server::Unreachable => error
+        "#{error.message} The token is forgotten here, but still works: revoke this machine on the server's Machines page."
+      end
+      @settings.forget
+      @out.puts said
+      @out.puts "FACTORY_TOKEN is still set in this shell's environment." unless ENV["FACTORY_TOKEN"].to_s.empty?
+    end
+
+    # Replaces this file with the server's current client: written beside it, checked, then
+    # renamed over it, so it is the old one or the new one, never half of either.
+    def update
+      raise Problem, "Where is Factory? Run `#{PROGRAM} login <server-url>` first." if @settings.url.empty?
+
+      target = File.realpath(__FILE__)
+      _, tracked = Open3.capture2e("git", "-C", File.dirname(target), "ls-files", "--error-unmatch", File.basename(target))
+      raise Problem, "#{target} is part of a git checkout: update it with git, not with `#{PROGRAM} update`." if tracked.success?
+
+      body = server.file("/client/#{PROGRAM}")
+      newer = body[/^\s*VERSION = "([^"]+)"/, 1] or raise Problem, "What the server sent is not #{PROGRAM}."
+      return @out.puts("#{PROGRAM} #{VERSION} is the server's current version: nothing to update.") if newer == VERSION
+
+      fresh = File.join(File.dirname(target), ".#{File.basename(target)}.#{Process.pid}")
+      begin
+        File.open(fresh, File::WRONLY | File::CREAT | File::EXCL, 0o755) { |out| out.write(body) }
+        checked, status = Open3.capture2e(RbConfig.ruby, "-c", fresh)
+        raise Problem, "What the server sent does not run here: #{checked.strip}" unless status.success?
+
+        File.chmod(File.stat(target).mode & 0o777 | 0o500, fresh)
+        File.rename(fresh, target)
+      rescue SystemCallError => error
+        raise Problem, "#{target} could not be replaced: #{error.message}"
+      ensure
+        FileUtils.rm_f(fresh)
+      end
+      @out.puts "Updated #{PROGRAM} from #{VERSION} to #{newer} (#{target})."
+    end
+
+    def status
+      @out.puts "#{PROGRAM} #{VERSION} (#{File.expand_path(__FILE__)})"
+      unless @settings.url.empty?
+        begin
+          current = Server.new(@settings.url).get("/client/version")
+          newer = Gem::Version.new(current["version"]) > Gem::Version.new(VERSION)
+          @out.puts newer ? "  An update is available: #{current['version']}. Run `#{PROGRAM} update`." : "  The server's current version."
+          @out.puts "  The server no longer accepts this version (#{current['oldest']} or newer): run `#{PROGRAM} update`." if Gem::Version.new(current["oldest"]) > Gem::Version.new(VERSION)
+        rescue Problem, ArgumentError => error
+          @out.puts "  Whether an update is available is not known: #{error.message}"
+        end
+      end
+      missing = needed_for_work
+      @out.puts "This machine can: #{@settings.connected? ? 'use Factory from Claude' : 'nothing yet (not signed in)'}" \
+        "#{missing.empty? ? ', and run jobs (`' + PROGRAM + ' work`)' : '. It cannot run jobs: ' + missing.map { |need| need.split(':').first }.join(', ') + ' missing (optional)'}."
+      raise not_connected unless @settings.connected?
+
+      report(false)
     end
 
     def report(sync)
-      raise Problem, "This machine is not connected to Factory: run `factory setup`." unless @settings.connected?
+      raise not_connected unless @settings.connected?
 
-      source = Source.new(Server.new(@settings))
+      source = Source.new(server)
       list, note = source.sync(nil, force: sync)
       @out.puts "Factory: #{@settings.url}" unless sync
       @out.puts note if note
@@ -414,9 +607,9 @@ module Factory
     end
 
     def watch
-      raise Problem, "This machine is not connected to Factory: run `factory setup`." unless @settings.connected?
+      raise not_connected unless @settings.connected?
 
-      source = Source.new(Server.new(@settings))
+      source = Source.new(server)
       at = {}
       loop do
         begin
@@ -436,45 +629,70 @@ module Factory
     def connect_claude
       command = [ RbConfig.ruby, File.expand_path(__FILE__), "mcp" ]
       unless on_path?("claude")
-        @out.puts "Claude Code is not on this PATH. Where it is, run: claude mcp add --scope user factory -- #{command.join(' ')}"
+        @out.puts "Claude Code is not on this PATH. Where it is, run: claude mcp add --scope user #{PROGRAM} -- #{command.join(' ')}"
         return
       end
-      _, status = Open3.capture2e("claude", "mcp", "get", "factory")
-      Open3.capture2e("claude", "mcp", "remove", "--scope", "user", "factory") if status.success?
-      said, status = Open3.capture2e("claude", "mcp", "add", "--scope", "user", "factory", "--", *command)
+      _, status = Open3.capture2e("claude", "mcp", "get", PROGRAM)
+      Open3.capture2e("claude", "mcp", "remove", "--scope", "user", PROGRAM) if status.success?
+      said, status = Open3.capture2e("claude", "mcp", "add", "--scope", "user", PROGRAM, "--", *command)
       @out.puts status.success? ? "Claude Code is connected: new sessions have Factory's tools." : "Claude Code could not be connected: #{said.strip.lines.last}"
     end
 
-    # The part that runs jobs still needs Lab's own code beside it.
+    def paneyard_url
+      return ENV["PANEYARD_URL"] unless ENV["PANEYARD_URL"].to_s.empty?
+
+      file = File.expand_path(PANEYARD_FILE)
+      File.read(file).strip if File.file?(file)
+    end
+
+    # bin/machine, from a checkout of Lab: running jobs is not yet part of this one file.
+    def machine_role
+      File.expand_path("machine", ENV["FACTORY_LAB"].to_s.empty? ? __dir__ : File.join(ENV["FACTORY_LAB"], "bin"))
+    end
+
+    # What running jobs here needs and this machine has not got, each said plainly.
+    def needed_for_work
+      missing = []
+      missing << "Paneyard: the job queue that runs each job as its own agent session; none was found here (no PANEYARD_URL, no #{PANEYARD_FILE})" unless paneyard_url
+      missing << "a checkout of Lab: running jobs still starts its bin/machine; set FACTORY_LAB=/path/to/lab" unless File.file?(machine_role)
+      missing
+    end
+
+    # Running jobs is optional: a machine without what it needs is told so, and that it
+    # can still use Factory from Claude, with its work running on another machine.
     def work
-      raise Problem, "This machine is not connected to Factory: run `factory setup`." unless @settings.connected?
+      raise not_connected unless @settings.connected?
 
-      machine = File.expand_path("machine", ENV["FACTORY_LAB"].to_s.empty? ? __dir__ : File.join(ENV["FACTORY_LAB"], "bin"))
-      raise Problem, "Running jobs still needs a checkout of Lab on this machine (FACTORY_LAB=/path/to/lab): it is not yet part of this one file." unless File.file?(machine)
-
-      exec({ "FACTORY_URL" => @settings.url, "FACTORY_TOKEN" => @settings.token }, machine)
+      missing = needed_for_work
+      unless missing.empty?
+        @out.puts "This machine does not run jobs: it needs"
+        missing.each { |need| @out.puts "  - #{need}" }
+        @out.puts "Using Factory from Claude (`#{PROGRAM} setup`, then any Claude Code session) needs none of this: its jobs run on a machine that has them."
+        exit 1
+      end
+      exec({ "FACTORY_URL" => @settings.url, "FACTORY_TOKEN" => @settings.token }, machine_role)
     end
 
     def on_path?(program)
       ENV["PATH"].to_s.split(File::PATH_SEPARATOR).any? { |directory| File.executable?(File.join(directory, program)) }
     end
 
+    # Opens the address where there is a browser to open it in; printing it is enough elsewhere.
+    def open_browser(address)
+      opener = RbConfig::CONFIG["host_os"] =~ /darwin/ ? "open" : "xdg-open"
+      return unless on_path?(opener)
+      return if opener == "xdg-open" && ENV["DISPLAY"].to_s.empty? && ENV["WAYLAND_DISPLAY"].to_s.empty?
+
+      pid = Process.spawn(opener, address, %i[out err] => File::NULL)
+      Process.detach(pid)
+    rescue SystemCallError
+      nil
+    end
+
     def ask(question, default)
       $stderr.print(default.to_s.empty? ? "#{question}: " : "#{question} [#{default}]: ")
       said = $stdin.gets.to_s.strip
       said.empty? ? default : said
-    end
-
-    def ask_secret(question)
-      $stderr.print("#{question}: ")
-      said = begin
-        require "io/console"
-        $stdin.tty? ? $stdin.noecho(&:gets) : $stdin.gets
-      rescue LoadError
-        $stdin.gets
-      end
-      $stderr.puts
-      said.to_s.strip
     end
   end
 end
