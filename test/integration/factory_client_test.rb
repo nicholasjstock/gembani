@@ -33,7 +33,7 @@ class FactoryClientTest < ActionDispatch::IntegrationTest
       assert_match "#{@live.url}/machines/approve?code=#{code}", said
 
       get approve_machine_path(code:)
-      assert_select "form[action='/access/sign_in']", 1, "someone not signed in is asked to sign in first"
+      assert_select "main form[action='/access/sign_in']", 1, "someone not signed in is asked to sign in first"
       bob = sign_in("bob")
       assert_redirected_to approve_machine_path(code:), "and comes back to the code"
       get approve_machine_path(code:)
