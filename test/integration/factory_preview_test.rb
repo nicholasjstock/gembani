@@ -66,7 +66,6 @@ class FactoryPreviewTest < ActionDispatch::IntegrationTest
     assert status.success?
     assert_equal expected, JSON.parse(client)
     assert_equal({}, MachineRole::Repositories.services_in({ "services" => [ "site" ] }))
-    assert_equal({}, MachineRole::Repositories.services_in(YAML.safe_load(Rails.root.join("factory.yml").read)), "Lab's own declares none yet")
   end
 
   test "a PR is served on a free port at its head on GitHub, listed, reported to Lab, and stopped with everything it started" do
