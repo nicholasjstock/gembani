@@ -2,8 +2,9 @@ require "test_helper"
 require "open3"
 require "socket"
 
-# bin/factory-mcp: what a session on a machine is connected to. It passes MCP
-# messages on to the server with the machine's token, which the session never holds.
+# `gembani mcp`, as a session set up before the rename runs it (bin/factory-mcp, the old
+# name's shim): what a session on a machine is connected to. It passes MCP messages on
+# to the server with the machine's token, which the session never holds.
 class LocalMcpTest < ActiveSupport::TestCase
   setup do
     @seen = []
@@ -54,12 +55,46 @@ class LocalMcpTest < ActiveSupport::TestCase
     assert_no_match "fm_", [ refused, away, unset ].to_json
   end
 
+  test "the old names are shims: same arguments, same exit code, stdout left as gembani wrote it, the new name said on stderr" do
+    home = File.join(@sandbox, "home")
+    environment = { "HOME" => home, "GEMBANI_ENV" => @file, "GEMBANI_SOURCE" => File.join(home, "source"), "GEMBANI_PREVIEWS" => File.join(home, "previews") }
+    gembani = Rails.root.join("bin/gembani").to_s
+    factory = Rails.root.join("bin/factory").to_s
+    notice = "factory is now called gembani (#{gembani}): use `gembani` from now on; this name works for one more version."
+
+    out, err, status = Open3.capture3(environment, "ruby", factory, "version")
+    assert_equal [ "#{FactoryClient.version}\n", 0 ], [ out, status.exitstatus ]
+    assert_equal 1, err.scan("is now called gembani").size, "said once"
+    assert_match notice, err
+    out, err, status = Open3.capture3(environment, "ruby", factory, "no-such-command")
+    assert_equal 2, status.exitstatus
+    assert_match "gembani #{FactoryClient.version}: use Factory from this machine", out
+    assert_match "gembani preview list", out
+    out, err, status = Open3.capture3(environment.merge("GEMBANI_ENV" => File.join(@sandbox, "none.env")), "ruby", factory, "sync")
+    assert_equal [ "", 1 ], [ out, status.exitstatus ]
+    assert_match "gembani: This machine is not signed in to Factory: run `gembani setup`", err
+    assert_equal Open3.capture3(environment, "ruby", gembani, "help").first, Open3.capture3(environment, "ruby", factory, "help").first
+
+    messages = [ { jsonrpc: "2.0", id: 1, method: "initialize" }, { jsonrpc: "2.0", id: 2, method: "tools/list" } ].map { |message| JSON.generate(message) }.join("\n") + "\n"
+    [ [ factory, "mcp" ], [ Rails.root.join("bin/factory-mcp").to_s ] ].each do |shim|
+      out, err, status = Open3.capture3(environment, "ruby", *shim, stdin_data: messages)
+      assert status.success?, err
+      assert_equal [ 1, 2 ], out.lines.map { |line| JSON.parse(line)["id"] }, "stdout is MCP's alone"
+      assert_match "is now called gembani", err
+      assert_no_match "is now called", out
+    end
+    _, err, = Open3.capture3(environment, "ruby", gembani, "version")
+    assert_equal "", err, "by its own name it says nothing"
+    assert_not File.exist?(File.join(home, ".config")), "nothing of the real machine's was touched, and nothing was there to move"
+  end
+
   private
 
   def run_with(environment, messages)
-    clean = { "FACTORY_URL" => nil, "FACTORY_TOKEN" => nil }.merge(environment)
-    out, status = Open3.capture2(clean, "ruby", Rails.root.join("bin/factory-mcp").to_s, stdin_data: messages.map { |message| JSON.generate(message) }.join("\n") + "\n")
-    assert status.success?
+    clean = { "HOME" => File.join(@sandbox, "home"), "FACTORY_URL" => nil, "FACTORY_TOKEN" => nil, "GEMBANI_URL" => nil, "GEMBANI_TOKEN" => nil,
+              "GEMBANI_ENV" => nil, "FACTORY_SOURCE" => File.join(@sandbox, "source"), "FACTORY_PREVIEWS" => File.join(@sandbox, "previews") }.merge(environment)
+    out, err, status = Open3.capture3(clean, "ruby", Rails.root.join("bin/factory-mcp").to_s, stdin_data: messages.map { |message| JSON.generate(message) }.join("\n") + "\n")
+    assert status.success?, err
     out.lines.map { |line| JSON.parse(line) }
   end
 end

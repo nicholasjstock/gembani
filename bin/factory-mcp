@@ -1,7 +1,6 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-# The older name of `factory mcp` (bin/factory), kept for the sessions already set up with it.
-$PROGRAM_NAME = File.expand_path("factory", __dir__)
-ARGV.unshift("mcp")
-load $PROGRAM_NAME
+# The older name of `gembani mcp` (bin/gembani), kept for the sessions already set up with
+# it: the same as bin/factory, run as factory-mcp.
+load File.join(__dir__, "factory")

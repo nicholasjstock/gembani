@@ -3,7 +3,7 @@ require "open3"
 require "socket"
 require "net/http"
 
-# `factory preview`: a PR or branch served on the person's own machine by the
+# `gembani preview`: a PR or branch served on the person's own machine by the
 # client, from the services the repository's factory.yml declares. Run for real
 # against a small stub server, with a local bare repository standing in for
 # GitHub (its refs/pull/N/head as GitHub keeps a PR's head).
@@ -46,13 +46,15 @@ class FactoryPreviewTest < ActionDispatch::IntegrationTest
     @thread = Thread.new { serve }
     @file = File.join(@sandbox, "machine.env")
     @previews = File.join(@sandbox, "previews")
-    @environment = { "FACTORY_ENV" => @file, "FACTORY_SOURCE" => File.join(@sandbox, "source"), "FACTORY_PREVIEWS" => @previews,
-                     "FACTORY_URL" => nil, "FACTORY_TOKEN" => nil }
+    # By their old names (still read), and never the real HOME, where the program would move what an older version kept.
+    @client_env = { "HOME" => File.join(@sandbox, "home"), "FACTORY_ENV" => @file, "FACTORY_SOURCE" => File.join(@sandbox, "source"),
+                     "FACTORY_PREVIEWS" => @previews, "FACTORY_URL" => nil, "FACTORY_TOKEN" => nil, "GEMBANI_URL" => nil, "GEMBANI_TOKEN" => nil,
+                     "GEMBANI_ENV" => nil, "GEMBANI_SOURCE" => nil, "GEMBANI_PREVIEWS" => nil }
     File.write(@file, "FACTORY_URL=http://127.0.0.1:#{@server.addr[1]}\nFACTORY_TOKEN=fm_good\n")
   end
 
   teardown do
-    Open3.capture2e(@environment, "ruby", program, "preview", "stop", "all")
+    Open3.capture2e(@client_env, "ruby", program, "preview", "stop", "all")
     @server.close
     @thread.kill
   end
@@ -61,7 +63,7 @@ class FactoryPreviewTest < ActionDispatch::IntegrationTest
     expected = { "site" => FACTORY_YML.dig("services", "site"), "silent" => { "run" => "echo starting; sleep 600", "setup" => [] },
                  "ends" => { "run" => "echo it-fell-over; exit 3", "setup" => [] } }
     assert_equal expected, MachineRole::Repositories.services_in(FACTORY_YML)
-    client, status = Open3.capture2("ruby", "-e", "load ARGV[0]; require 'yaml'; puts JSON.generate(Factory::Services.from(YAML.safe_load($stdin.read)))",
+    client, status = Open3.capture2("ruby", "-e", "load ARGV[0]; require 'yaml'; puts JSON.generate(Gembani::Services.from(YAML.safe_load($stdin.read)))",
       program, stdin_data: FACTORY_YML.to_yaml)
     assert status.success?
     assert_equal expected, JSON.parse(client)
@@ -111,7 +113,7 @@ class FactoryPreviewTest < ActionDispatch::IntegrationTest
 
     second = commit("feature", "version.txt" => "second")
     pull_request(8, second)
-    assert_match "MOVED: the head is now #{second[0, 12]}; `factory preview sim 8 site` starts it again there", factory("preview", "list")
+    assert_match "MOVED: the head is now #{second[0, 12]}; `gembani preview sim 8 site` starts it again there", factory("preview", "list")
 
     said = factory("preview", "sim", "8", "site")
     assert_match "is at #{first[0, 12]} and the head is now #{second[0, 12]}: starting it again there", said
@@ -127,20 +129,20 @@ class FactoryPreviewTest < ActionDispatch::IntegrationTest
     assert_equal "on a branch", Net::HTTP.get(URI(factory("preview", "sim", "topic/x", "site").lines.last.strip.sub("localhost", "127.0.0.1")))
     assert_match "sim-topic-x-site: sim branch topic/x (site) at #{branch[0, 12]}", factory("preview", "list")
 
-    said, status = Open3.capture2e(@environment, "ruby", program, "preview", "sim", "main", "silent", "--timeout", "1")
+    said, status = Open3.capture2e(@client_env, "ruby", program, "preview", "sim", "main", "silent", "--timeout", "1")
     assert_not status.success?
     assert_match "silent did not answer on port", said
     assert_match "starting", said, "the end of its log"
     assert_not File.exist?(File.join(@previews, "sim-main-silent", "copy"))
 
-    said, status = Open3.capture2e(@environment, "ruby", program, "preview", "sim", "main", "ends")
+    said, status = Open3.capture2e(@client_env, "ruby", program, "preview", "sim", "main", "ends")
     assert_not status.success?
     assert_match "(it ended)", said
     assert_match "it-fell-over", said
 
-    said, = Open3.capture2e(@environment, "ruby", program, "preview", "sim", "main")
+    said, = Open3.capture2e(@client_env, "ruby", program, "preview", "sim", "main")
     assert_match "names 3 services: say which (site, silent, ends)", said
-    said, = Open3.capture2e(@environment, "ruby", program, "preview", "sim", "no-such-branch", "site")
+    said, = Open3.capture2e(@client_env, "ruby", program, "preview", "sim", "no-such-branch", "site")
     assert_match "no-such-branch is not on origin", said
   end
 
@@ -163,7 +165,7 @@ class FactoryPreviewTest < ActionDispatch::IntegrationTest
 
   private
 
-  def program = Rails.root.join("bin/factory").to_s
+  def program = Rails.root.join("bin/gembani").to_s
 
   def alive?(pid)
     Process.kill(0, pid.to_i)
@@ -190,13 +192,13 @@ class FactoryPreviewTest < ActionDispatch::IntegrationTest
   end
 
   def factory(*arguments)
-    said, status = Open3.capture2e(@environment, "ruby", program, *arguments)
+    said, status = Open3.capture2e(@client_env, "ruby", program, *arguments)
     assert status.success?, said
     said
   end
 
   def mcp(*messages)
-    out, status = Open3.capture2(@environment, "ruby", program, "mcp", stdin_data: messages.map { |message| JSON.generate(message) }.join("\n") + "\n")
+    out, status = Open3.capture2(@client_env, "ruby", program, "mcp", stdin_data: messages.map { |message| JSON.generate(message) }.join("\n") + "\n")
     assert status.success?
     out.lines.map { |line| JSON.parse(line) }
   end
