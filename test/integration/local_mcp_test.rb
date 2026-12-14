@@ -1,12 +1,12 @@
-require "test_helper"
+require_relative "../test_helper"
 require "open3"
 require "socket"
 
 # `gembani mcp`, as a session set up before the rename runs it (bin/factory-mcp, the old
 # name's shim): what a session on a machine is connected to. It passes MCP messages on
 # to the server with the machine's token, which the session never holds.
-class LocalMcpTest < ActiveSupport::TestCase
-  setup do
+class LocalMcpTest < ClientTest
+  def setup
     @seen = []
     @server = TCPServer.new("127.0.0.1", 0)
     @thread = Thread.new do
@@ -19,7 +19,7 @@ class LocalMcpTest < ActiveSupport::TestCase
         @seen << [ head[/Authorization: (.*)\r/, 1], body ] if posted
         message = posted ? JSON.parse(body) : {}
         status, answer = if !posted then [ "404 Not Found", "" ] # its look at the projects, by itself
-        elsif head.exclude?("Bearer fm_good") then [ "401 Unauthorized", "" ]
+        elsif !head.include?("Bearer fm_good") then [ "401 Unauthorized", "" ]
         elsif message["id"] then [ "200 OK", JSON.generate({ jsonrpc: "2.0", id: message["id"], result: { echoed: message["method"] } }) ]
         else [ "202 Accepted", "" ]
         end
@@ -33,7 +33,7 @@ class LocalMcpTest < ActiveSupport::TestCase
     File.write(@file, "FACTORY_URL=http://127.0.0.1:#{@server.addr[1]}\nFACTORY_TOKEN=fm_good\n")
   end
 
-  teardown do
+  def teardown
     @server.close
     @thread.kill
   end
@@ -46,11 +46,11 @@ class LocalMcpTest < ActiveSupport::TestCase
   end
 
   test "a refused token, an unreachable server and a machine that is not set up are each said plainly, never a hang" do
-    refused = run_with({ "FACTORY_ENV" => @file, "FACTORY_TOKEN" => "fm_wrong" }, [ { jsonrpc: "2.0", id: 1, method: "ping" } ]).sole
+    refused = only(run_with({ "FACTORY_ENV" => @file, "FACTORY_TOKEN" => "fm_wrong" }, [ { jsonrpc: "2.0", id: 1, method: "ping" } ]))
     assert_match "refused this machine's token", refused.dig("error", "message")
-    away = run_with({ "FACTORY_ENV" => @file, "FACTORY_URL" => "http://127.0.0.1:9" }, [ { jsonrpc: "2.0", id: 1, method: "ping" } ]).sole
+    away = only(run_with({ "FACTORY_ENV" => @file, "FACTORY_URL" => "http://127.0.0.1:9" }, [ { jsonrpc: "2.0", id: 1, method: "ping" } ]))
     assert_match "could not be reached", away.dig("error", "message")
-    unset = run_with({ "FACTORY_ENV" => File.join(@sandbox, "none.env") }, [ { jsonrpc: "2.0", id: 1, method: "ping" } ]).sole
+    unset = only(run_with({ "FACTORY_ENV" => File.join(@sandbox, "none.env") }, [ { jsonrpc: "2.0", id: 1, method: "ping" } ]))
     assert_match "not connected to Factory", unset.dig("error", "message")
     assert_no_match "fm_", [ refused, away, unset ].to_json
   end
@@ -58,17 +58,17 @@ class LocalMcpTest < ActiveSupport::TestCase
   test "the old names are shims: same arguments, same exit code, stdout left as gembani wrote it, the new name said on stderr" do
     home = File.join(@sandbox, "home")
     environment = { "HOME" => home, "GEMBANI_ENV" => @file, "GEMBANI_SOURCE" => File.join(home, "source"), "GEMBANI_PREVIEWS" => File.join(home, "previews") }
-    gembani = Rails.root.join("bin/gembani").to_s
-    factory = Rails.root.join("bin/factory").to_s
+    gembani = PROGRAM
+    factory = File.join(ROOT, "bin/factory")
     notice = "factory is now called gembani (#{gembani}): use `gembani` from now on; this name works for one more version."
 
     out, err, status = Open3.capture3(environment, "ruby", factory, "version")
-    assert_equal [ "#{FactoryClient.version}\n", 0 ], [ out, status.exitstatus ]
+    assert_equal [ "#{Gembani::VERSION}\n", 0 ], [ out, status.exitstatus ]
     assert_equal 1, err.scan("is now called gembani").size, "said once"
     assert_match notice, err
     out, err, status = Open3.capture3(environment, "ruby", factory, "no-such-command")
     assert_equal 2, status.exitstatus
-    assert_match "gembani #{FactoryClient.version}: use Factory from this machine", out
+    assert_match "gembani #{Gembani::VERSION}: use Factory from this machine", out
     assert_match "gembani preview list", out
     out, err, status = Open3.capture3(environment.merge("GEMBANI_ENV" => File.join(@sandbox, "none.env")), "ruby", factory, "sync")
     assert_equal [ "", 1 ], [ out, status.exitstatus ]
@@ -76,7 +76,7 @@ class LocalMcpTest < ActiveSupport::TestCase
     assert_equal Open3.capture3(environment, "ruby", gembani, "help").first, Open3.capture3(environment, "ruby", factory, "help").first
 
     messages = [ { jsonrpc: "2.0", id: 1, method: "initialize" }, { jsonrpc: "2.0", id: 2, method: "tools/list" } ].map { |message| JSON.generate(message) }.join("\n") + "\n"
-    [ [ factory, "mcp" ], [ Rails.root.join("bin/factory-mcp").to_s ] ].each do |shim|
+    [ [ factory, "mcp" ], [ File.join(ROOT, "bin/factory-mcp") ] ].each do |shim|
       out, err, status = Open3.capture3(environment, "ruby", *shim, stdin_data: messages)
       assert status.success?, err
       assert_equal [ 1, 2 ], out.lines.map { |line| JSON.parse(line)["id"] }, "stdout is MCP's alone"
@@ -93,7 +93,7 @@ class LocalMcpTest < ActiveSupport::TestCase
   def run_with(environment, messages)
     clean = { "HOME" => File.join(@sandbox, "home"), "FACTORY_URL" => nil, "FACTORY_TOKEN" => nil, "GEMBANI_URL" => nil, "GEMBANI_TOKEN" => nil,
               "GEMBANI_ENV" => nil, "FACTORY_SOURCE" => File.join(@sandbox, "source"), "FACTORY_PREVIEWS" => File.join(@sandbox, "previews") }.merge(environment)
-    out, err, status = Open3.capture3(clean, "ruby", Rails.root.join("bin/factory-mcp").to_s, stdin_data: messages.map { |message| JSON.generate(message) }.join("\n") + "\n")
+    out, err, status = Open3.capture3(clean, "ruby", File.join(ROOT, "bin/factory-mcp"), stdin_data: messages.map { |message| JSON.generate(message) }.join("\n") + "\n")
     assert status.success?, err
     out.lines.map { |line| JSON.parse(line) }
   end

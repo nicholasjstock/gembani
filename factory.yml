@@ -1,0 +1,7 @@
+# What Factory runs to check a change. No Factory server, gems or network: plain Ruby and git.
+# --help gets a HOME of its own, since every command first moves what an older client kept.
+commands:
+  tests: >-
+    ruby -c bin/gembani && ruby -c bin/factory && ruby -c bin/factory-mcp &&
+    HOME="$(mktemp -d)" "$(ruby -rrbconfig -e 'print RbConfig.ruby')" bin/gembani --help &&
+    ruby -e 'Dir["test/**/*_test.rb"].sort.each { |file| require File.expand_path(file) }'
