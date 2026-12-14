@@ -1,0 +1,18 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# factory, the old name of gembani (the client, beside this file), kept for one version: it
+# runs gembani with the same arguments, which says once, on stderr, that it is now gembani.
+# Claude Code's old entries run it with Ruby, so it is Ruby. The server's install script
+# puts this beside gembani; nothing else is in it.
+require "rbconfig"
+
+called = File.basename($PROGRAM_NAME) # factory, or factory-mcp (which loads this)
+program = File.join(__dir__, "gembani")
+unless File.file?(program)
+  warn "#{called} is now called gembani, and gembani is not beside it (#{program}): install it with curl -fsSL <server>/client/install.sh | sh"
+  exit 127
+end
+ENV["GEMBANI_CALLED_AS"] = called == "factory-mcp" ? called : "factory"
+arguments = called == "factory-mcp" ? [ "mcp", *ARGV ] : ARGV
+exec(RbConfig.ruby, program, *arguments)
