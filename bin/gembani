@@ -1,0 +1,1230 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Gembani: the one program a person installs to use Factory from a machine (usage:
+# Gembani::USAGE, below). The server serves it as it is (GET /client/<name>, with an install
+# script at /client/install.sh), and `update` replaces it with the server's current one.
+#
+# Every machine keeps its own copy of each project's source, cloned from GitHub with the
+# machine's own git credentials and kept at GitHub's base branch: an agent session reads
+# real files, and the server never hands out code. `mcp` passes each MCP message on
+# to the server with this machine's token, which the session never holds, and adds one
+# tool of its own, `source`, answered here from those copies. `preview` serves a PR or branch
+# here, for this machine's person, from the project's factory.yml `services:` (Preview, below),
+# and its MCP tools are answered here too.
+#
+# Where the server is and the token: GEMBANI_URL, GEMBANI_TOKEN, else the machine's file,
+# ~/.config/gembani/machine.env (GEMBANI_ENV names another). `login` puts them there: the
+# person approves this machine on the server, signed in with GitHub. The source is kept
+# under ~/.local/share/gembani/source (GEMBANI_SOURCE names another).
+#
+# It used to be called factory (and factory-mcp, for `mcp`): for one version those names
+# still run it (bin/factory, the shim, and the old name of an installed copy), saying so on
+# stderr; every FACTORY_* variable is still read after its GEMBANI_* one; and what an older
+# version kept under ~/.config/factory and ~/.local/share/factory is moved here once (Moves,
+# below), with a link left where it was.
+#
+# Plain Ruby, standard library only, and it runs on the Ruby a Mac ships with (2.6): it
+# is one file, with no secret in it.
+require "json"
+require "net/http"
+require "uri"
+require "open3"
+require "fileutils"
+require "rbconfig"
+require "socket"
+require "time"
+
+module Gembani
+  # What it is called: said here only.
+  PROGRAM = "gembani"
+  # What it was called, still answered for one version (bin/factory and bin/factory-mcp
+  # beside it, or an installed copy an older `factory update` left under that name).
+  OLD_NAMES = %w[factory factory-mcp].freeze
+  # Sent with every request; the server answers one it no longer accepts with how to update.
+  VERSION = "2.2"
+
+  USAGE = <<~TEXT
+    #{PROGRAM} #{VERSION}: use Factory from this machine.
+
+      #{PROGRAM} setup [server-url]   sign this machine in (as login), fetch the projects' source and
+                                   connect Claude Code to Factory
+      #{PROGRAM} login [server-url]   sign this machine in: it shows a code, you approve it on the server
+                                   signed in with GitHub, and this machine keeps its own token
+                                   (--name NAME, --no-browser)
+      #{PROGRAM} logout               forget this machine's token here and revoke it on the server
+      #{PROGRAM} status               the version, whether an update is available, what this machine
+                                   is connected to, what it can do and the source it has
+      #{PROGRAM} update               replace this program with the server's current version
+      #{PROGRAM} sync                 bring this machine's copy of each project's source up to date now
+                                   (--watch: keep doing so, for a machine with no session open)
+      #{PROGRAM} mcp                  the local MCP server an agent session is connected to (stdin/stdout)
+      #{PROGRAM} preview <project> <pr-number|branch> [service]
+                                   serve a PR or branch on this machine, from the project's factory.yml
+                                   `services:`, and print its http://localhost:<port> address
+                                   (--timeout SECONDS to wait for it to answer; the same again after
+                                   its head moved starts it again there)
+      #{PROGRAM} preview list         what is being previewed here, and whether its head has moved since
+      #{PROGRAM} preview stop [id|all]  stop one: everything it started, and its copy of the project
+      #{PROGRAM} preview log <id>     the end of its log (--lines N)
+      #{PROGRAM} work                 also run jobs on this machine (optional: it needs Paneyard here;
+                                   using Factory from Claude does not)
+      #{PROGRAM} version              print the version
+
+    #{OLD_NAMES.join(' and ')} are its old names: they still run it, for one version.
+  TEXT
+
+  # A setting from the environment: GEMBANI_<name>, else the older FACTORY_<name>.
+  def self.env(name)
+    [ "GEMBANI_#{name}", "FACTORY_#{name}" ].map { |key| ENV[key].to_s }.find { |value| !value.empty? }
+  end
+
+  # The name of the variable env(name) read, for saying which one is set.
+  def self.env_name(name)
+    [ "GEMBANI_#{name}", "FACTORY_#{name}" ].find { |key| !ENV[key].to_s.empty? }
+  end
+
+  class Problem < StandardError; end
+
+  # What an older version (named factory) kept where this one keeps it now, moved once:
+  # renamed, never copied, never over something already at the new place, and a link left
+  # at the old place so sessions and tools that know it keep working (for one version).
+  # Only these: ~/.config/factory and ~/.local/share/factory hold other things too (Lab's
+  # machine role keeps its commands.yml, clones and checkouts there), which stay put. A place
+  # named by GEMBANI_ENV/SOURCE/PREVIEWS (or FACTORY_*) is the person's: it is not moved.
+  module Moves
+    PLACES = [
+      [ "ENV", "~/.config/factory/machine.env", "~/.config/gembani/machine.env" ],
+      [ "SOURCE", "~/.local/share/factory/source", "~/.local/share/gembani/source" ],
+      [ "PREVIEWS", "~/.local/share/factory/previews", "~/.local/share/gembani/previews" ]
+    ].freeze
+
+    # What it did or could not do, each in a line (said on stderr: stdout may be MCP's).
+    def self.run
+      PLACES.map do |setting, old, new|
+        next if Gembani.env(setting)
+
+        old = File.expand_path(old)
+        new = File.expand_path(new)
+        next if File.symlink?(old) || !File.exist?(old)
+        next "#{old} was left where it is: #{new} exists already, and is what #{PROGRAM} uses." if File.exist?(new) || File.symlink?(new)
+
+        begin
+          FileUtils.mkdir_p(File.dirname(new))
+          File.rename(old, new)
+        rescue SystemCallError => error
+          next "#{old} could not be moved to #{new} (#{error.message}): move it there yourself."
+        end
+        begin
+          File.symlink(new, old)
+          "Moved #{old} to #{new} (a link is left at the old place, for now)."
+        rescue SystemCallError => error
+          "Moved #{old} to #{new} (no link could be left at the old place: #{error.message})."
+        end
+      end.compact # Ruby 2.6 has no filter_map
+    end
+  end
+
+  # Where the server is and this machine's token. The token is never printed. The file
+  # says them as GEMBANI_URL and GEMBANI_TOKEN; one written by an older version says
+  # FACTORY_URL and FACTORY_TOKEN, still read, and still written beside the new ones for
+  # one version, so an older copy of the program on the same machine keeps working.
+  class Settings
+    attr_reader :file, :url, :token
+
+    def initialize
+      @file = File.expand_path(Gembani.env("ENV") || "~/.config/gembani/machine.env")
+      saved = read
+      @url = (Gembani.env("URL") || saved["GEMBANI_URL"] || saved["FACTORY_URL"]).to_s.chomp("/")
+      @token = (Gembani.env("TOKEN") || saved["GEMBANI_TOKEN"] || saved["FACTORY_TOKEN"]).to_s
+    end
+
+    def connected?
+      !url.empty? && !token.empty?
+    end
+
+    def read
+      saved = {}
+      return saved unless File.file?(file)
+
+      File.foreach(file) do |line|
+        name, value = line.strip.sub(/\Aexport\s+/, "").split("=", 2)
+        value = value.to_s.gsub(/\A["']|["']\z/, "")
+        saved[name] = value if name.to_s.match?(/\A[A-Z_]+\z/) && !value.empty?
+      end
+      saved
+    end
+
+    # Keeps whatever else the file holds; readable by its owner only.
+    def write(url, token)
+      save(read.merge("GEMBANI_URL" => url, "GEMBANI_TOKEN" => token, "FACTORY_URL" => url, "FACTORY_TOKEN" => token))
+      @url = url
+      @token = token
+    end
+
+    # Forgets the token here; where the server is stays.
+    def forget
+      save(read.reject { |name, _| %w[GEMBANI_TOKEN FACTORY_TOKEN].include?(name) }) if File.file?(file)
+      @token = ""
+    end
+
+    private
+
+    def save(saved)
+      FileUtils.mkdir_p(File.dirname(file))
+      File.open(file, File::WRONLY | File::CREAT | File::TRUNC, 0o600) { |out| saved.each { |name, value| out.puts("#{name}=#{value}") } }
+      File.chmod(0o600, file)
+    end
+  end
+
+  # The server, as this machine reaches it. The machine always calls out, and says which
+  # version of this program it is with every request.
+  class Server
+    class Refused < Problem; end
+    class Unreachable < Problem; end
+    # The server no longer accepts this version: its own words say how to update.
+    class TooOld < Problem; end
+
+    REFUSED = "Factory refused this machine's token. Is it signed in (`#{PROGRAM} login`), and not revoked?"
+
+    attr_reader :url
+
+    def initialize(url, token = nil)
+      @url = url.to_s.chomp("/")
+      @token = token.to_s
+    end
+
+    def get(path)
+      read(send_request(Net::HTTP::Get.new(URI("#{@url}#{path}"), headers), 30))
+    end
+
+    def post(path, fields = {})
+      request = Net::HTTP::Post.new(URI("#{@url}#{path}"), headers.merge("Content-Type" => "application/json"))
+      request.body = JSON.generate(fields)
+      read(send_request(request, 30))
+    end
+
+    def delete(path)
+      read(send_request(Net::HTTP::Delete.new(URI("#{@url}#{path}"), headers), 30))
+    end
+
+    # A file as it is (the program itself, for `update`).
+    def file(path)
+      answer = send_request(Net::HTTP::Get.new(URI("#{@url}#{path}"), headers), 60)
+      raise Unreachable, "Factory answered #{answer.code} for #{path}." unless answer.code.to_i == 200
+
+      answer.body.to_s
+    end
+
+    # One MCP message, passed on as it is.
+    def mcp(line)
+      request = Net::HTTP::Post.new(URI("#{@url}/mcp"), headers.merge("Content-Type" => "application/json", "Accept" => "application/json"))
+      request.body = line
+      send_request(request, 300)
+    end
+
+    # What the server's error said, if it said one.
+    def self.said(answer)
+      JSON.parse(answer.body.to_s)["error"].to_s
+    rescue JSON::ParserError, TypeError
+      ""
+    end
+
+    private
+
+    def headers
+      said = { "X-Gembani-Client" => VERSION, "User-Agent" => "#{PROGRAM}/#{VERSION}" }
+      @token.empty? ? said : said.merge("Authorization" => "Bearer #{@token}")
+    end
+
+    def read(answer)
+      code = answer.code.to_i
+      said = Server.said(answer)
+      raise TooOld, said if code == 426
+      raise Refused, REFUSED if code == 401
+      raise Refused, said unless said.empty? || code < 400
+      raise Unreachable, "Factory answered #{answer.code}." unless (200..299).cover?(code)
+
+      JSON.parse(answer.body)
+    rescue JSON::ParserError
+      raise Unreachable, "Factory's answer could not be read."
+    end
+
+    def send_request(request, wait)
+      uri = request.uri
+      Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", open_timeout: 10, read_timeout: wait) { |http| http.request(request) }
+    rescue SystemCallError, SocketError, Timeout::Error, IOError, OpenSSL::SSL::SSLError => error
+      raise Unreachable, "Factory could not be reached at #{@url}: #{error.message}"
+    end
+  end
+
+  # This machine's copy of each project's source: a clone of its origin with the base
+  # branch as GitHub has it checked out (no local branch), for reading. A copy somebody
+  # changed is left exactly as it is, and said to be.
+  class Source
+    NAME = /\A[A-Za-z0-9][A-Za-z0-9._-]*\z/.freeze
+    FRESH_SECONDS = 300
+
+    attr_reader :root
+
+    def initialize(server)
+      @server = server
+      @root = File.expand_path(Gembani.env("SOURCE") || "~/.local/share/gembani/source")
+    end
+
+    # The projects this machine's person works on, as the server says; when it cannot be
+    # asked, as it last said.
+    def projects
+      list = @server.get("/machine/repositories").fetch("repositories")
+      FileUtils.mkdir_p(root)
+      File.write(remembered, JSON.generate(list))
+      [ list, nil ]
+    rescue Problem, KeyError => error
+      raise unless File.file?(remembered)
+
+      [ JSON.parse(File.read(remembered)), "#{error.message} These are the projects it last named." ]
+    end
+
+    # Each wanted project (or the one named), brought up to date: { "project", "path",
+    # "base_branch", "commit", "fetched_at", "note", "problem" }.
+    def sync(only = nil, force: false)
+      list, note = projects
+      list = list.select { |project| project["name"] == only } if only
+      raise Problem, "No project #{only} here: #{projects.first.map { |project| project['name'] }.join(', ')}" if only && list.empty?
+
+      [ list.map { |project| sync_one(project, force) }, note ]
+    end
+
+    private
+
+    def remembered
+      File.join(root, "projects.json")
+    end
+
+    def sync_one(project, force)
+      name = project["name"].to_s
+      base = project["base_branch"].to_s
+      origin = project["origin"].to_s
+      result = { "project" => name, "path" => File.join(root, name), "base_branch" => base }
+      return result.merge("problem" => "not a name this machine will make a directory for") unless name.match?(NAME) && base.match?(/\A[\w.\/-]+\z/) && !base.start_with?("-")
+      return result.merge("problem" => "the server named no origin") if origin.empty? || origin.start_with?("-")
+
+      path = result["path"]
+      FileUtils.mkdir_p(root)
+      lock = File.open(File.join(root, ".#{name}.lock"), File::RDWR | File::CREAT, 0o600)
+      lock.flock(File::LOCK_EX) # one session at a time brings a copy up to date
+      if File.directory?(File.join(path, ".git"))
+        has = git(path, "remote", "get-url", "origin").strip
+        return result.merge("problem" => "#{path} is a clone of #{has}, not of #{origin}") unless addresses(origin).include?(has)
+
+        git(path, "fetch", "--quiet", "--prune", "origin") if force || stale?(path) || behind?(path, project)
+      else
+        return result.merge("problem" => "#{path} exists and is not a clone") if File.exist?(path)
+
+        FileUtils.mkdir_p(root)
+        clone(origin, path)
+        cloned = true
+      end
+      if cloned || git(path, "status", "--porcelain").strip.empty?
+        git(path, "checkout", "--quiet", "--detach", "origin/#{base}")
+        # A new clone's own branch would only fall behind origin's: it keeps none.
+        git(path, "update-ref", "-d", "refs/heads/#{git(path, 'rev-parse', '--abbrev-ref', 'origin/HEAD').strip.sub(%r{\Aorigin/}, '')}") if cloned
+      else
+        result["note"] = "It has changes somebody made here, so it was left as it is: it may not be at origin's #{base}."
+      end
+      result.merge("commit" => git(path, "rev-parse", "HEAD").strip, "origin_base" => git(path, "rev-parse", "origin/#{base}").strip,
+        "fetched_at" => fetched(path))
+    rescue Problem => error
+      result.merge("problem" => error.message)
+    ensure
+      lock.close if lock
+    end
+
+    # The machine's own credentials decide how it reaches GitHub: the address the server
+    # named, else the same repository over SSH, for a machine set up with a key only.
+    def addresses(origin)
+      ssh = origin[%r{\Ahttps://github\.com/([^/]+/[^/]+?)(\.git)?/?\z}, 1]
+      ssh ? [ origin, "git@github.com:#{ssh}.git" ] : [ origin ]
+    end
+
+    def clone(origin, path)
+      problems = []
+      addresses(origin).each do |address|
+        begin
+          return git(root, "clone", "--quiet", "--no-checkout", address, path)
+        rescue Problem => error
+          problems << error.message
+          FileUtils.rm_rf(path) if File.directory?(path) && path.start_with?(File.join(root, ""))
+        end
+      end
+      raise Problem, "#{problems.first} This machine's git cannot read #{origin}: sign it in to GitHub (a credential helper, `gh auth login`, or an SSH key)."
+    end
+
+    # The server says where it last knew origin's base to be: a copy that has not got
+    # that commit is behind, however lately it fetched.
+    def behind?(path, project)
+      known = project["base_commit"].to_s
+      return false unless known.match?(/\A[0-9a-f]{40}\z/)
+
+      _, _, status = Open3.capture3("git", "-C", path, "cat-file", "-e", "#{known}^{commit}")
+      !status.success?
+    end
+
+    def stale?(path)
+      at = fetched_time(path)
+      at.nil? || Time.now - at > FRESH_SECONDS
+    end
+
+    def fetched_time(path)
+      [ "FETCH_HEAD", "HEAD" ].map { |file| File.join(path, ".git", file) }.select { |file| File.exist?(file) }.map { |file| File.mtime(file) }.first
+    end
+
+    def fetched(path)
+      at = fetched_time(path)
+      at && at.utc.iso8601
+    end
+
+    def git(directory, *arguments)
+      out, err, status = Open3.capture3({ "GIT_TERMINAL_PROMPT" => "0", "GIT_SSH_COMMAND" => "ssh -o BatchMode=yes -o ConnectTimeout=10" }, "git", "-C", directory, *arguments)
+      raise Problem, "git #{arguments.first} failed: #{err.strip.lines.last.to_s.strip}" unless status.success?
+
+      out
+    rescue SystemCallError => error
+      raise Problem, "git could not be run: #{error.message}"
+    end
+  end
+
+  # What a repository says its services are: `services:` in its factory.yml, beside
+  # `commands:`, each a name and the command that serves it on "$FACTORY_PORT", given as
+  # the command alone or as { run, setup } (setup: a command or a list, run first in the
+  # preview's copy). The same shape as MachineRole::Repositories#services; anything else
+  # is left out, as a malformed command is. { name => { "run" =>, "setup" => [...] } }
+  module Services
+    NAME = /\A[\w.-]{1,60}\z/.freeze
+
+    def self.from(document)
+      services = document.is_a?(Hash) ? document["services"] : nil
+      return {} unless services.is_a?(Hash)
+
+      services.each_with_object({}) do |(name, entry), kept|
+        entry = { "run" => entry } if entry.is_a?(String)
+        next unless name.to_s.match?(NAME) && entry.is_a?(Hash) && entry["run"].is_a?(String) && !entry["run"].strip.empty?
+
+        setup = entry["setup"].is_a?(String) ? [ entry["setup"] ] : entry["setup"] || []
+        next unless setup.is_a?(Array) && setup.all? { |step| step.is_a?(String) && !step.strip.empty? }
+
+        kept[name.to_s] = { "run" => entry["run"], "setup" => setup }
+      end
+    end
+  end
+
+  # A PR or branch served on this machine, for its person to look at: a copy of the
+  # project made from this machine's clone (`git clone --shared`, so the clone itself is
+  # left as it is) at the PR's head on GitHub, the service's setup run in it, then the
+  # service started in its own process group on a free port, as $FACTORY_PORT (and $GEMBANI_PORT). What the
+  # service runs is read from factory.yml on origin's base branch, as a machine's checks
+  # are: never from the PR, nor from the server. Each preview is a directory under
+  # ~/.local/share/gembani/previews (GEMBANI_PREVIEWS names another): its copy, its record
+  # and its log, which stays after it is stopped. It spends nothing and needs no `work`.
+  class Preview
+    WAIT_SECONDS = 120
+    BRANCH = %r{\A(?!-)[\w./-]{1,200}\z}.freeze
+
+    attr_reader :root
+
+    def initialize(server, source, settings)
+      @server = server
+      @source = source
+      @settings = settings
+      @root = File.expand_path(Gembani.env("PREVIEWS") || "~/.local/share/gembani/previews")
+    end
+
+    # Starts it, or says it is already up at the PR's head; a preview of the same PR or
+    # branch and service at an older head is stopped and started again at the new one.
+    # `said` hears each step as it happens.
+    def start(project, target, service = nil, wait: WAIT_SECONDS, said: nil)
+      clone = clone_of(project)
+      services = services_in(clone)
+      service = pick(services, service, clone)
+      ref, label = ref_of(target)
+      id = [ clone["project"], label, service ].join("-").gsub(/[^\w.-]+/, "-")
+      origin = git(clone["path"], "remote", "get-url", "origin").strip
+      head = head_of(origin, ref) or raise Problem, "#{label} is not on origin (#{ref})."
+      if (now = record(id))
+        return now.merge("state" => "already up") if alive?(now) && now["commit"] == head
+
+        say(said, alive?(now) ? "#{id} is at #{now['commit'][0, 12]} and the head is now #{head[0, 12]}: starting it again there." : "#{id} had stopped: starting it again.")
+        stop_one(now)
+      end
+
+      directory = File.join(root, id)
+      copy = File.join(directory, "copy")
+      log = File.join(directory, "preview.log")
+      FileUtils.mkdir_p(directory)
+      FileUtils.rm_rf(copy)
+      File.open(log, "a") { |out| out.puts "--- #{Time.now.utc.iso8601} #{clone['project']} #{label} at #{head} (#{service})" }
+      say(said, "Copying #{clone['project']} at #{head[0, 12]} into #{copy}")
+      git(directory, "clone", "--quiet", "--shared", "--no-checkout", clone["path"], copy)
+      git(copy, "fetch", "--quiet", "--no-tags", origin, "+#{ref}:refs/factory/preview")
+      git(copy, "checkout", "--quiet", "--detach", head)
+      port = free_port
+      environment = { "FACTORY_PORT" => port.to_s, "GEMBANI_PORT" => port.to_s }
+      services[service]["setup"].each do |step|
+        say(said, "Setting up: #{step}")
+        ok = system(environment, "/bin/sh", "-c", step, chdir: copy, in: File::NULL, out: [ log, "a" ], err: [ log, "a" ])
+        next if ok
+
+        FileUtils.rm_rf(copy)
+        raise Problem, "Its setup `#{step}` failed. The end of #{log}:\n#{tail(log, 20)}"
+      end
+      say(said, "Starting #{service} on port #{port}: #{services[service]['run']}")
+      pid = Process.spawn(environment, "/bin/sh", "-c", services[service]["run"], chdir: copy, pgroup: true, in: File::NULL, out: [ log, "a" ], err: [ log, "a" ])
+      Process.detach(pid)
+      entry = { "id" => id, "project" => clone["project"], "target" => label, "ref" => ref, "service" => service, "commit" => head,
+        "port" => port, "url" => "http://localhost:#{port}", "pid" => pid, "started_at" => Time.now.utc.iso8601, "origin" => origin, "copy" => copy, "log" => log }
+      entry["pull_request"] = ref[%r{\Arefs/pull/(\d+)/head\z}, 1].to_i if ref.start_with?("refs/pull/")
+      entry["branch"] = ref.sub(%r{\Arefs/heads/}, "") if ref.start_with?("refs/heads/")
+      File.write(File.join(directory, "preview.json"), JSON.pretty_generate(entry))
+      unless answers?(port, pid, wait)
+        ended = alive?(entry) ? "" : " (it ended)"
+        stop_one(entry)
+        raise Problem, "#{service} did not answer on port #{port} within #{wait.to_i} seconds#{ended}. The end of #{log}:\n#{tail(log, 20)}"
+      end
+      entry.merge("state" => "started")
+    end
+
+    # Every preview here, with whether it still runs and whether its PR or branch has
+    # moved on GitHub since it started (`moved_to`), when that can be asked.
+    def list(look: true)
+      Dir.glob(File.join(root, "*", "preview.json")).sort.map do |file|
+        entry = JSON.parse(File.read(file))
+        entry["running"] = alive?(entry)
+        if look
+          now = begin
+            head_of(entry["origin"], entry["ref"])
+          rescue Problem
+            nil
+          end
+          entry["moved_to"] = now if now && now != entry["commit"]
+          entry["head_unknown"] = true unless now
+        end
+        entry
+      end
+    end
+
+    # Stops one (or `all`): its whole process group, then its copy. Its log stays.
+    def stop(which)
+      running = list(look: false)
+      chosen = which == "all" ? running : running.select { |entry| entry["id"] == which }
+      chosen = running if which.to_s.empty? && running.size == 1
+      raise Problem, "Which preview? #{running.map { |entry| entry['id'] }.join(', ')} (or all)." if which.to_s.empty? && running.size > 1
+      raise Problem, "No preview #{which} here#{running.empty? ? '' : ": #{running.map { |entry| entry['id'] }.join(', ')}"}." if chosen.empty? && !which.to_s.empty? && which != "all"
+
+      chosen.each { |entry| stop_one(entry) }
+      chosen
+    end
+
+    # One preview in a line, as `list` and the MCP tool say it.
+    def self.line(entry)
+      what = entry["pull_request"] ? "PR ##{entry['pull_request']}" : "branch #{entry['branch']}"
+      state = if !entry["running"] then " STOPPED: its process ended (the log says why: #{PROGRAM} preview log #{entry['id']})"
+      elsif entry["moved_to"] then " MOVED: the head is now #{entry['moved_to'][0, 12]}; `#{PROGRAM} preview #{entry['project']} #{entry['pull_request'] || entry['branch']} #{entry['service']}` starts it again there"
+      elsif entry["head_unknown"] then " (whether the head moved is not known: origin could not be asked)"
+      else ""
+      end
+      "#{entry['id']}: #{entry['project']} #{what} (#{entry['service']}) at #{entry['commit'][0, 12]} on #{entry['url']} since #{entry['started_at']}#{state}"
+    end
+
+    def log(id, lines = 100)
+      file = File.join(root, id.to_s, "preview.log")
+      raise Problem, "No preview #{id} here: `#{PROGRAM} preview list` names them." unless id.to_s.match?(/\A[\w.-]+\z/) && File.file?(file)
+
+      tail(file, lines)
+    end
+
+    # Tells the server what is up here, so a PR's page can say so. Only what it shows
+    # (no paths, no log); never in the way of the preview itself.
+    def report
+      return unless @settings.connected?
+
+      shown = list(look: false).select { |entry| entry["running"] }.map do |entry|
+        entry.select { |key, _| %w[project service commit port started_at pull_request branch].include?(key) }
+      end
+      @server.post("/machine/previews", "previews" => shown)
+    rescue Problem
+      nil
+    end
+
+    private
+
+    def say(said, text)
+      said.call(text) if said
+    end
+
+    def clone_of(project)
+      raise Problem, "No project named." if project.to_s.empty?
+
+      list, = @source.sync(project, force: true)
+      clone = list.first
+      raise Problem, "#{project}: #{clone['problem']}" if clone["problem"]
+
+      clone
+    end
+
+    def services_in(clone)
+      text, _, status = Open3.capture3("git", "-C", clone["path"], "cat-file", "blob", "origin/#{clone['base_branch']}:factory.yml")
+      require "yaml"
+      status.success? ? Services.from(YAML.safe_load(text)) : {}
+    rescue Psych::Exception
+      {}
+    end
+
+    def pick(services, service, clone)
+      where = "factory.yml on origin's #{clone['base_branch']} of #{clone['project']}"
+      raise Problem, "#{where} names no services: add `services:` beside `commands:` (e.g. `site: bin/rails s -p \"$FACTORY_PORT\"`)." if services.empty?
+      return service if service && services.key?(service)
+      raise Problem, "#{where} names no service #{service}: #{services.keys.join(', ')}." if service
+      raise Problem, "#{where} names #{services.size} services: say which (#{services.keys.join(', ')})." if services.size > 1
+
+      services.keys.first
+    end
+
+    # A PR (its number, as GitHub has it) or a branch, as the ref origin has it at.
+    def ref_of(target)
+      target = target.to_s.strip
+      number = target[/\A(?:#|pr-?)?(\d+)\z/i, 1]
+      return [ "refs/pull/#{number}/head", "pr-#{number}" ] if number
+      raise Problem, "#{target.inspect} is neither a PR number nor a branch name." unless target.match?(BRANCH) && !target.include?("..")
+
+      [ "refs/heads/#{target}", target ]
+    end
+
+    def head_of(origin, ref)
+      FileUtils.mkdir_p(root)
+      line = git(root, "ls-remote", origin, ref).lines.map(&:split).find { |_, name| name == ref }
+      line && line.first
+    end
+
+    def record(id)
+      file = File.join(root, id, "preview.json")
+      File.file?(file) ? JSON.parse(File.read(file)) : nil
+    end
+
+    def alive?(entry)
+      Process.kill(0, -entry["pid"].to_i)
+      true
+    rescue Errno::ESRCH, Errno::EPERM, RangeError
+      false
+    end
+
+    def stop_one(entry)
+      group = -entry["pid"].to_i
+      [ "TERM", "KILL" ].each do |signal|
+        break unless alive?(entry)
+
+        begin
+          Process.kill(signal, group)
+        rescue Errno::ESRCH, Errno::EPERM
+          break
+        end
+        50.times { break unless alive?(entry); sleep 0.1 }
+      end
+      directory = File.join(root, entry["id"].to_s)
+      raise Problem, "#{directory} is not a preview's directory." unless entry["id"].to_s.match?(/\A[\w.-]+\z/) && File.dirname(directory) == root
+
+      FileUtils.rm_rf(File.join(directory, "copy"))
+      FileUtils.rm_f(File.join(directory, "preview.json"))
+    end
+
+    def free_port
+      server = TCPServer.new("127.0.0.1", 0)
+      server.addr[1]
+    ensure
+      server.close if server
+    end
+
+    def answers?(port, pid, wait)
+      deadline = Time.now + wait.to_f
+      while Time.now < deadline
+        %w[127.0.0.1 ::1].each do |host|
+          begin
+            Socket.tcp(host, port, connect_timeout: 1).close
+            return true
+          rescue SystemCallError, SocketError, IOError
+            nil
+          end
+        end
+        return false unless alive?("pid" => pid)
+
+        sleep 0.2
+      end
+      false
+    end
+
+    def tail(file, lines)
+      File.file?(file) ? File.readlines(file).last(lines.to_i).join : ""
+    end
+
+    def git(directory, *arguments)
+      out, err, status = Open3.capture3({ "GIT_TERMINAL_PROMPT" => "0", "GIT_SSH_COMMAND" => "ssh -o BatchMode=yes -o ConnectTimeout=10" }, "git", "-C", directory, *arguments)
+      raise Problem, "git #{arguments.first} failed: #{err.strip.lines.last.to_s.strip}" unless status.success?
+
+      out
+    rescue SystemCallError => error
+      raise Problem, "git could not be run: #{error.message}"
+    end
+  end
+
+  # The local MCP server: every message goes to the server with the machine's token,
+  # except the tools answered here.
+  class Mcp
+    TOOL = {
+      "name" => "source",
+      "description" => "Where a project's source code is ON THIS MACHINE, brought up to date first: read it with your own file " \
+        "tools (read, grep, git log). Each project is this machine's own clone of its GitHub repository, at origin's base branch; " \
+        "every branch is fetched too, so a PR's change reads as `git -C <path> diff origin/<base>...origin/<its branch>` (get kind pr " \
+        "gives the branch). It is for reading: change nothing in it, work goes through start_workflow. Free, and answered by this " \
+        "machine alone: the server is asked only which projects there are. project: one project; without it, all of them.",
+      "inputSchema" => { "type" => "object", "properties" => { "project" => { "type" => "string", "description" => "A project's name, as get (kind projects) lists them." } } }
+    }.freeze
+
+    # Previews, answered here too: they run on this machine, for its person to look at.
+    PREVIEW_TOOLS = [
+      { "name" => "preview",
+        "description" => "Serve a PR or branch ON THIS MACHINE for the person here to look at, and give its http://localhost address: a copy of " \
+          "the project at the PR's head on GitHub (or the branch's), the service's setup run in it, the service started on a free port " \
+          "($FACTORY_PORT). The services are the project's factory.yml `services:` on origin's base branch. Asked again after the head " \
+          "moved, it starts it again there; at the same head it says it is already up. Free (no job, no model), and it never reaches " \
+          "the server's machines. Open one when the person asks to see a change; tell them the url. project, target (a PR number or a " \
+          "branch), service (needed when the project has several), timeout (seconds to wait for it to answer, default 120).",
+        "inputSchema" => { "type" => "object", "required" => %w[project target], "properties" => {
+          "project" => { "type" => "string" }, "target" => { "type" => "string", "description" => "A GitHub PR number, or a branch on origin." },
+          "service" => { "type" => "string" }, "timeout" => { "type" => "number" } } } },
+      { "name" => "preview_list",
+        "description" => "The previews running on this machine: project, PR or branch, service, commit, url, since, whether it still runs, " \
+          "and moved_to when its head has moved on GitHub since (preview again with the same arguments to follow it). Free.",
+        "inputSchema" => { "type" => "object", "properties" => {} } },
+      { "name" => "preview_stop",
+        "description" => "Stop a preview on this machine: everything it started (its process group) ends and its copy is removed; its log " \
+          "stays. id from preview_list, or all. Only when the person asks.",
+        "inputSchema" => { "type" => "object", "required" => %w[id], "properties" => { "id" => { "type" => "string" } } } },
+      { "name" => "preview_log",
+        "description" => "The end of a preview's log on this machine (setup and service output, every start of it). id from preview_list; lines (100).",
+        "inputSchema" => { "type" => "object", "required" => %w[id], "properties" => { "id" => { "type" => "string" }, "lines" => { "type" => "integer" } } } }
+    ].freeze
+    LOCAL = ([ TOOL["name"] ] + PREVIEW_TOOLS.map { |tool| tool["name"] }).freeze
+
+    def initialize(settings, input: $stdin, output: $stdout)
+      @settings = settings
+      @server = Server.new(settings.url, settings.token)
+      @source = Source.new(@server)
+      @input = input
+      @output = output
+      @output.sync = true
+    end
+
+    # While a session is open its machine's copies follow origin by themselves: looked at
+    # every FOLLOW_SECONDS (the server is asked where each base is; git fetches only when
+    # a copy is behind or has not fetched for a while).
+    FOLLOW_SECONDS = 30
+
+    def follow
+      Thread.new do
+        loop do
+          begin
+            @source.sync if @settings.connected?
+          rescue StandardError
+            nil # the next look tries again; the source tool says what is wrong when asked
+          end
+          sleep((Gembani.env("FOLLOW_SECONDS") || FOLLOW_SECONDS).to_f)
+        end
+      end
+    end
+
+    def run
+      follow
+      while (line = @input.gets)
+        line = line.strip
+        next if line.empty?
+
+        message = begin
+          JSON.parse(line)
+        rescue JSON::ParserError
+          next
+        end
+        next unless message.is_a?(Hash)
+
+        handle(line, message)
+      end
+    end
+
+    private
+
+    def handle(line, message)
+      id = message["id"]
+      name = message.dig("params", "name")
+      return say(id, local(name, message.dig("params", "arguments") || {})) if message["method"] == "tools/call" && LOCAL.include?(name) && id
+      return refuse(id, "This machine is not connected to Factory: run `#{PROGRAM} setup` (or set GEMBANI_URL and GEMBANI_TOKEN in #{@settings.file}).") unless @settings.connected?
+
+      response = @server.mcp(line)
+      return unless id # a notification: nothing to say back
+
+      case response.code.to_i
+      when 200 then @output.puts(message["method"] == "tools/list" ? with_tool(response.body.to_s.strip) : response.body.to_s.strip)
+      when 401 then refuse(id, Server::REFUSED)
+      else refuse(id, Server.said(response).empty? ? "Factory answered #{response.code}." : Server.said(response))
+      end
+    rescue Problem => error
+      refuse(id, error.message)
+    end
+
+    def with_tool(body)
+      answer = JSON.parse(body)
+      answer["result"]["tools"] = answer["result"]["tools"] + [ TOOL ] + PREVIEW_TOOLS if answer.dig("result", "tools").is_a?(Array)
+      JSON.generate(answer)
+    rescue JSON::ParserError
+      body
+    end
+
+    def local(name, arguments)
+      return source(arguments) if name == TOOL["name"]
+
+      previews = Preview.new(@server, @source, @settings)
+      result = case name
+      when "preview"
+        previews.start(arguments["project"].to_s, arguments["target"].to_s, arguments["service"].to_s.empty? ? nil : arguments["service"].to_s,
+          wait: (arguments["timeout"] || Preview::WAIT_SECONDS).to_f)
+      when "preview_list" then { "previews" => previews.list.map { |entry| entry.merge("said" => Preview.line(entry)) } }
+      when "preview_stop" then { "stopped" => previews.stop(arguments["id"].to_s.empty? ? "-" : arguments["id"].to_s).map { |entry| entry["id"] } }
+      when "preview_log" then { "log" => previews.log(arguments["id"].to_s, (arguments["lines"] || 100).to_i) }
+      end
+      { "content" => [ { "type" => "text", "text" => JSON.generate(result) } ], "structuredContent" => result, "isError" => false }
+    rescue Problem => error
+      { "content" => [ { "type" => "text", "text" => error.message } ], "isError" => true }
+    ensure
+      previews.report if previews && name != "preview_log"
+    end
+
+    def source(arguments)
+      project = arguments["project"].to_s.strip
+      list, note = @source.sync(project.empty? ? nil : project)
+      result = { "projects" => list }
+      result["note"] = note if note
+      { "content" => [ { "type" => "text", "text" => JSON.generate(result) } ], "structuredContent" => result, "isError" => false }
+    rescue Problem => error
+      { "content" => [ { "type" => "text", "text" => error.message } ], "isError" => true }
+    end
+
+    def say(id, result)
+      @output.puts(JSON.generate({ "jsonrpc" => "2.0", "id" => id, "result" => result }))
+    end
+
+    def refuse(id, text)
+      @output.puts(JSON.generate({ "jsonrpc" => "2.0", "id" => id, "error" => { "code" => -32_000, "message" => text } })) if id
+    end
+  end
+
+  # The commands a person types.
+  class Cli
+    # Where a machine's Paneyard says it is, when PANEYARD_URL does not.
+    PANEYARD_FILE = "~/.local/state/herdr/plugins/paneyard/url"
+
+    def initialize(arguments, out: $stdout)
+      @arguments = arguments
+      @out = out
+      @settings = Settings.new
+    end
+
+    # As the program starts: what an older version kept is moved first (Moves), and a person
+    # running it by an old name is told its new one. Both on stderr, never on stdout, which
+    # is MCP's for `mcp`. `called` is the name it was run by: the shim's (GEMBANI_CALLED_AS,
+    # not passed on to what this runs), else this file's own.
+    def self.main(arguments)
+      shim = ENV.delete("GEMBANI_CALLED_AS")
+      called = shim || File.basename(__FILE__)
+      Moves.run.each { |line| warn "#{PROGRAM}: #{line}" }
+      cli = new(arguments)
+      warn cli.renamed(called, shim) if OLD_NAMES.include?(called)
+      cli.run
+    end
+
+    def renamed(called, shim)
+      url = @settings.url.empty? ? "<server>" : @settings.url
+      if shim
+        "#{called} is now called #{PROGRAM} (#{File.expand_path(__FILE__)}): use `#{PROGRAM}` from now on; this name works for one more version. " \
+          "`#{PROGRAM} setup` connects Claude Code to it as #{PROGRAM}."
+      else
+        "#{called} is now called #{PROGRAM}: this name works for one more version. `#{OLD_NAMES.first} update` (or `curl -fsSL #{url}/client/install.sh | sh`) " \
+          "installs #{PROGRAM} beside it; then use `#{PROGRAM}`, and `#{PROGRAM} setup` connects Claude Code to it as #{PROGRAM}."
+      end
+    end
+
+    def run
+      case @arguments.first
+      when "mcp" then Mcp.new(@settings).run
+      when "setup" then setup
+      when "login" then login(positional)
+      when "logout" then logout
+      when "update" then update
+      when "sync" then @arguments.include?("--watch") ? watch : report(true)
+      when "status" then status
+      when "work" then work
+      when "preview" then preview
+      when "version", "--version" then @out.puts VERSION
+      else
+        @out.puts USAGE
+        exit(@arguments.empty? || %w[help -h --help].include?(@arguments.first) ? 0 : 2)
+      end
+    rescue Problem => error
+      warn "#{PROGRAM}: #{error.message}"
+      exit 1
+    end
+
+    private
+
+    def option(name)
+      at = @arguments.index(name)
+      at && @arguments[at + 1]
+    end
+
+    # The first argument after the command that is neither a flag nor a flag's value.
+    def positional
+      rest = @arguments.drop(1)
+      rest.each_with_index { |word, at| return word unless word.start_with?("-") || %w[--url --name].include?(rest[at - 1]) && at.positive? }
+      option("--url")
+    end
+
+    def server
+      Server.new(@settings.url, @settings.token)
+    end
+
+    def not_connected
+      Problem.new("This machine is not signed in to Factory: run `#{PROGRAM} setup` (or `#{PROGRAM} login`).")
+    end
+
+    # Signs this machine in, as the person approves it, unless it already is. A token
+    # given in GEMBANI_TOKEN or FACTORY_TOKEN (the operator's `machine:register`) is saved instead.
+    def setup
+      url = (positional || ask("Where is Factory? (e.g. https://factory.example.com)", @settings.url)).to_s.strip.chomp("/")
+      raise Problem, "Setup needs where Factory is." if url.empty?
+
+      if Gembani.env("TOKEN").nil?
+        login(url)
+      else
+        @settings.write(url, Gembani.env("TOKEN").strip)
+        @out.puts "Connected to #{url} as #{server.get('/machine/repositories')['machine']}. Saved in #{@settings.file} (yours alone to read)."
+      end
+      report(true)
+      connect_claude unless @arguments.include?("--no-claude")
+      @out.puts "This machine can use Factory from Claude now. Running jobs here as well is optional: `#{PROGRAM} work` says what it needs."
+    end
+
+    # The device sign-in: a code the person approves on the server, signed in with GitHub.
+    # The token comes back once and goes straight to the machine's file, never to the screen.
+    def login(url)
+      url = (url || @settings.url).to_s.strip.chomp("/")
+      url = ask("Where is Factory? (e.g. https://factory.example.com)", nil).to_s.strip.chomp("/") if url.empty?
+      raise Problem, "Login needs where Factory is: `#{PROGRAM} login https://factory.example.com`." if url.empty?
+
+      if @settings.connected? && @settings.url == url
+        begin
+          name = server.get("/machine/repositories")["machine"]
+          return @out.puts("This machine is already signed in to #{url} as #{name}. `#{PROGRAM} logout` first to sign in again.")
+        rescue Server::Refused
+          nil # revoked or unknown: sign in afresh
+        end
+      end
+      anonymous = Server.new(url)
+      started = anonymous.post("/client/login", "name" => option("--name") || Socket.gethostname.split(".").first)
+      @out.puts "To sign this machine in, open\n\n  #{started['url']}\n\nsign in with GitHub, and approve the code #{started['code']} (for #{started['name']})."
+      @out.puts "It expires in #{started['expires_in'].to_i / 60} minutes. Waiting..."
+      @out.flush
+      open_browser(started["url"]) unless @arguments.include?("--no-browser")
+      deadline = Time.now + started["expires_in"].to_i
+      pause = (Gembani.env("POLL_SECONDS") || started["interval"] || 2).to_f
+      loop do
+        raise Problem, "Nobody approved the code in time: run `#{PROGRAM} login` again." if Time.now > deadline
+
+        sleep pause
+        answer = anonymous.post("/client/login/claim", "secret" => started["secret"])
+        next unless answer["state"] == "approved"
+
+        @settings.write(url, answer["token"])
+        @out.puts "Signed in to #{url}: this machine is #{answer['machine']}, #{answer['user']}'s. Its token is in #{@settings.file} (yours alone to read)."
+        return
+      end
+    end
+
+    # Forgets the token here, and revokes it on the server so a copy is no use either.
+    def logout
+      raise not_connected unless @settings.connected?
+
+      said = begin
+        name = server.delete("/machine")["machine"]
+        "#{name} is signed out of #{@settings.url}: its token is revoked there and forgotten here."
+      rescue Server::Refused
+        "The server no longer knows this token; it is forgotten here."
+      rescue Server::Unreachable => error
+        "#{error.message} The token is forgotten here, but still works: revoke this machine on the server's Machines page."
+      end
+      @settings.forget
+      @out.puts said
+      @out.puts "#{Gembani.env_name('TOKEN')} is still set in this shell's environment." if Gembani.env("TOKEN")
+    end
+
+    # Replaces this file with the server's current client: written beside it, checked, then
+    # renamed over it, so it is the old one or the new one, never half of either. Run by an
+    # old name (a copy an older `factory update` left as factory), it puts the program beside
+    # itself under its new name instead, and leaves the old one as it is.
+    def update
+      raise Problem, "Where is Factory? Run `#{PROGRAM} login <server-url>` first." if @settings.url.empty?
+
+      running = File.realpath(__FILE__)
+      target = OLD_NAMES.include?(File.basename(running)) ? File.join(File.dirname(running), PROGRAM) : running
+      _, tracked = Open3.capture2e("git", "-C", File.dirname(target), "ls-files", "--error-unmatch", File.basename(running))
+      raise Problem, "#{running} is part of a git checkout: update it with git, not with `#{PROGRAM} update`." if tracked.success?
+
+      body = server.file("/client/#{PROGRAM}")
+      newer = body[/^\s*VERSION = "([^"]+)"/, 1] or raise Problem, "What the server sent is not #{PROGRAM}."
+      had = target == running ? VERSION : File.file?(target) && File.read(target)[/^\s*VERSION = "([^"]+)"/, 1]
+      return @out.puts("#{PROGRAM} #{had} is the server's current version: nothing to update.") if newer == had
+
+      fresh = File.join(File.dirname(target), ".#{File.basename(target)}.#{Process.pid}")
+      begin
+        File.open(fresh, File::WRONLY | File::CREAT | File::EXCL, 0o755) { |out| out.write(body) }
+        checked, status = Open3.capture2e(RbConfig.ruby, "-c", fresh)
+        raise Problem, "What the server sent does not run here: #{checked.strip}" unless status.success?
+
+        File.chmod(File.stat(File.exist?(target) ? target : running).mode & 0o777 | 0o500, fresh)
+        File.rename(fresh, target)
+      rescue SystemCallError => error
+        raise Problem, "#{target} could not be replaced: #{error.message}"
+      ensure
+        FileUtils.rm_f(fresh)
+      end
+      return @out.puts("Updated #{PROGRAM} from #{VERSION} to #{newer} (#{target}).") if target == running
+
+      @out.puts "Installed #{PROGRAM} #{newer} as #{target}#{" (it was #{had})" if had}. #{running} is its old name and is left as it is: " \
+        "use `#{PROGRAM}` from now on, and run `#{PROGRAM} setup` to connect Claude Code to it as #{PROGRAM}."
+    end
+
+    def status
+      @out.puts "#{PROGRAM} #{VERSION} (#{File.expand_path(__FILE__)})"
+      unless @settings.url.empty?
+        begin
+          current = Server.new(@settings.url).get("/client/version")
+          newer = Gem::Version.new(current["version"]) > Gem::Version.new(VERSION)
+          @out.puts newer ? "  An update is available: #{current['version']}. Run `#{PROGRAM} update`." : "  The server's current version."
+          @out.puts "  The server no longer accepts this version (#{current['oldest']} or newer): run `#{PROGRAM} update`." if Gem::Version.new(current["oldest"]) > Gem::Version.new(VERSION)
+        rescue Problem, ArgumentError => error
+          @out.puts "  Whether an update is available is not known: #{error.message}"
+        end
+      end
+      missing = needed_for_work
+      @out.puts "This machine can: #{@settings.connected? ? 'use Factory from Claude' : 'nothing yet (not signed in)'}" \
+        "#{missing.empty? ? ', and run jobs (`' + PROGRAM + ' work`)' : '. It cannot run jobs: ' + missing.map { |need| need.split(':').first }.join(', ') + ' missing (optional)'}."
+      raise not_connected unless @settings.connected?
+
+      report(false)
+    end
+
+    def report(sync)
+      raise not_connected unless @settings.connected?
+
+      source = Source.new(server)
+      list, note = source.sync(nil, force: sync)
+      @out.puts "Factory: #{@settings.url}" unless sync
+      @out.puts note if note
+      @out.puts "No projects yet: the server names those your GitHub account can write to." if list.empty?
+      list.each do |project|
+        state = project["problem"] ? "PROBLEM: #{project['problem']}" : "#{project['base_branch']} at #{project['commit'].to_s[0, 12]}"
+        @out.puts "  #{project['project']}: #{project['path']} (#{state})#{" #{project['note']}" if project['note']}"
+      end
+    end
+
+    def watch
+      raise not_connected unless @settings.connected?
+
+      source = Source.new(server)
+      at = {}
+      loop do
+        begin
+          source.sync.first.each do |project|
+            now = project["problem"] || project["commit"]
+            @out.puts "#{Time.now.strftime('%H:%M:%S')} #{project['project']}: #{project['problem'] ? "PROBLEM: #{now}" : "#{project['base_branch']} at #{now.to_s[0, 12]}"}" if at[project["project"]] != now
+            at[project["project"]] = now
+          end
+        rescue Problem => error
+          @out.puts "#{Time.now.strftime('%H:%M:%S')} #{error.message}"
+        end
+        @out.flush
+        sleep((Gembani.env("FOLLOW_SECONDS") || Mcp::FOLLOW_SECONDS).to_f)
+      end
+    end
+
+    # Previews run here, for this machine's person: no `work` role, nothing spent. Lab is
+    # told what is up afterwards, whatever happened.
+    def preview
+      raise not_connected unless @settings.connected?
+
+      previews = Preview.new(server, Source.new(server), @settings)
+      words = @arguments.drop(1).each_with_index.reject { |word, at| word.start_with?("--") || %w[--timeout --lines].include?(@arguments[at]) }.map(&:first)
+      case words.first
+      when "list"
+        list = previews.list
+        @out.puts "Nothing is being previewed here." if list.empty?
+        list.each { |entry| @out.puts Preview.line(entry) }
+      when "stop"
+        previews.stop(words[1]).each { |entry| @out.puts "Stopped #{entry['id']}: its processes ended and its copy is removed (its log stays: #{entry['log']})." }
+      when "log"
+        @out.puts previews.log(words[1], (option("--lines") || 100).to_i)
+      when nil
+        raise Problem, "Usage: #{PROGRAM} preview <project> <pr-number|branch> [service] | list | stop [id|all] | log <id>"
+      else
+        raise Problem, "Usage: #{PROGRAM} preview <project> <pr-number|branch> [service]" unless words[1]
+
+        entry = previews.start(words[0], words[1], words[2], wait: (option("--timeout") || Preview::WAIT_SECONDS).to_f,
+          said: ->(text) { @out.puts(text); @out.flush })
+        @out.puts entry["state"] == "already up" ? "Already up at #{entry['commit'][0, 12]} (the head): #{entry['id']}." : "Up: #{entry['id']} at #{entry['commit'][0, 12]}, its log in #{entry['log']}. Stop it with `#{PROGRAM} preview stop #{entry['id']}`."
+        @out.puts entry["url"]
+      end
+    ensure
+      previews.report if previews
+    end
+
+    # Claude Code runs `gembani mcp` as the user's MCP server "gembani". An entry an older
+    # version made, "factory" (running factory mcp or factory-mcp), is removed once the new
+    # one is written, never before; one in a project of its own (local scope, which setup
+    # never made) is only named. Sessions already open keep the old entry until they end:
+    # the old name still runs this program, and the moved files are linked.
+    def connect_claude
+      command = [ RbConfig.ruby, installed_program, "mcp" ]
+      old = old_claude_entries
+      gone = old.select { |entry| entry["scope"] == "user" && !entry["runs"] }
+      gone.each { |entry| @out.puts "Claude Code's \"#{entry['name']}\" MCP server runs #{entry['program']}, which no longer exists: it is replaced by \"#{PROGRAM}\"." }
+      unless on_path?("claude")
+        @out.puts "Claude Code is not on this PATH. Where it is, run: claude mcp add --scope user #{PROGRAM} -- #{command.join(' ')}"
+        old.select { |entry| entry["scope"] == "user" }.each { |entry| @out.puts "  then: claude mcp remove --scope user #{entry['name']}" }
+        return
+      end
+      Open3.capture2e("claude", "mcp", "remove", "--scope", "user", PROGRAM) if claude_servers.key?(PROGRAM)
+      said, status = Open3.capture2e("claude", "mcp", "add", "--scope", "user", PROGRAM, "--", *command)
+      unless status.success?
+        @out.puts "Claude Code could not be connected: #{said.strip.lines.last}"
+        old.each { |entry| @out.puts "Its old \"#{entry['name']}\" entry was left as it is." } if old.any?
+        return
+      end
+      @out.puts "Claude Code is connected: new sessions have Factory's tools, as mcp__#{PROGRAM}__* (sessions already open keep theirs until they end)."
+      old.each do |entry|
+        if entry["scope"] == "user"
+          said, status = Open3.capture2e("claude", "mcp", "remove", "--scope", "user", entry["name"])
+          @out.puts status.success? ? "Removed Claude Code's old \"#{entry['name']}\" MCP server (#{entry['program']})." : "Claude Code's old \"#{entry['name']}\" MCP server could not be removed: #{said.strip.lines.last}"
+        else
+          @out.puts "Claude Code also has an old \"#{entry['name']}\" MCP server in #{entry['project']} (#{entry['program']}): there, `claude mcp remove --scope local #{entry['name']}`."
+        end
+      end
+    end
+
+    # The program Claude Code should run: this one under its own name, beside it when this
+    # is a copy under an old name.
+    def installed_program
+      here = File.expand_path(__FILE__)
+      named = File.join(File.dirname(here), PROGRAM)
+      OLD_NAMES.include?(File.basename(here)) && File.file?(named) ? named : here
+    end
+
+    # Claude Code's own file of settings, where its user-scope MCP servers are.
+    def claude_file
+      File.join(ENV["CLAUDE_CONFIG_DIR"].to_s.empty? ? Dir.home : ENV["CLAUDE_CONFIG_DIR"], ".claude.json")
+    end
+
+    def claude_settings
+      JSON.parse(File.read(claude_file))
+    rescue SystemCallError, JSON::ParserError
+      {}
+    end
+
+    def claude_servers
+      servers = claude_settings["mcpServers"]
+      servers.is_a?(Hash) ? servers : {}
+    end
+
+    # The entries an older version made: named after an old name and running one of its
+    # programs ("program": the file it runs; "runs": whether that file is still there).
+    def old_claude_entries
+      settings = claude_settings
+      places = [ [ "user", nil, settings["mcpServers"] ] ]
+      places += settings["projects"].map { |project, held| [ "local", project, held.is_a?(Hash) ? held["mcpServers"] : nil ] } if settings["projects"].is_a?(Hash)
+      places.flat_map do |scope, project, servers|
+        next [] unless servers.is_a?(Hash)
+
+        servers.select { |name, entry| OLD_NAMES.include?(name) && entry.is_a?(Hash) }.map do |name, entry|
+          words = [ entry["command"], *Array(entry["args"]) ].map(&:to_s)
+          program = words.find { |word| OLD_NAMES.include?(File.basename(word)) }
+          next unless program
+
+          { "name" => name, "scope" => scope, "project" => project, "program" => program, "runs" => File.file?(File.expand_path(program)) || !program.include?("/") }
+        end.compact
+      end
+    end
+
+    def paneyard_url
+      return ENV["PANEYARD_URL"] unless ENV["PANEYARD_URL"].to_s.empty?
+
+      file = File.expand_path(PANEYARD_FILE)
+      File.read(file).strip if File.file?(file)
+    end
+
+    # bin/machine, from a checkout of Lab: running jobs is not yet part of this one file.
+    def machine_role
+      File.expand_path("machine", Gembani.env("LAB") ? File.join(Gembani.env("LAB"), "bin") : __dir__)
+    end
+
+    # What running jobs here needs and this machine has not got, each said plainly.
+    def needed_for_work
+      missing = []
+      missing << "Paneyard: the job queue that runs each job as its own agent session; none was found here (no PANEYARD_URL, no #{PANEYARD_FILE})" unless paneyard_url
+      missing << "a checkout of Lab: running jobs still starts its bin/machine; set GEMBANI_LAB=/path/to/lab" unless File.file?(machine_role)
+      missing
+    end
+
+    # Running jobs is optional: a machine without what it needs is told so, and that it
+    # can still use Factory from Claude, with its work running on another machine.
+    def work
+      raise not_connected unless @settings.connected?
+
+      missing = needed_for_work
+      unless missing.empty?
+        @out.puts "This machine does not run jobs: it needs"
+        missing.each { |need| @out.puts "  - #{need}" }
+        @out.puts "Using Factory from Claude (`#{PROGRAM} setup`, then any Claude Code session) needs none of this: its jobs run on a machine that has them."
+        exit 1
+      end
+      exec({ "FACTORY_URL" => @settings.url, "FACTORY_TOKEN" => @settings.token }, machine_role)
+    end
+
+    def on_path?(program)
+      ENV["PATH"].to_s.split(File::PATH_SEPARATOR).any? { |directory| File.executable?(File.join(directory, program)) }
+    end
+
+    # Opens the address where there is a browser to open it in; printing it is enough elsewhere.
+    def open_browser(address)
+      opener = RbConfig::CONFIG["host_os"] =~ /darwin/ ? "open" : "xdg-open"
+      return unless on_path?(opener)
+      return if opener == "xdg-open" && ENV["DISPLAY"].to_s.empty? && ENV["WAYLAND_DISPLAY"].to_s.empty?
+
+      pid = Process.spawn(opener, address, %i[out err] => File::NULL)
+      Process.detach(pid)
+    rescue SystemCallError
+      nil
+    end
+
+    def ask(question, default)
+      $stderr.print(default.to_s.empty? ? "#{question}: " : "#{question} [#{default}]: ")
+      said = $stdin.gets.to_s.strip
+      said.empty? ? default : said
+    end
+  end
+end
+
+Gembani::Cli.main(ARGV) if $PROGRAM_NAME == __FILE__

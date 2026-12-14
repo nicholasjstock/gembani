@@ -1,0 +1,150 @@
+require_relative "../test_helper"
+
+# bin/gembani as a person installs and uses it: signing a machine in with a code,
+# signing it out, the version it sends, updating itself, and running jobs as an
+# option. The program runs for real against a fake server.
+class FactoryClientTest < ClientTest
+  def setup
+    @asked = []
+    @approved = false
+    @oldest = "2.0"
+    @server = FakeServer.new { |*request| answer(*request) }
+    @home = File.join(@sandbox, "home")
+    @file = File.join(@home, ".config/gembani/machine.env")
+    @client = File.join(@sandbox, "bin", "gembani") # an installed copy, not this checkout
+    FileUtils.mkdir_p([ File.dirname(@file), File.dirname(@client) ])
+    FileUtils.cp(PROGRAM, @client)
+    @client_environment = { "GEMBANI_ENV" => @file, "GEMBANI_SOURCE" => File.join(@home, "source"), "GEMBANI_POLL_SECONDS" => "0.1" }
+  end
+
+  def teardown
+    @server.stop
+  end
+
+  test "a machine signs itself in with a code, keeps its token for its owner alone, and signs out" do
+    said = +""
+    Open3.popen2e(@client_environment, "ruby", @client, "login", @server.url, "--name", "bobs-mac", "--no-browser") do |input, output, waiter|
+      input.close
+      reader = Thread.new { output.each_line { |line| said << line } }
+      wait_for(said, /approve the code ABCD-EFGH/)
+      assert_match "#{@server.url}/machines/approve?code=ABCD-EFGH", said
+      @approved = true
+      assert waiter.value.success?, said
+      reader.join
+      assert_match "this machine is bobs-mac, bob's", said
+    end
+    assert_equal({ "name" => "bobs-mac" }, JSON.parse(@asked.find { |request, _, _| request == "POST /client/login" }[2]))
+    assert_match "GEMBANI_TOKEN=fm_minted", File.read(@file)
+    assert_match "FACTORY_TOKEN=fm_minted", File.read(@file), "still said by its old name too, for an older copy of the client here"
+    assert_equal "600", format("%o", File.stat(@file).mode & 0o777)
+    assert_no_match "fm_minted", said
+    assert_no_match "fl_secret", said, "nor the secret it polled with"
+    assert_match "already signed in to #{@server.url} as bobs-mac", client("login", @server.url)
+
+    assert_match "bobs-mac is signed out of #{@server.url}: its token is revoked there and forgotten here", client("logout")
+    assert_includes @asked.map(&:first), "DELETE /machine"
+    assert_no_match "_TOKEN", File.read(@file)
+    assert_match "GEMBANI_URL=#{@server.url}", File.read(@file), "where the server is stays"
+  end
+
+  test "it says its version with every request, and passes on the server's words when that is too old" do
+    File.write(@file, "FACTORY_URL=#{@server.url}\nFACTORY_TOKEN=fm_minted\n") # as an older version wrote it
+    @oldest = "99.0"
+    called = only(mcp({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get", arguments: {} } }))
+    assert_match "Update it with `gembani update`", called.dig("error", "message")
+    assert_match "gembani: This client is too old. Update it with `gembani update`", client("sync", success: false)
+    assert_equal [ Gembani::VERSION ], @asked.map { |_, head, _| head[/X-Gembani-Client: (.*)\r/i, 1] }.uniq
+  end
+
+  test "update replaces the program with the server's, whole, and says from which version to which" do
+    File.write(@client, File.read(@client).sub(/VERSION = "[^"]+"/, 'VERSION = "1.9"'))
+    File.chmod(0o755, @client)
+    File.write(@file, "GEMBANI_URL=#{@server.url}\n")
+    assert_match "An update is available: #{Gembani::VERSION}. Run `gembani update`.", client("status", success: false)
+
+    assert_match "Updated gembani from 1.9 to #{Gembani::VERSION} (#{File.realpath(@client)})", client("update")
+    assert_equal File.read(PROGRAM), File.read(@client)
+    assert File.executable?(@client)
+    assert_equal [ "gembani" ], Dir.children(File.dirname(@client)), "nothing left beside it"
+    assert_match "is the server's current version: nothing to update", client("update")
+
+    said, status = Open3.capture2e(@client_environment.merge("FACTORY_URL" => @server.url), "ruby", PROGRAM, "update")
+    assert_not status.success?
+    assert_match "is part of a git checkout: update it with git", said
+  end
+
+  test "an older factory updates into gembani: its update fetches gembani, which run as factory says so and puts gembani beside it" do
+    old = File.join(@sandbox, "old-bin", "factory")
+    FileUtils.mkdir_p(File.dirname(old))
+    File.write(old, File.read(PROGRAM).sub('PROGRAM = "gembani"', 'PROGRAM = "factory"').sub(/VERSION = "[^"]+"/, 'VERSION = "2.1"'), perm: 0o755)
+    File.write(@file, "FACTORY_URL=#{@server.url}\n")
+    said, status = Open3.capture2e(@client_environment, "ruby", old, "update")
+    assert status.success?, said
+    assert_match "Updated factory from 2.1 to #{Gembani::VERSION}", said, "the old program fetched /client/factory, which is gembani now"
+    assert_equal File.read(PROGRAM), File.read(old)
+
+    out, err, status = Open3.capture3(@client_environment, "ruby", old, "update")
+    assert status.success?, err
+    assert_match "factory is now called gembani: this name works for one more version. `factory update` (or `curl -fsSL #{@server.url}/client/install.sh | sh`)", err
+    assert_match "Installed gembani #{Gembani::VERSION} as #{File.join(File.dirname(old), 'gembani')}.", out
+    assert_equal File.read(PROGRAM), File.read(File.join(File.dirname(old), "gembani"))
+    assert File.executable?(File.join(File.dirname(old), "gembani"))
+    assert_equal [ "factory", "gembani" ], Dir.children(File.dirname(old)).sort, "the old one is left as it is, nothing else beside it"
+    assert_match "gembani #{Gembani::VERSION} is the server's current version: nothing to update", Open3.capture2e(@client_environment, "ruby", old, "update").first
+  end
+
+  test "running jobs is optional: without Paneyard or Lab here, work says what is missing and that Claude does not need it" do
+    File.write(@file, "GEMBANI_URL=#{@server.url}\nGEMBANI_TOKEN=fm_unused\n")
+    said = client("work", success: false)
+    assert_match "This machine does not run jobs: it needs", said
+    assert_match "- Paneyard: the job queue that runs each job as its own agent session; none was found here", said
+    assert_match "- a checkout of Lab", said
+    assert_match "Using Factory from Claude (`gembani setup`, then any Claude Code session) needs none of this", said
+    assert_no_match(/Error|\.rb:\d+/, said)
+
+    assert_match "This machine can: use Factory from Claude. It cannot run jobs: Paneyard, a checkout of Lab missing (optional).", client("status", success: false)
+    said = client("work", success: false, "PANEYARD_URL" => "http://127.0.0.1:9")
+    assert_no_match "Paneyard:", said
+    assert_match "- a checkout of Lab", said
+  end
+
+  private
+
+  def answer(method, path, head, body)
+    request = "#{method} #{path}"
+    @asked << [ request, head, body ]
+    case request
+    when "GET /client/version" then [ 200, { program: "gembani", version: Gembani::VERSION, oldest: @oldest } ]
+    when "GET /client/gembani", "GET /client/factory" then [ 200, File.read(PROGRAM) ]
+    when "POST /client/login"
+      [ 200, { secret: "fl_secret", code: "ABCD-EFGH", name: "bobs-mac", url: "#{@server.url}/machines/approve?code=ABCD-EFGH", expires_in: 600, interval: 1 } ]
+    when "POST /client/login/claim"
+      [ 200, @approved ? { state: "approved", machine: "bobs-mac", user: "bob", token: "fm_minted" } : { state: "pending" } ]
+    else
+      return [ 426, { error: "This client is too old. Update it with `gembani update`, then try again." } ] unless @oldest == "2.0"
+      return [ 401, "" ] unless head.include?("Bearer fm_minted")
+
+      [ 200, { machine: "bobs-mac", repositories: [] } ]
+    end
+  end
+
+  def client(*arguments, success: true, **environment)
+    said, status = Open3.capture2e(@client_environment.merge(environment.transform_keys(&:to_s)), "ruby", @client, *arguments)
+    assert_equal success, status.success?, said
+    said
+  end
+
+  def mcp(*messages)
+    out, = Open3.capture2(@client_environment, "ruby", @client, "mcp", stdin_data: messages.map { |message| JSON.generate(message) }.join("\n") + "\n")
+    out.lines.map { |line| JSON.parse(line) }
+  end
+
+  def wait_for(text, pattern, seconds: 20)
+    deadline = Time.now + seconds
+    until (found = text.match(pattern))
+      flunk "never said #{pattern.inspect}: #{text}" if Time.now > deadline
+      sleep 0.05
+    end
+    found
+  end
+end
