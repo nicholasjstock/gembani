@@ -22,7 +22,7 @@ Or run it from a clone of this repository (`bin/gembani setup https://<factory>`
 ## Update
 
 ```sh
-gembani status   # your version, and whether the server has a newer one
+gembani status   # among the rest: your version, and whether the server has a newer one
 gembani update   # replace this program with the server's current version
 ```
 
@@ -36,7 +36,8 @@ repository) is updated with `git pull` instead.
 | `gembani setup [server-url]` | Sign in, fetch the projects' source, connect Claude Code |
 | `gembani login [server-url]` | Sign this machine in (`--name NAME`, `--no-browser`) |
 | `gembani logout` | Revoke this machine's token on the server and forget it here |
-| `gembani status` | Version, updates, what this machine is connected to and can do |
+| `gembani status` | What this machine is running now, then its version, updates and connections (`--lines N`) |
+| `gembani dashboard` | The same as a live page on localhost (`--port N`, `--no-browser`) |
 | `gembani update` | Replace the program with the server's current version |
 | `gembani sync [--watch]` | Bring the source copies up to date now (`--watch`: keep doing it) |
 | `gembani mcp` | The local MCP server Claude Code runs (stdin/stdout) |
@@ -67,6 +68,34 @@ It runs the PR's code on your machine, as you: preview only changes you would ru
 
 Using Factory from Claude does not need `work`. `work` also needs Paneyard on the machine and a checkout of Lab,
 the Factory server's repository, which is private (`GEMBANI_LAB=/path/to/lab`).
+
+## What this machine is running
+
+On a machine with [Paneyard](https://github.com/nicholasjstock/paneyard), `gembani status` and `gembani dashboard`
+show what it is doing:
+
+- jobs running: workspace, title, driver and model, for how long, and the end of each one's terminal
+- jobs queued and held, each with why: another job first, no free slot, or Lab's execution budget
+- slots in use, the 5-hour and weekly subscription windows, and Lab's budget pools
+- load, memory, disk, and the worktrees each repository has, with how many no live job is using
+- what finished lately: outcome, how long it took, what it cost
+
+`status` prints it once (`--lines N` of each terminal, 3 by default). `dashboard` serves the same as a page that
+updates itself, until ctrl-c. It listens on 127.0.0.1 only, and its address carries a key made for that run: use
+the address the command prints. The page only reads, but for two buttons:
+
+- **attach** opens a terminal here on the command Paneyard gives for the job (`GEMBANI_TERMINAL="xterm -e"` names
+  the terminal). With no screen to open one on, it shows the command.
+- **cancel** takes a queued job out of the queue, or, after asking, closes a running one's session.
+
+Paneyard supplies the jobs (`PANEYARD_URL`, else where its herdr plugin says it is). Signed in to Factory, each job
+Lab started also gets its Lab run, piece and links, and the budget pools and held jobs are added. When Lab cannot
+be reached, or you are not signed in, Paneyard's side is shown alone, and says so. Nothing of Lab's is sent to
+Paneyard. Workflows, PRs and decisions stay in Lab. Jobs on other machines are only counted.
+
+Not shown: a terminal for a herdr job (Paneyard gives a log for process jobs only), which budget pool is this
+machine's (every pool Lab shows you is listed), and the Lab run of an older job or one acting on a PR (its job
+page is linked instead).
 
 ## Settings
 
