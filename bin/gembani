@@ -24,8 +24,7 @@
 # version kept under ~/.config/factory and ~/.local/share/factory is moved here once (Moves,
 # below), with a link left where it was.
 #
-# Plain Ruby, standard library only, and it runs on the Ruby a Mac ships with (2.6): it
-# is one file, with no secret in it.
+# Plain Ruby (3.0 or newer), standard library only: it is one file, with no secret in it.
 require "json"
 require "net/http"
 require "uri"
@@ -45,7 +44,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.7"
+  VERSION = "2.8"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -1170,18 +1169,23 @@ module Gembani
   end
 
   # `work` with gembani's own Paneyard: installs the pinned one when missing, starts it,
-  # then the machine agent (Lab's bin/machine) pointed at it, and starts again whichever of
-  # the two ends, waiting longer each time it ends soon after starting (BACKOFF; back to the
-  # first once it stayed up STAYED_UP seconds). TERM or INT stops both, the agent first;
-  # the agent sessions Paneyard started go on. The service (`work --install`) starts it
-  # again if it ends itself.
+  # then the machine agent (this program's own, `gembani machine`: MachineRole) pointed at
+  # it, and starts again whichever of the two ends, waiting longer each time it ends soon
+  # after starting (BACKOFF; back to the first once it stayed up STAYED_UP seconds). TERM or
+  # INT stops both, the agent first; the agent sessions Paneyard started go on. The service
+  # (`work --install`) starts it again if it ends itself.
+  #
+  # `pid_file` (~/.local/state/factory/machine.pid, beside the agent's state file) names the
+  # agent running now, as Lab's deploy step wrote it for bin/machine: written as it starts,
+  # removed as it is stopped.
   class Supervisor
     BACKOFF = [ 2, 5, 15, 30, 60 ].freeze
     STAYED_UP = 300
 
-    def initialize(paneyard:, machine:, environment:, before: nil, out: $stdout, backoff: BACKOFF)
+    def initialize(paneyard:, machine:, environment:, before: nil, pid_file: nil, out: $stdout, backoff: BACKOFF)
       @paneyard = paneyard
       @machine = machine
+      @pid_file = pid_file
       @environment = environment
       @before = before
       @out = out
@@ -1235,7 +1239,12 @@ module Gembani
     def start_machine
       env = @environment.merge("PANEYARD_URL" => @paneyard.url, "GEMBANI_PANEYARD_BUNDLED" => @paneyard.commit,
         "GEMBANI_PANEYARD_WORKSPACES" => @paneyard.workspaces, "GEMBANI_PANEYARD_BEFORE" => @before)
-      Process.spawn(env, *@machine, in: File::NULL)
+      pid = Process.spawn(env, *@machine, in: File::NULL)
+      if @pid_file
+        FileUtils.mkdir_p(File.dirname(@pid_file))
+        File.write(@pid_file, "#{pid}\n")
+      end
+      pid
     end
 
     # Not running: started again after a wait that grows while it keeps ending soon.
@@ -1274,6 +1283,7 @@ module Gembani
         rescue Errno::ESRCH, Errno::ECHILD
           nil
         end
+        FileUtils.rm_f(@pid_file) if @pid_file && File.file?(@pid_file) && File.read(@pid_file).to_i == pid
       end
       @paneyard.stop_group(@children[:paneyard]) if @children[:paneyard]
     end
@@ -1378,7 +1388,7 @@ module Gembani
   #
   # Neither holds a secret: `work` reads where Factory is and the token from the machine's
   # file (Settings) as it starts. The unit records the PATH it was installed from (a login
-  # manager's own is minimal, and bin/machine needs ruby, git and the agent CLIs) and the
+  # manager's own is minimal, and the machine agent needs git, gh and the agent CLIs) and the
   # places named in the environment (never URL or TOKEN). A check the machine started runs
   # in its own process group and must outlive a restart: systemd's KillMode=process,
   # launchd's AbandonProcessGroup. Reinstall after the PATH or those places change.
@@ -1387,7 +1397,7 @@ module Gembani
     SYSTEMD_NAME = "gembani-work.service"
     RESTART_SECONDS = 5
     # Places it passes on when set: paths and Paneyard's address, nothing secret.
-    PASSED = %w[GEMBANI_ENV GEMBANI_LAB GEMBANI_PANEYARD_HOME GEMBANI_PANEYARD_STATE GEMBANI_PANEYARD_SLOTS GEMBANI_PANEYARD_PORT PANEYARD_URL FACTORY_STATE FACTORY_REPOS FACTORY_COMMANDS FACTORY_CHECKS XDG_CONFIG_HOME XDG_STATE_HOME].freeze
+    PASSED = %w[GEMBANI_ENV GEMBANI_PANEYARD_HOME GEMBANI_PANEYARD_STATE GEMBANI_PANEYARD_SLOTS GEMBANI_PANEYARD_PORT PANEYARD_URL FACTORY_STATE FACTORY_REPOS FACTORY_COMMANDS FACTORY_CHECKS XDG_CONFIG_HOME XDG_STATE_HOME].freeze
 
     attr_reader :platform
 
@@ -1443,7 +1453,6 @@ module Gembani
     def environment
       passed = PASSED.to_h { |name| [ name, present(@env[name]) ] }
       passed["GEMBANI_ENV"] = @settings
-      passed["GEMBANI_LAB"] ||= present(@env["FACTORY_LAB"])
       { "PATH" => @env["PATH"].to_s }.merge(passed.compact)
     end
 
@@ -2386,8 +2395,8 @@ module Gembani
   # Its checks (Checks: run_check, stop_check) run under GEMBANI_CHECKS / FACTORY_CHECKS
   # (~/.local/state/factory/checks), where bin/machine ran them.
   #
-  # `work` still runs Lab's bin/machine; this one runs only as `gembani machine`, which is not
-  # in USAGE.
+  # `gembani work` runs it (as `gembani machine`, not in USAGE) and starts it again when it
+  # ends (Supervisor); nothing of Lab's is read or needed.
   # ==========================================================================================
   module MachineRole
     STATE_FILE = "~/.local/state/factory/machine.json"
@@ -4017,7 +4026,7 @@ module Gembani
       when "dashboard" then dashboard
       when "work" then work
       when "preview" then preview
-      when "machine" then MachineRole.run(@settings, out: @out) # not in USAGE: `work` runs Lab's bin/machine until this one does all it does
+      when "machine" then MachineRole.run(@settings, out: @out) # not in USAGE: what `work` runs beside its Paneyard
       when "version", "--version" then @out.puts VERSION
       else
         @out.puts USAGE
@@ -4437,22 +4446,57 @@ module Gembani
       File.read(file).strip if File.file?(file)
     end
 
-    # bin/machine, from a checkout of Lab: what `work` runs until this file's own agent (MachineRole,
-    # `gembani machine`) takes its place.
-    def machine_role
-      File.expand_path("machine", Gembani.env("LAB") ? File.join(Gembani.env("LAB"), "bin") : __dir__)
+    # The machine agent, as `work` runs it: this program, by its real path, with the Ruby
+    # running it (`ruby .../gembani machine`, the process a person or a deploy looks for).
+    def machine_command
+      [ RbConfig.ruby, File.realpath(__FILE__), "machine" ]
     end
 
     # What running jobs here needs and this machine has not got, each said plainly.
     def needed_for_work
       missing = []
+      missing << "git: the machine agent keeps its own clones of the projects with it" unless on_path?("git")
       if paneyard_mode == "own"
         missing << "Paneyard: this machine is set to use its own (GEMBANI_PANEYARD=own), and none was found here (no PANEYARD_URL, no #{PANEYARD_FILE}); `#{PROGRAM} work --bundled` goes back to #{PROGRAM}'s own, the default" unless paneyard_url
       else
-        %w[git curl tar].each { |tool| missing << "#{tool}: installing #{PROGRAM}'s own Paneyard needs it" unless on_path?(tool) }
+        %w[curl tar].each { |tool| missing << "#{tool}: installing #{PROGRAM}'s own Paneyard needs it" unless on_path?(tool) }
       end
-      missing << "a checkout of Lab: running jobs still starts its bin/machine; set GEMBANI_LAB=/path/to/lab" unless File.file?(machine_role)
       missing
+    end
+
+    # Where the agent keeps its state (MachineRole::STATE_FILE, or GEMBANI_STATE), and beside
+    # it the pid file and the lock of the `work` that runs it.
+    def machine_state_directory
+      File.dirname(File.expand_path(Gembani.env("STATE") || MachineRole::STATE_FILE))
+    end
+
+    # One `work` on a machine: two would share its state and stop each other's Paneyard. The
+    # lock is the kernel's (flock) on a file beside the agent's state, so it is let go when its
+    # holder ends, however it ends; the file says which process holds it. Kept open (in
+    # @work_lock) as long as this process runs; not passed on to what it starts.
+    def hold_work_lock!
+      directory = machine_state_directory
+      FileUtils.mkdir_p(directory)
+      lock = File.open(File.join(directory, "work.lock"), File::RDWR | File::CREAT, 0o600)
+      unless lock.flock(File::LOCK_EX | File::LOCK_NB)
+        holder = lock.read.to_s.strip
+        lock.close
+        raise Problem, "Another `#{PROGRAM} work`#{" (process #{holder})" unless holder.empty?} already runs on this machine: two would share its state (#{directory}) " \
+          "and stop each other's Paneyard. This one does not start. Stop that one first (a service: `#{PROGRAM} work --uninstall`)."
+      end
+      lock.truncate(0)
+      lock.write("#{Process.pid}\n")
+      lock.flush
+      @work_lock = lock
+    end
+
+    # Paneyard, the machine agent and every job they start get a UTF-8 locale when this
+    # environment names none: under none, Ruby and git read text as ASCII.
+    def utf8_locale!
+      return if %w[LC_ALL LC_CTYPE LANG].any? { |name| !ENV[name].to_s.strip.empty? }
+
+      ENV["LANG"] = RbConfig::CONFIG["host_os"] =~ /darwin/ ? "en_US.UTF-8" : "C.UTF-8"
+      @out.puts "No locale in this environment (LANG): Paneyard, the machine agent and their jobs run with LANG=#{ENV['LANG']}."
     end
 
     # Which Paneyard `work` sends jobs to: "bundled" (gembani's own, OwnPaneyard) or "own" (one
@@ -4525,12 +4569,21 @@ module Gembani
         return install_service
       end
 
-      environment = { "FACTORY_URL" => @settings.url, "FACTORY_TOKEN" => @settings.token }
-      exec(environment, machine_role) unless bundled
-
       $stdout.sync = true
+      hold_work_lock!
+      # Kept for one version's note: the machine agent is this program's own now.
+      lab = Gembani.env_name("LAB")
+      @out.puts "#{lab} is set (#{ENV[lab]}): it is ignored. #{PROGRAM} #{VERSION} runs its own machine agent and needs no checkout of Lab; remove the setting." if lab
+      utf8_locale!
+      pid_file = File.join(machine_state_directory, "machine.pid")
+      unless bundled # this machine's own Paneyard: the agent alone, in this process
+        File.write(pid_file, "#{Process.pid}\n")
+        return MachineRole.run(@settings, out: @out)
+      end
+
       own = OwnPaneyard.new
-      Supervisor.new(paneyard: own, machine: [ machine_role ], environment: environment, before: paneyard_before(own), out: @out).run
+      environment = { "GEMBANI_URL" => @settings.url, "GEMBANI_TOKEN" => @settings.token }
+      Supervisor.new(paneyard: own, machine: machine_command, environment: environment, before: paneyard_before(own), pid_file: pid_file, out: @out).run
     end
 
     def service = Service.new(program: File.realpath(__FILE__), settings: @settings.file)
@@ -4552,7 +4605,7 @@ module Gembani
       run_service_commands(unit.disable_commands, check: false) if unit.platform == :launchd # one loaded before is replaced
       run_service_commands(unit.enable_commands)
       @out.puts "It is running. What it says: #{unit.logs}"
-      @out.puts "Stop a `#{PROGRAM} work` (or bin/machine) you started by hand: two would share this machine's state."
+      @out.puts "A `#{PROGRAM} work` you started by hand keeps running, and the service's waits for it to end: two would share this machine's state."
       return unless unit.platform == :systemd
 
       @out.puts "To keep it running while nobody is logged in: loginctl enable-linger #{ENV['USER'] || '$USER'}"

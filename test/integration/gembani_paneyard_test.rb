@@ -1,15 +1,17 @@
 require_relative "../test_helper"
+require_relative "../support/fake_paneyard"
 
 # `gembani work` brings its own Paneyard: the pinned commit installed under gembani's own
 # directory (its runtime by the checkout's own script/install_plugin_runtime), started
 # with state, port and job slots of its own and no herdr, beside the machine agent, each
 # started again when it ends; `status` says which version runs and whether it answers;
-# `update` moves gembani and its Paneyard together. The program runs for real; the
-# Paneyard it installs is a fake (a git repository whose install script links this Ruby
-# and whose bin/production answers /up and records the MCP calls it gets), and the machine
-# agent is a stand-in bin/machine that records what it was given. Factory is a fake server,
-# and so is the operator's own Paneyard.
+# `update` moves gembani and its Paneyard together. The program runs for real, its machine
+# agent (`gembani machine`) too; the Paneyard it installs is a fake (a git repository whose
+# install script links this Ruby and whose bin/production answers /up and records the MCP
+# calls it gets). Factory is a fake server, and so is the operator's own Paneyard.
 class GembaniPaneyardTest < ClientTest
+  include FakePaneyardOrigin
+
   def setup
     @served = nil # the program the server serves, when a test says
     @live = FakeServer.new { |*request| answer(*request) }
@@ -23,7 +25,6 @@ class GembaniPaneyardTest < ClientTest
     File.write(@file, "GEMBANI_URL=#{@live.url}\nGEMBANI_TOKEN=#{@token}\n")
     @origin = File.join(@sandbox, "paneyard-origin")
     @first = paneyard_commit("one")
-    @lab = fake_lab
     @state = File.join(@home, ".local/state/gembani/paneyard")
     @versions = File.join(@home, ".local/share/gembani/paneyard/versions")
     # The operator's own Paneyard, as the herdr plugin keeps it: never read or touched but for its url.
@@ -31,10 +32,10 @@ class GembaniPaneyardTest < ClientTest
     FileUtils.mkdir_p(@plugin_state)
     File.write(File.join(@plugin_state, "url"), "#{@paneyard.url}\n")
     @client_env = { "HOME" => @home, "GEMBANI_ENV" => @file, "PANEYARD_URL" => nil, "XDG_STATE_HOME" => nil, "XDG_CONFIG_HOME" => nil,
-                     "GEMBANI_LAB" => @lab, "GEMBANI_PANEYARD_ORIGIN" => @origin, "GEMBANI_PANEYARD_SLOTS" => "3",
-                     "GEMBANI_PANEYARD_START_SECONDS" => "30", "FAKE_MACHINE_OUT" => File.join(@sandbox, "machine-out"), "CLAUDE_CONFIG_DIR" => nil, "CODEX_HOME" => nil }
+                     "GEMBANI_PANEYARD_ORIGIN" => @origin, "GEMBANI_PANEYARD_SLOTS" => "3",
+                     "GEMBANI_PANEYARD_START_SECONDS" => "30", "CLAUDE_CONFIG_DIR" => nil, "CODEX_HOME" => nil }
     %w[URL TOKEN LAB ENV PANEYARD].each { |name| @client_env["FACTORY_#{name}"] = nil }
-    FileUtils.mkdir_p(@client_env["FAKE_MACHINE_OUT"])
+    @machine_pid = File.join(@home, ".local/state/factory/machine.pid")
     pin(@client, @first)
   end
 
@@ -71,10 +72,13 @@ class GembaniPaneyardTest < ClientTest
     assert_equal "600", format("%o", File.stat(File.join(@state, "secret_key_base")).mode & 0o777)
     assert_includes mcp_calls, [ "update_settings", { "defaultBackend" => "process" } ]
 
-    machine = wait_for_file("pid")
-    agent = machine_environment(machine)
-    assert_equal [ url, @first, File.join(@home, ".local/share/gembani/paneyard/workspaces"), @paneyard.url, @token, @live.url ],
-      agent.values_at("PANEYARD_URL", "GEMBANI_PANEYARD_BUNDLED", "GEMBANI_PANEYARD_WORKSPACES", "GEMBANI_PANEYARD_BEFORE", "FACTORY_TOKEN", "FACTORY_URL")
+    machine = wait_for_agent
+    wait_for(/machine: serving #{Regexp.escape(@live.url)}; Paneyard at #{Regexp.escape(url)}/)
+    wait_for(/machine: jobs go to gembani's own Paneyard #{@first[0, 12]} \(process backend\); runs queued before it are followed in #{Regexp.escape(@paneyard.url)}/)
+    if (agent = machine_environment(machine))
+      assert_equal [ url, @first, File.join(@home, ".local/share/gembani/paneyard/workspaces"), @paneyard.url, @token, @live.url ],
+        agent.values_at("PANEYARD_URL", "GEMBANI_PANEYARD_BUNDLED", "GEMBANI_PANEYARD_WORKSPACES", "GEMBANI_PANEYARD_BEFORE", "GEMBANI_TOKEN", "GEMBANI_URL")
+    end
 
     status = client("status")
     assert_match "Paneyard: gembani's own, version #{@first[0, 12]} (nicholasjstock/paneyard): installed in #{File.join(@versions, @first)}.", status
@@ -89,13 +93,13 @@ class GembaniPaneyardTest < ClientTest
     wait_for(/Paneyard #{@first[0, 12]} ended \(signal 9\): starting it again in 2 seconds\./)
     wait_for(/(?:answers at #{Regexp.escape(url)}[\s\S]*){2}/)
     assert_not_equal running["pid"], JSON.parse(File.read(File.join(@state, "running.json")))["pid"]
-    assert_equal machine, File.read(File.join(@client_env["FAKE_MACHINE_OUT"], "pid")).strip, "the agent was not started again"
+    assert_equal machine, File.read(@machine_pid).to_i, "the agent was not started again"
 
     # The agent dies: started again, pointed at the same Paneyard.
-    Process.kill("KILL", machine.to_i)
+    Process.kill("KILL", machine)
     wait_for(/The machine agent ended \(signal 9\): starting it again in 2 seconds\./)
-    again = wait_for_file("pid", not_equal: machine)
-    assert_equal url, machine_environment(again)["PANEYARD_URL"]
+    again = wait_for_agent(not_equal: machine)
+    wait_for(/(?:machine: serving \S+; Paneyard at #{Regexp.escape(url)}[\s\S]*){2}/)
 
     # Stopped: both end, the agent first.
     paneyard = JSON.parse(File.read(File.join(@state, "running.json")))["pid"]
@@ -103,7 +107,8 @@ class GembaniPaneyardTest < ClientTest
     assert @work.value.success?, said
     assert_match "Stopping: the machine agent, then Paneyard #{@first[0, 12]}", said
     assert_raises(Errno::ESRCH) { Process.kill(0, -paneyard) }
-    assert_raises(Errno::ESRCH) { Process.kill(0, again.to_i) }
+    assert_raises(Errno::ESRCH) { Process.kill(0, again) }
+    assert_not File.exist?(@machine_pid), "no agent runs: its pid file is gone"
     @work = nil
     assert_equal plugin_before, Dir.glob("**/*", File::FNM_DOTMATCH, base: @plugin_state).sort, "the operator's Paneyard's state is not touched"
     assert_equal "#{@paneyard.url}\n", File.read(File.join(@plugin_state, "url"))
@@ -138,10 +143,10 @@ class GembaniPaneyardTest < ClientTest
     File.write(File.join(@state, "storage", "crash"), "")
     start_work
     wait_for(/Paneyard #{@first[0, 12]} ended as it started \(exit 3\); its log: #{Regexp.escape(File.join(@state, 'log', 'paneyard.log'))}/)
-    assert_not File.exist?(File.join(@client_env["FAKE_MACHINE_OUT"], "pid")), "the agent waits for its Paneyard"
+    assert_not File.exist?(@machine_pid), "the agent waits for its Paneyard"
     File.delete(File.join(@state, "storage", "crash"))
     wait_for(/answers at/)
-    wait_for_file("pid")
+    wait_for_agent
   end
 
   test "a failed install leaves nothing that counts as installed; the pin is the commit, checked" do
@@ -196,11 +201,15 @@ class GembaniPaneyardTest < ClientTest
 
   def said = @said.dup
 
-  def answer(method, path, head, _body)
+  def answer(method, path, head, body)
     case "#{method} #{path}"
     when "GET /client/version" then [ 200, { program: "gembani", version: Gembani::VERSION, oldest: "2.0" } ]
     when "GET /client/gembani", "GET /client/factory" then [ 200, @served || File.read(PROGRAM) ]
     when "GET /client/skills/gembani" then [ 200, "---\nname: gembani\ndescription: Use when working with Factory.\n---\n" ]
+    when "POST /machine/commands" # the machine agent, asking for work: there is none
+      head.include?("Bearer #{@token}") ? [ 200, { machine: "ubuntu-mac", commands: [], repositories: [] } ] : [ 401, "" ]
+    when "POST /machine/events"
+      [ 200, { held: JSON.parse(body).fetch("events").map { |event| event["seq"] } } ]
     else
       head.include?("Bearer #{@token}") ? [ 200, { machine: "ubuntu-mac", repositories: [] } ] : [ 401, "" ]
     end
@@ -211,8 +220,7 @@ class GembaniPaneyardTest < ClientTest
     pids = [ @work.pid ]
     running = File.join(@state, "running.json")
     pids << -JSON.parse(File.read(running))["pid"] if File.file?(running)
-    agent = File.join(@client_env["FAKE_MACHINE_OUT"], "pid")
-    pids << File.read(agent).to_i if File.file?(agent)
+    pids << File.read(@machine_pid).to_i if File.file?(@machine_pid)
     pids.each do |pid|
       Process.kill("KILL", pid)
     rescue Errno::ESRCH
@@ -243,90 +251,32 @@ class GembaniPaneyardTest < ClientTest
     found
   end
 
-  def wait_for_file(name, not_equal: nil, seconds: 30)
-    file = File.join(@client_env["FAKE_MACHINE_OUT"], name)
+  # The machine agent `work` runs now, once its pid file names a live one (not `not_equal`).
+  def wait_for_agent(not_equal: nil, seconds: 30)
     deadline = Time.now + seconds
     loop do
-      found = File.file?(file) && File.read(file).strip
-      return found if !found.to_s.empty? && found != not_equal && File.file?(File.join(@client_env["FAKE_MACHINE_OUT"], "env.#{found}"))
+      found = File.file?(@machine_pid) ? File.read(@machine_pid).to_i : 0
+      begin
+        return found if found.positive? && found != not_equal && Process.kill(0, found)
+      rescue Errno::ESRCH
+        nil
+      end
       flunk "the agent never started:\n#{@said}" if Time.now > deadline
 
       sleep 0.1
     end
   end
 
+  # Its environment, where the system shows it (Linux's /proc); nil elsewhere.
   def machine_environment(pid)
-    File.readlines(File.join(@client_env["FAKE_MACHINE_OUT"], "env.#{pid}"), chomp: true).to_h { |line| line.split("=", 2) }
+    file = "/proc/#{pid}/environ"
+    return unless File.readable?(file)
+
+    File.binread(file).split("\0").to_h { |line| line.split("=", 2) }
   end
 
   def mcp_calls
     File.readlines(File.join(@state, "storage", "calls.jsonl")).map { |line| JSON.parse(line) }
   end
 
-  # A copy of the client pinned at `commit`.
-  def pin(target, commit, from: PROGRAM)
-    source = File.file?(target) ? File.read(target) : File.read(from)
-    File.write(target, source.sub(/PANEYARD_COMMIT = "\h+"/, %(PANEYARD_COMMIT = "#{commit}")), perm: 0o755)
-  end
-
-  def fake_lab
-    lab = File.join(@sandbox, "lab")
-    FileUtils.mkdir_p(File.join(lab, "bin"))
-    File.write(File.join(lab, "bin", "machine"), <<~SH, perm: 0o755)
-      #!/bin/sh
-      env > "$FAKE_MACHINE_OUT/env.$$"
-      echo $$ > "$FAKE_MACHINE_OUT/pid"
-      exec sleep 600
-    SH
-    lab
-  end
-
-  # One more commit of the fake Paneyard's repository; `tag` tells its versions apart.
-  def paneyard_commit(tag)
-    unless File.directory?(@origin)
-      system("git", "init", "--quiet", "-b", "main", @origin, exception: true)
-      FileUtils.mkdir_p([ File.join(@origin, "script"), File.join(@origin, "bin") ])
-      File.write(File.join(@origin, "script", "install_plugin_runtime"), <<~SH)
-        #!/bin/sh
-        set -eu
-        root=$(cd "$(dirname "$0")/.." && pwd)
-        mkdir -p "$root/.paneyard/runtime/bin"
-        ln -sf "#{RbConfig.ruby}" "$root/.paneyard/runtime/bin/ruby"
-        echo "paneyard build: ready (fake)"
-      SH
-      File.write(File.join(@origin, "bin", "production"), <<~RUBY, perm: 0o755)
-        #!/usr/bin/env ruby
-        # A stand-in for Paneyard's bin/production: /up, and every MCP call recorded.
-        require "socket"
-        require "json"
-        storage = ENV.fetch("PANEYARD_STORAGE_DIR")
-        File.write(File.join(storage, "env.json"), JSON.generate(ENV.to_h))
-        exit 3 if File.exist?(File.join(storage, "crash"))
-        server = TCPServer.new(ENV.fetch("BINDING"), Integer(ENV.fetch("PORT")))
-        trap("TERM") { exit }
-        loop do
-          client = server.accept
-          request = client.gets.to_s
-          length = 0
-          while (line = client.gets) && line != "\\r\\n"
-            length = line.split(":", 2).last.to_i if line.downcase.start_with?("content-length:")
-          end
-          body = length.positive? ? client.read(length) : ""
-          if request.start_with?("POST /mcp/admin")
-            call = JSON.parse(body)
-            File.write(File.join(storage, "calls.jsonl"), JSON.generate([ call.dig("params", "name"), call.dig("params", "arguments") ]) + "\\n", mode: "a")
-            answer = JSON.generate("jsonrpc" => "2.0", "id" => call["id"], "result" => { "content" => [], "structuredContent" => {} })
-          else
-            answer = "ok"
-          end
-          client.write("HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: \#{answer.bytesize}\\r\\nConnection: close\\r\\n\\r\\n\#{answer}")
-          client.close
-        end
-      RUBY
-    end
-    File.write(File.join(@origin, "VERSION"), "#{tag}\n")
-    system("git", "-C", @origin, "add", "-A", exception: true)
-    system("git", "-C", @origin, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "--quiet", "-m", tag, exception: true)
-    `git -C #{@origin} rev-parse HEAD`.strip
-  end
 end

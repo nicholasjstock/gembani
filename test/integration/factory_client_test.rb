@@ -93,24 +93,32 @@ class FactoryClientTest < ClientTest
     assert_match "gembani #{Gembani::VERSION} is the server's current version: nothing to update", Open3.capture2e(@client_environment, "ruby", old, "update").first
   end
 
-  test "running jobs is optional: without Lab here, work says what is missing and that Claude does not need it; Paneyard comes with it" do
+  test "running jobs is optional: without git, curl or tar here, work says what is missing and that Claude does not need it; no Lab is asked for" do
     File.write(@file, "GEMBANI_URL=#{@server.url}\nGEMBANI_TOKEN=fm_unused\n")
-    said = client("work", success: false)
+    bare = File.join(@sandbox, "bare") # a PATH with nothing on it but Ruby
+    FileUtils.mkdir_p(bare)
+    File.symlink(RbConfig.ruby, File.join(bare, "ruby"))
+    run = lambda do |*arguments, **environment|
+      said, status = Open3.capture2e(@client_environment.merge("PATH" => bare).merge(environment), RbConfig.ruby, @client, *arguments)
+      assert_not status.success?, said
+      said
+    end
+    said = run.call("work")
     assert_match "This machine does not run jobs: it needs", said
-    assert_no_match "Paneyard", said, "gembani brings its own (GembaniPaneyardTest)"
-    assert_match "- a checkout of Lab", said
+    assert_match "- git: the machine agent keeps its own clones of the projects with it", said
+    assert_match "- curl: installing gembani's own Paneyard needs it", said
+    assert_match "- tar: installing gembani's own Paneyard needs it", said
+    assert_no_match(/Lab|GEMBANI_LAB/, said, "the machine agent is gembani's own")
     assert_match "Using Factory from Claude (`gembani setup`, then any Claude Code session) needs none of this", said
     assert_no_match(/Error|\.rb:\d+/, said)
 
-    assert_match "This machine can: use Factory from Claude. It cannot run jobs: a checkout of Lab missing (optional).", client("status", success: false)
-    said = client("work", success: false, "PANEYARD_URL" => "http://127.0.0.1:9")
-    assert_no_match "Paneyard:", said
-    assert_match "- a checkout of Lab", said
+    assert_match "This machine can: use Factory from Claude. It cannot run jobs: git, curl, tar missing (optional).", run.call("status")
 
     # Told to use a Paneyard of its own, and with none here: that is missing.
     said = client("work", success: false, "GEMBANI_PANEYARD" => "own")
     assert_match "- Paneyard: this machine is set to use its own (GEMBANI_PANEYARD=own), and none was found here", said
     assert_match "`gembani work --bundled` goes back to gembani's own", said
+    assert_no_match "- git", said, "git is on this PATH"
   end
 
   test "work --install writes a systemd user unit that restarts the agent and holds no secret, starts it, and --uninstall removes it" do
@@ -119,10 +127,8 @@ class FactoryClientTest < ClientTest
     FileUtils.mkdir_p(tools)
     calls = File.join(@sandbox, "systemctl-calls")
     File.write(File.join(tools, "systemctl"), "#!/bin/sh\necho \"$*\" >> #{calls}\n", perm: 0o755)
-    lab = File.join(@sandbox, "lab") # a checkout of Lab, as far as work looks: its bin/machine
-    FileUtils.mkdir_p(File.join(lab, "bin"))
-    File.write(File.join(lab, "bin", "machine"), "#!/bin/sh\n", perm: 0o755)
-    environment = { "PATH" => "#{tools}:#{ENV['PATH']}", "PANEYARD_URL" => "http://127.0.0.1:9", "GEMBANI_LAB" => lab, "XDG_CONFIG_HOME" => nil }
+    lab = File.join(@sandbox, "lab") # an older setting, which the unit no longer passes on
+    environment = { "PATH" => "#{tools}:#{ENV['PATH']}", "PANEYARD_URL" => "http://127.0.0.1:9", "GEMBANI_LAB" => lab, "FACTORY_LAB" => lab, "XDG_CONFIG_HOME" => nil }
 
     said = client("work", "--install", **environment)
     unit_path = File.join(@home, ".config/systemd/user/gembani-work.service")
@@ -133,7 +139,7 @@ class FactoryClientTest < ClientTest
     assert_match "Restart=always\nRestartSec=5\nKillMode=process\n", unit
     assert_match "StartLimitIntervalSec=0", unit
     assert_match %(Environment="GEMBANI_ENV=#{@file}"), unit
-    assert_match %(Environment="GEMBANI_LAB=#{lab}"), unit
+    assert_no_match(/LAB/, unit, "it needs nothing of Lab's")
     assert_match(/^Environment="PATH=[^"]*#{Regexp.escape(tools)}:/, unit, "the PATH it was installed from")
     assert_match "WantedBy=default.target", unit
     assert_no_match(/fm_secret|TOKEN|GEMBANI_URL|FACTORY_URL/, unit, "where Factory is and the token are read from machine.env as it starts")
@@ -171,7 +177,7 @@ class FactoryClientTest < ClientTest
     assert_match %r{<key>ThrottleInterval</key>\s*<integer>5</integer>}, plist
     assert_match "<string>/Users/bob/Library/Logs/gembani-work.log</string>", plist
     assert_match %r{<key>GEMBANI_ENV</key>\s*<string>/Users/bob/.config/gembani/machine.env</string>}, plist
-    assert_match %r{<key>GEMBANI_LAB</key>\s*<string>/Users/bob/lab</string>}, plist
+    assert_no_match(/LAB/, plist, "it needs nothing of Lab's")
     assert_no_match(/fm_x|TOKEN/, plist)
     assert_equal [ [ "launchctl", "bootstrap", "gui/#{Process.uid}", service["path"] ] ], service["enable"]
     assert_equal [ [ "launchctl", "bootout", "gui/#{Process.uid}/com.gembani.work" ] ], service["disable"]

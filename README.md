@@ -4,22 +4,22 @@ gembani is the one program a person installs to use Factory from their machine. 
 read-only copy of each of your projects' source there, connects Claude Code to Factory, and serves a pull request
 or branch on localhost for you to look at.
 
-It is one file of plain Ruby (`bin/gembani`), standard library only, with no secret in it. You need Ruby (a Mac
-has it already; 2.6 or newer), git that can read your repositories on GitHub, and the address of a Factory server.
+It is one file of plain Ruby (`bin/gembani`), standard library only, with no secret in it. You need Ruby 3.0 or
+newer (no gems, no Bundler), git that can read your repositories on GitHub, and the address of a Factory server.
 
 ## How it fits together
 
 The parts:
 
-- **The Factory server** (Lab), a hosted web app, e.g. https://factory.gembani.com. It holds the workflow:
+- **The Factory server**, a hosted web app, e.g. https://factory.gembani.com. It holds the workflow:
   projects and their workflows, runs and their steps, what each job is told, results and PRs. It decides what job
   comes next. It runs none of your jobs itself. It also serves gembani (`/client/install.sh`, `/client/gembani`),
   from this repository's main; `gembani update` gets the newest.
 - **gembani**, this program, on your own machine.
 - **Paneyard**, under gembani: it runs each job as its own coding-agent session (Claude Code or Codex) in its own
   git worktree. `gembani work` runs gembani's own pinned Paneyard, installed under `~/.local/share/gembani/paneyard`
-  with its state under `~/.local/state/gembani/paneyard`, beside the machine agent (`bin/machine`, from a checkout
-  of Lab), and starts either again when it ends.
+  with its state under `~/.local/state/gembani/paneyard`, beside gembani's own machine agent (part of this same
+  file: `gembani work` runs it as `gembani machine`), and starts either again when it ends.
 - **GitHub** says who may work on what (you sign in to Factory with GitHub; write access to a repository is what
   counts), holds the code, and receives each run's branch and PR.
 - **Claude Code** on your machine talks to Factory through `gembani mcp`.
@@ -27,7 +27,7 @@ The parts:
 ```text
   Claude Code ─stdio─> gembani mcp ──┐
                                      │   HTTPS, always outward
-  gembani work ──────────────────────┴──────────> Factory server (Lab)
+  gembani work ──────────────────────┴──────────> Factory server
     │ queues each job                             workflows, runs, results
     v                                                     │
   Paneyard: one agent session per job,                    │ opens the PR
@@ -52,7 +52,7 @@ command's text: what a check runs is read on the machine from the repository's o
 branch.
 
 Code moves through GitHub, not through the server. The machine agent keeps its own clones (under
-`~/.local/share/factory`) and gembani's Paneyard its own checkouts (under `~/.local/share/gembani/paneyard/workspaces`);
+`~/.local/share/factory/repos`) and gembani's Paneyard its own checkouts (under `~/.local/share/gembani/paneyard/workspaces`);
 a job starts from origin's base branch, and only the run's own `lab/pr-*` branch is pushed, never forced, never the
 base. Your own checkouts are not touched.
 
@@ -130,8 +130,30 @@ services:
 
 It runs the PR's code on your machine, as you: preview only changes you would run yourself.
 
-Using Factory from Claude does not need `work`. `work` also needs Paneyard on the machine and a checkout of Lab,
-the Factory server's repository, which is private (`GEMBANI_LAB=/path/to/lab`).
+Using Factory from Claude does not need `work`. To run jobs, `work` needs the same Ruby (3.0 or newer, standard
+library only: nothing of the Factory server's source, gems or Rails), git (the agent's own clones and checks; it
+pushes with your git credentials), curl and tar (to install gembani's own Paneyard the first time), and the coding
+agents the jobs run (`claude`, `codex`) on the PATH; `gh` signed in is reported to the server where it is.
+
+### Running jobs: 2.8, the machine agent is gembani's own
+
+`gembani work` runs gembani's own Paneyard and gembani's own machine agent, each started again when it ends.
+Nothing of Lab is needed: `GEMBANI_LAB` (or `FACTORY_LAB`) is ignored, and `work` says so once as it starts.
+The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/.local/state/factory/machine.json`,
+`~/.local/share/factory/repos`, `~/.local/state/factory/checks`), so runs it was following are followed to the end.
+
+- **The process.** The agent is `<ruby> <path>/gembani machine`, a child of `gembani work`; there is no
+  `ruby .../bin/machine` any more. `~/.local/state/factory/machine.pid` names the agent running now: written as
+  it starts (and again each time it is started again), removed as it is stopped. With `--own-paneyard` there is
+  no Paneyard to supervise, and the agent runs in the `gembani work` process itself, which the pid file names.
+- **One `work` on a machine.** A second `gembani work` refuses to start while one runs (two would share the
+  machine's state and stop each other's Paneyard). The lock is `~/.local/state/factory/work.lock`, holding the pid
+  of the `work` that has it; it is let go when that process ends, however it ends.
+- **Stopping.** TERM (or ctrl-c) stops the machine agent first, then Paneyard; the agent sessions it started, and
+  checks that are running, go on.
+- **Locale.** With no locale in the environment (`LANG`, `LC_ALL` and `LC_CTYPE` all unset), `work` sets
+  `LANG=C.UTF-8` (`en_US.UTF-8` on macOS) for Paneyard, the agent and every job, and says so.
+- **The service** (`work --install`) starts the same `gembani work`; it passes on no Lab setting.
 
 ### Running jobs: 2.3 to 2.5
 
@@ -147,7 +169,7 @@ the Factory server's repository, which is private (`GEMBANI_LAB=/path/to/lab`).
   version runs and whether it answers; `update` moves gembani and its Paneyard together.
 - **The skill** (2.5). The server serves a skill at `/client/skills/gembani`: how an agent works with Factory.
   `setup` and `skill` install it for Claude Code, and for Codex where Codex is; `update` refreshes it. A copy
-  you changed or made is left as it is. The skill's text is Lab's, not in this repository.
+  you changed or made is left as it is. The skill's text is in the Factory server's repository (Lab), not in this one.
 
 ## What this machine is running (2.6)
 
@@ -155,8 +177,8 @@ On a machine with [Paneyard](https://github.com/nicholasjstock/paneyard), `gemba
 show what it is doing:
 
 - jobs running: workspace, title, driver and model, for how long, and the end of each one's terminal
-- jobs queued and held, each with why: another job first, no free slot, or Lab's execution budget
-- slots in use, the 5-hour and weekly subscription windows, and Lab's budget pools
+- jobs queued and held, each with why: another job first, no free slot, or Factory's execution budget
+- slots in use, the 5-hour and weekly subscription windows, and Factory's budget pools
 - load, memory, disk, and the worktrees each repository has, with how many no live job is using
 - what finished lately: outcome, how long it took, what it cost
 
@@ -181,12 +203,12 @@ An allowed host never bypasses the key. The page only reads, but for two buttons
 - **cancel** takes a queued job out of the queue, or, after asking, closes a running one's session.
 
 Paneyard supplies the jobs: gembani's own bundled Paneyard when `work` runs one (it reads that one, not the operator's), else `PANEYARD_URL`, else where its herdr plugin says it is. Signed in to Factory, each job
-Lab started also gets its Lab run, piece and links, and the budget pools and held jobs are added. When Lab cannot
-be reached, or you are not signed in, Paneyard's side is shown alone, and says so. Nothing of Lab's is sent to
-Paneyard. Workflows, PRs and decisions stay in Lab. Jobs on other machines are only counted.
+Factory started also gets its Factory run, piece and links, and the budget pools and held jobs are added. When
+Factory cannot be reached, or you are not signed in, Paneyard's side is shown alone, and says so. Nothing of
+Factory's is sent to Paneyard. Workflows, PRs and decisions stay in Factory. Jobs on other machines are only counted.
 
 Not shown: a terminal for a herdr job (Paneyard gives a log for process jobs only), which budget pool is this
-machine's (every pool Lab shows you is listed), and the Lab run of an older job or one acting on a PR (its job
+machine's (every pool Factory shows you is listed), and the Factory run of an older job or one acting on a PR (its job
 page is linked instead).
 
 ## Settings
@@ -210,4 +232,4 @@ gems. They need Ruby 3.0 or newer with minitest, and git; the preview tests need
 ruby test/integration/factory_preview_test.rb
 ```
 
-The server side (the install script, `/client/...`, the sign-in pages) is in Lab and tested there.
+The server side (the install script, `/client/...`, the sign-in pages) is in the Factory server's repository (Lab) and tested there.
