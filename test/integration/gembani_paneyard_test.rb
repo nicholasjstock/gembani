@@ -46,15 +46,16 @@ class GembaniPaneyardTest < ClientTest
 
   test "work starts gembani's own pinned Paneyard with its own state, port, slots and no herdr, beside the agent, and starts each again when it ends" do
     plugin_before = Dir.glob("**/*", File::FNM_DOTMATCH, base: @plugin_state).sort
-    assert_match "this machine's own at #{@paneyard.url}, not gembani's", client("status"), "a machine with its own Paneyard keeps it until told"
+    assert_match "Paneyard: gembani's own, version #{@first[0, 12]}", client("status"), "a machine with a Paneyard of its own gets gembani's by default"
+    assert_empty @calls, "and does not read the machine's own"
+    assert_match "this machine's own at #{@paneyard.url}, chosen with `gembani work --own-paneyard` (not gembani's)", client("status", "GEMBANI_PANEYARD" => "own"), "its own only when chosen"
     assert_includes @calls.map { |body| JSON.parse(body).dig("params", "name") }, "list_workspaces", "status reads the Paneyard the machine uses"
     @calls.clear
 
-    start_work("--bundled")
+    start_work
     wait_for(/Paneyard #{@first[0, 12]} answers at (\S+) \(3 job slots, process backend\)/)
-    assert_match "From now on `gembani work` runs gembani's own Paneyard", said
     assert_match "Installing Paneyard #{@first[0, 12]} (nicholasjstock/paneyard) in #{File.join(@versions, @first)}", said
-    assert_match "GEMBANI_PANEYARD=bundled", File.read(@file), "the choice is kept"
+    assert_no_match "GEMBANI_PANEYARD", File.read(@file), "no choice was made"
     url = said[/answers at (\S+)/, 1]
     running = JSON.parse(File.read(File.join(@state, "running.json")))
     assert_equal [ @first, url ], running.values_at("commit", "url")
@@ -112,6 +113,11 @@ class GembaniPaneyardTest < ClientTest
     start_work
     wait_for(/answers at #{Regexp.escape(url)}/)
     assert_no_match "Installing", said
+
+    assert_match "From now on `gembani work` runs gembani's own Paneyard", client("work", "--bundled", "--prepare"), "--bundled is still accepted"
+    assert_match "GEMBANI_PANEYARD=bundled", File.read(@file), "and keeps the choice"
+    assert_match "From now on `gembani work` sends jobs to this machine's own Paneyard", client("work", "--own-paneyard", "--prepare")
+    assert_match "GEMBANI_PANEYARD=own", File.read(@file)
   end
 
   test "status says when the Paneyard running is not the pinned one, or does not answer; a crash as it starts is tried again" do
