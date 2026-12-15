@@ -2416,6 +2416,30 @@ module Gembani
       text.length > limit ? "#{text[0, limit - 3]}..." : text
     end
 
+    # GitHub's hint after a push of a new branch: not why anything failed.
+    PULL_REQUEST_HINT = %r{\Aremote:(\s*|\s*Create a pull request for .*|\s*https://\S+/pull/new/\S+\s*)\z}.freeze
+
+    # Why a git command failed, from its stderr, in at most `limit` characters: GitHub's
+    # pull request hint left out (any other remote: line may be the reason, a hook's say),
+    # and when still too long, git's own "!", "error:" and "fatal:" lines first and then as
+    # much of the end of the rest as fits (not its "hint:" advice).
+    def self.git_reason(stderr, limit = 300)
+      lines = utf8(stderr).scrub.lines.map(&:rstrip).reject { |line| line.empty? || line.match?(PULL_REQUEST_HINT) }
+      said = lines.join("\n").strip
+      return said if said.length <= limit
+
+      telling, rest = lines.partition { |line| line.match?(/\A\s*(remote: )?\s*(!|error:|fatal:)/) }
+      first = telling.join("\n").strip
+      return "...#{said[-(limit - 3)..]}" if first.empty?
+      return "...#{first[-(limit - 3)..]}" if first.length > limit
+
+      others = rest.grep_v(/\Ahint:/).join("\n")
+      room = limit - first.length - 1
+      return first if others.empty? || room < 4
+
+      "#{first}\n#{others.length > room ? "...#{others[-(room - 3)..]}" : others}"
+    end
+
     # Text read from a file, a pipe or the network is UTF-8, whatever the locale says: a
     # brief with "é" in it, under LANG=C, is still read and sent as it is.
     def self.utf8(text)
@@ -2988,7 +3012,7 @@ module Gembani
       # and only forward (origin's branch must be behind it or absent). Refuses when that would
       # publish commits that are only on the local base branch of the repository the job
       # worked in: those are the developer's, not the run's. Returns the commit origin's
-      # branch is at.
+      # branch is at. A push git says failed, though origin's branch is at `commit`, succeeded.
       def push!(name, branch:, commit:, base_branch:, workspace_path: nil)
         directory = own_branch!(name, branch, base_branch)
         refresh(directory, workspace_path)
@@ -3011,7 +3035,11 @@ module Gembani
           raise Error, "origin's #{branch} has commits this one lacks (#{there[0, 12]}); it is not forced over"
         end
 
-        git(directory, "push", "--quiet", "--no-follow-tags", "origin", "#{commit}:refs/heads/#{branch}")
+        begin
+          git(directory, "push", "--quiet", "--no-follow-tags", "origin", "#{commit}:refs/heads/#{branch}")
+        rescue Error => failure
+          raise failure unless landed?(directory, branch, commit) # git can fail after the ref moved
+        end
         commit
       end
 
@@ -3037,7 +3065,7 @@ module Gembani
           commit
         else
           output, error, status = Open3.capture3(ENVIRONMENT, "git", "-C", directory, "merge-tree", "--write-tree", "--name-only", head, commit)
-          raise Error, "git merge-tree failed: #{MachineRole.cut(MachineRole.utf8(error).strip, 300)}" unless [ 0, 1 ].include?(status.exitstatus)
+          raise Error, "git merge-tree failed: #{MachineRole.git_reason(error)}" unless [ 0, 1 ].include?(status.exitstatus)
 
           tree, account = MachineRole.utf8(output).split("\n", 2)
           return { "conflict" => account.to_s.strip } unless status.success?
@@ -3061,6 +3089,13 @@ module Gembani
         raise Error, "no clone of #{name} on this machine yet" unless name.to_s.match?(NAME) && File.directory?(path(name))
 
         path(name)
+      end
+
+      # Whether origin's branch is at `commit` now; false when origin cannot be asked.
+      def landed?(directory, branch, commit)
+        git(directory, "ls-remote", "--heads", "origin", "refs/heads/#{branch}").split.first == commit
+      rescue Error
+        false
       end
 
       def refresh(directory, workspace_path)
@@ -3158,7 +3193,7 @@ module Gembani
 
       def git(directory, *arguments)
         output, error, status = Open3.capture3(ENVIRONMENT, "git", "-C", directory, "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30", *arguments)
-        raise Error, "git #{arguments.first} failed: #{MachineRole.cut(MachineRole.utf8(error).strip, 300)}" unless status.success?
+        raise Error, "git #{arguments.first} failed: #{MachineRole.git_reason(error)}" unless status.success?
 
         MachineRole.utf8(output)
       rescue SystemCallError => error
@@ -3307,7 +3342,7 @@ module Gembani
 
       def self.git(*arguments)
         output, error, status = Open3.capture3({ "GIT_TERMINAL_PROMPT" => "0" }, "git", *arguments)
-        raise Repositories::Error, "git could not check out another project's work: #{MachineRole.cut(MachineRole.utf8(error).strip, 300)}" unless status.success?
+        raise Repositories::Error, "git could not check out another project's work: #{MachineRole.git_reason(error)}" unless status.success?
 
         MachineRole.utf8(output)
       end

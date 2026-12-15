@@ -133,6 +133,65 @@ class MachineClonesTest < ClientTest
     assert_equal first, git(@remote, "rev-parse", "refs/heads/lab/pr-x-1234")
   end
 
+  test "a failing git command whose stderr starts with a long GitHub banner keeps its real reason" do
+    banner = "remote: \nremote: Create a pull request for 'lab/pr-#{'long-' * 20}8add' on GitHub by visiting:        \n" \
+      "remote:      https://github.com/o/r/pull/new/lab/pr-#{'long-' * 40}8add        \nremote: \n"
+    rejected = "To https://github.com/o/r.git\n ! [remote rejected] abc -> lab/pr-x (cannot lock ref)\nerror: failed to push some refs to 'https://github.com/o/r.git'\n"
+    said = Role.git_reason(banner + rejected)
+    assert_equal rejected.strip, said
+
+    hook = "remote: tickets are required: see https://example.com/rules        \n"
+    assert_equal "#{hook.strip}\n#{rejected.strip}", Role.git_reason(banner + hook + rejected), "another remote: line stays"
+
+    long = banner + "remote: noise\n" * 60 + "remote: error: GH006: protected branch\n" + rejected + "hint: advice\n" * 30
+    said = Role.git_reason(long)
+    assert_operator said.length, :<=, 300
+    [ "GH006", "! [remote rejected]", "error: failed to push" ].each { |part| assert_includes said, part }
+
+    assert_equal "...#{'b' * 297}", Role.git_reason("a" * 100 + "b" * 297), "nothing marked: the end is kept"
+  end
+
+  test "a push origin refuses behind a long banner says what git said of the ref, not the banner" do
+    synced
+    job = commit_on(@checkout, "paneyard/job-1", { "job.txt" => "work" })
+    hook = File.join(@remote, "hooks", "pre-receive")
+    File.write(hook, <<~SH)
+      #!/bin/sh
+      echo
+      echo "Create a pull request for 'lab/pr-greet-1234' on GitHub by visiting:"
+      echo "     https://github.com/o/r/pull/new/#{'long-' * 80}"
+      echo
+      exit 1
+    SH
+    File.chmod(0o755, hook)
+    error = assert_raises(Role::Worker::Refused) { worker.execute("push_branch", push("lab/pr-greet-1234", job)) }
+    assert_match "[remote rejected]", error.message
+    assert_match "(pre-receive hook declined)", error.message
+    assert_no_match(/pull request/, error.message)
+    assert_equal [ "main" ], remote_branches
+  end
+
+  test "a push git says failed, with origin's branch at the commit, succeeded; one that did not land says why" do
+    synced
+    job = commit_on(@checkout, "paneyard/job-1", { "job.txt" => "work" })
+    # Stands in for git: the push to origin is made (or not), and then said to have failed.
+    lands = true
+    repositories.define_singleton_method(:git) do |directory, *arguments|
+      next super(directory, *arguments) unless arguments.first == "push"
+
+      super(directory, *arguments) if lands
+      raise Role::Repositories::Error, "git push failed: the reason"
+    end
+
+    assert_equal({ "pushed" => job }, worker.execute("push_branch", push("lab/pr-greet-1234", job)))
+    assert_equal job, git(@remote, "rev-parse", "refs/heads/lab/pr-greet-1234")
+
+    lands = false
+    error = assert_raises(Role::Worker::Refused) { worker.execute("push_branch", push("lab/pr-other-1234", job)) }
+    assert_equal "git push failed: the reason", error.message
+    assert_equal [ "lab/pr-greet-1234", "main" ], remote_branches
+  end
+
   test "push_branch never publishes commits that are only on the local base branch of the repository the job worked in" do
     synced
     mine = commit(@checkout, "mine.txt" => "not pushed") # the developer's main, ahead of origin's
