@@ -47,6 +47,8 @@ class GembaniPaneyardTest < ClientTest
   test "work starts gembani's own pinned Paneyard with its own state, port, slots and no herdr, beside the agent, and starts each again when it ends" do
     plugin_before = Dir.glob("**/*", File::FNM_DOTMATCH, base: @plugin_state).sort
     assert_match "this machine's own at #{@paneyard.url}, not gembani's", client("status"), "a machine with its own Paneyard keeps it until told"
+    assert_includes @calls.map { |body| JSON.parse(body).dig("params", "name") }, "list_workspaces", "status reads the Paneyard the machine uses"
+    @calls.clear
 
     start_work("--bundled")
     wait_for(/Paneyard #{@first[0, 12]} answers at (\S+) \(3 job slots, process backend\)/)
@@ -79,6 +81,7 @@ class GembaniPaneyardTest < ClientTest
     assert_match "it answers.", status
     assert_match "Its state: #{@state} (separate from any other Paneyard here); 3 job slots, process backend.", status
     assert_equal status, client("doctor")
+    assert_includes mcp_calls.map(&:first), "list_workspaces", "status reads gembani's own Paneyard, the one jobs go to"
 
     # Paneyard dies: started again, on the same port, while the agent goes on.
     Process.kill("KILL", running["pid"])

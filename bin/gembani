@@ -44,7 +44,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.5"
+  VERSION = "2.6"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -59,8 +59,11 @@ module Gembani
                                    signed in with GitHub, and this machine keeps its own token
                                    (--name NAME, --no-browser)
       #{PROGRAM} logout               forget this machine's token here and revoke it on the server
-      #{PROGRAM} status               the version, whether an update is available, what this machine
-                                   is connected to, what it can do and the source it has
+      #{PROGRAM} status               what this machine is running right now (Paneyard's jobs, queue,
+                                   slots and log tails, with what Lab knows of them; --lines N of
+                                   each log), then the version, what it can do and the source it has
+      #{PROGRAM} dashboard            the same as a live page on 127.0.0.1, until ctrl-c, with buttons
+                                   to attach to a job or cancel it (--port N, --no-browser)
       #{PROGRAM} update               replace this program with the server's current version, and refresh
                                    the #{PROGRAM} skill
       #{PROGRAM} skill                install or refresh the #{PROGRAM} skill (how an agent works with Factory)
@@ -210,23 +213,24 @@ module Gembani
 
     attr_reader :url
 
-    def initialize(url, token = nil)
+    def initialize(url, token = nil, wait: 30)
       @url = url.to_s.chomp("/")
       @token = token.to_s
+      @wait = wait
     end
 
     def get(path)
-      read(send_request(Net::HTTP::Get.new(URI("#{@url}#{path}"), headers), 30))
+      read(send_request(Net::HTTP::Get.new(URI("#{@url}#{path}"), headers), @wait))
     end
 
     def post(path, fields = {})
       request = Net::HTTP::Post.new(URI("#{@url}#{path}"), headers.merge("Content-Type" => "application/json"))
       request.body = JSON.generate(fields)
-      read(send_request(request, 30))
+      read(send_request(request, @wait))
     end
 
     def delete(path)
-      read(send_request(Net::HTTP::Delete.new(URI("#{@url}#{path}"), headers), 30))
+      read(send_request(Net::HTTP::Delete.new(URI("#{@url}#{path}"), headers), @wait))
     end
 
     # A file as it is (the program itself, for `update`).
@@ -238,10 +242,10 @@ module Gembani
     end
 
     # One MCP message, passed on as it is.
-    def mcp(line)
+    def mcp(line, wait = 300)
       request = Net::HTTP::Post.new(URI("#{@url}/mcp"), headers.merge("Content-Type" => "application/json", "Accept" => "application/json"))
       request.body = line
-      send_request(request, 300)
+      send_request(request, wait)
     end
 
     # What the server's error said, if it said one.
@@ -273,7 +277,7 @@ module Gembani
 
     def send_request(request, wait)
       uri = request.uri
-      Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", open_timeout: 10, read_timeout: wait) { |http| http.request(request) }
+      Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", open_timeout: [ wait, 10 ].min, read_timeout: wait, max_retries: wait < 30 ? 0 : 1) { |http| http.request(request) }
     rescue SystemCallError, SocketError, Timeout::Error, IOError, OpenSSL::SSL::SSLError => error
       raise Unreachable, "Factory could not be reached at #{@url}: #{error.message}"
     end
@@ -1498,6 +1502,831 @@ module Gembani
     end
   end
 
+  # The machine's own Paneyard, through its /mcp/admin tools (stateless: each call stands
+  # alone). Nothing of Lab's goes to it, the token least of all.
+  class Paneyard
+    attr_reader :url
+
+    def initialize(url)
+      @url = url.to_s.chomp("/")
+    end
+
+    def call(tool, arguments = {})
+      uri = URI("#{@url}/mcp/admin")
+      request = Net::HTTP::Post.new(uri, "Content-Type" => "application/json", "Accept" => "application/json, text/event-stream")
+      request.body = JSON.generate("jsonrpc" => "2.0", "id" => 1, "method" => "tools/call", "params" => { "name" => tool, "arguments" => arguments })
+      answer = Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", open_timeout: 3, read_timeout: 15) { |http| http.request(request) }
+      raise Problem, "Paneyard answered #{answer.code} to #{tool}." unless answer.code.to_i == 200
+
+      body = answer.body.to_s.dup.force_encoding(Encoding::UTF_8)
+      body = body.lines.grep(/\Adata:/).last.to_s.sub(/\Adata:/, "") if answer["content-type"].to_s.include?("event-stream")
+      message = JSON.parse(body)
+      result = message["result"]
+      raise Problem, "Paneyard refused #{tool}: #{message.dig('error', 'message')}" unless result
+
+      text = Array(result["content"]).map { |part| part["text"] }.compact.join("\n")
+      found = result["structuredContent"] || (JSON.parse(text) rescue {})
+      raise Problem, "Paneyard: #{found['message'] || text}" if result["isError"]
+
+      found
+    rescue SystemCallError, SocketError, Timeout::Error, IOError, JSON::ParserError, URI::InvalidURIError => error
+      raise Problem, "Paneyard could not be asked at #{@url}: #{error.message}"
+    end
+  end
+
+  # What Lab knows about this machine's jobs, read with its MCP `get` tool and the
+  # machine's token: the budget pools and what waits for them, each job's Lab page, and the
+  # workflow run and piece it belongs to. Reads only. Lab being away or refusing is a
+  # "problem" said beside whatever was read before, never an error.
+  class Lab
+    WAIT = 5
+    PATIENCE = 20 # seconds one look may take; the rest is read by the next one
+    OPEN_STANDINGS = [ "running", "queued", "waiting on you", "blocked" ].freeze
+
+    class Said < Problem; end # a tool that answered with an error
+
+    def initialize(settings)
+      @settings = settings
+      @server = Server.new(settings.url, settings.token, wait: WAIT)
+      @cache = {}
+      @places = {}
+    end
+
+    # keys: the Lab jobs (Paneyard's clientKey) there are to say something about.
+    def look(keys)
+      return { "problem" => "not signed in to Factory (`#{PROGRAM} login`)" } unless @settings.connected?
+
+      view = { "url" => @settings.url, "launches" => {}, "pools" => [], "held" => [], "notes" => [] }
+      @deadline = Time.now + PATIENCE
+      begin
+        repositories = cached("repositories", 300) { @server.get("/machine/repositories") }
+        budget(view)
+        keys.uniq.each { |key| (found = launch(key)) && view["launches"][key] = found }
+        held(view)
+        places(view, repositories)
+      rescue Problem => error
+        view["problem"] = error.message
+      end
+      view["launches"].each { |key, found| found.merge!(@places[key] || {}) }
+      view
+    end
+
+    private
+
+    def cached(key, seconds)
+      at, value = @cache[key]
+      return value if at && (seconds.nil? || Time.now - at < seconds)
+
+      value = yield
+      @cache[key] = [ Time.now, value ]
+      value
+    end
+
+    def get(kind, arguments = {})
+      line = JSON.generate("jsonrpc" => "2.0", "id" => 1, "method" => "tools/call", "params" => { "name" => "get", "arguments" => arguments.merge("kind" => kind) })
+      answer = @server.mcp(line, WAIT)
+      raise Server::Refused, Server::REFUSED if answer.code.to_i == 401
+      raise Server::Unreachable, "Factory answered #{answer.code}." unless answer.code.to_i == 200
+
+      message = JSON.parse(answer.body.to_s.dup.force_encoding(Encoding::UTF_8))
+      result = message["result"]
+      raise Said, message.dig("error", "message").to_s unless result
+      raise Said, Array(result["content"]).map { |part| part["text"] }.join(" ") if result["isError"]
+
+      result["structuredContent"] || {}
+    rescue JSON::ParserError
+      raise Server::Unreachable, "Factory's answer could not be read."
+    end
+
+    def budget(view)
+      found = cached("budget", 15) { get("execution_budget") }
+      view["pools"] = Array(found["pools"])
+      view["blocked"] = Array(found["budget_blocked"])
+    rescue Said => error
+      view["notes"] << "Lab's budget was not read: #{error.message}"
+    end
+
+    # A job that ended is read once; one still going, again after half a minute.
+    def launch(key)
+      at, value = @cache["launch #{key}"]
+      return value if at && (Time.now - at < 30 || value && %w[complete failed blocked stopped incomplete].include?(value["state"]))
+      return value if Time.now > @deadline
+
+      value = begin
+        found = get("launch", "key" => key)
+        { "key" => key, "title" => found["title"], "state" => found["state"], "job_url" => found["url"], "spent" => found["spent"],
+          "machine" => found["machine"], "then" => found["then"] }
+      rescue Said
+        nil # not this Lab's, or not one of this person's
+      end
+      @cache["launch #{key}"] = [ Time.now, value ]
+      value
+    end
+
+    # Jobs Lab has not sent to Paneyard yet: waiting for the budget, or for another job.
+    # One Lab says is another machine's is left out; one it names no machine for is the
+    # server's own, and said to be.
+    def held(view)
+      mine = @cache["repositories"] && @cache["repositories"][1]["machine"]
+      Array(view.delete("blocked")).first(30).each do |job|
+        found = launch(job["key"]) || {}
+        next if found["machine"] && found["machine"] != mine
+
+        view["held"] << { "key" => job["key"], "title" => job["title"], "url" => found["job_url"], "lab_run" => job["run_id"],
+          "reason" => "waiting for the execution budget (pool #{job['pool']})#{found['machine'] ? '' : ', for the Lab server\'s own Paneyard'}" }
+      end
+      view["launches"].values.each do |first|
+        Array(first["then"]).each do |job|
+          next unless job["state"] == "held"
+
+          view["held"] << { "key" => job["key"], "title" => job["title"], "url" => "#{@settings.url}/launches/#{job['key']}",
+            "reason" => "held to start after #{first['key']} (#{first['state']})" }
+        end
+      end
+    end
+
+    # Which workflow run and piece each job is: Lab says it on the run (its steps name
+    # their jobs), so runs are read, the open ones first and then the newest, until each
+    # job is found. A run that ended is read once.
+    def places(view, repositories)
+      wanted = view["launches"].keys - @places.keys
+      return if wanted.empty?
+
+      names = Array(repositories["repositories"]).map { |each| each["name"] }
+      runs = names.flat_map do |name|
+        break [] if Time.now > @deadline
+
+        begin
+          Array(cached("graph #{name}", 30) { get("work_graph", "repository" => name) }["work"])
+        rescue Said
+          []
+        end
+      end
+      runs.sort_by { |run| [ OPEN_STANDINGS.include?(run["standing"]) ? 0 : 1, -run["run_id"].to_i ] }.first(40).each do |run|
+        break if wanted.empty? || Time.now > @deadline
+
+        begin
+          found = cached("run #{run['run_id']}", OPEN_STANDINGS.include?(run["standing"]) ? 30 : nil) { get("workflow_run", "run_id" => run["run_id"]) }
+        rescue Said
+          next
+        end
+        Array(found["steps"]).each do |step|
+          next unless step["key"]
+
+          @places[step["key"]] = { "run_id" => found["run_id"], "run_title" => found["title"], "piece" => step["piece"], "url" => found["url"] }
+        end
+        wanted -= @places.keys
+      end
+    end
+  end
+
+  # The machine itself: load, memory, disk, and the worktrees its repositories carry.
+  module Host
+    def self.read
+      { "cpu" => cpu, "memory" => memory, "disk" => disk }
+    end
+
+    def self.cpu
+      load = File.readable?("/proc/loadavg") ? File.read("/proc/loadavg").split.first.to_f : said("sysctl", "-n", "vm.loadavg").to_s[/[\d.]+/]
+      require "etc"
+      load && { "load" => load.to_f, "cpus" => Etc.nprocessors }
+    end
+
+    # { "total", "used" } in bytes.
+    def self.memory
+      if File.readable?("/proc/meminfo")
+        kb = File.read("/proc/meminfo").scan(/^(\w+):\s+(\d+)/).to_h
+        total = kb["MemTotal"].to_i * 1024
+        { "total" => total, "used" => total - kb["MemAvailable"].to_i * 1024 }
+      elsif (total = said("sysctl", "-n", "hw.memsize"))
+        pages = said("vm_stat").to_s
+        size = pages[/page size of (\d+)/, 1].to_i
+        free = %w[free inactive speculative].map { |kind| pages[/Pages #{kind}:\s+(\d+)/, 1].to_i }.sum * size
+        { "total" => total.to_i, "used" => total.to_i - free }
+      end
+    end
+
+    # The file system HOME is on.
+    def self.disk
+      line = said("df", "-Pk", Dir.home).to_s.lines[1]
+      return unless line
+
+      total, used, free = line.split[1, 3].map { |kb| kb.to_i * 1024 }
+      { "total" => total, "used" => used, "free" => free }
+    end
+
+    # The linked worktrees of the repository checked out at `path`, or nil.
+    def self.worktrees(path)
+      return unless path && File.directory?(path)
+
+      listed = said("git", "--no-optional-locks", "-C", path, "worktree", "list", "--porcelain")
+      listed && listed.scan(/^worktree (.*)$/).flatten.drop(1)
+    end
+
+    def self.said(*command)
+      out, _, status = Open3.capture3(*command)
+      status.success? ? out : nil
+    rescue SystemCallError
+      nil
+    end
+  end
+
+  # What this machine is running right now: Paneyard's side (collect), then what Lab knows
+  # laid over it (Now.join). One hash, which `status` prints and the dashboard's page draws.
+  class Now
+    ENDED = %w[completed failed stopped].freeze
+    FINISHED = 10
+    TAIL = 40
+
+    def initialize(paneyard)
+      @paneyard = paneyard
+      @cache = {}
+    end
+
+    def collect
+      view = { "at" => Time.now.utc.iso8601, "running" => [], "queued" => [], "finished" => [], "subscription" => [], "notes" => [] }
+      view["machine"] = Host.read
+      return view.merge!("paneyard" => { "problem" => "No Paneyard to read here (no PANEYARD_URL, no #{Cli::PANEYARD_FILE}, and #{PROGRAM}'s own is not running: `#{PROGRAM} work` starts it)." }) unless @paneyard
+
+      view["paneyard"] = { "url" => @paneyard.url }
+      begin
+        jobs(view)
+      rescue Problem, KeyError => error
+        view["paneyard"]["problem"] = error.message
+      end
+      view
+    end
+
+    # Adds Lab's run and piece, page and cost to each job, and the pools and held jobs.
+    def self.join(view, lab)
+      view = JSON.parse(JSON.generate(view))
+      lab ||= { "problem" => "not read yet" }
+      launches = lab["launches"] || {}
+      (view["running"] + view["queued"] + view["finished"]).each do |job|
+        next unless (found = launches[job["lab_key"]])
+
+        job["lab"] = found.select { |key, _| %w[run_id run_title piece url job_url].include?(key) }
+        job["cost"] ||= found["spent"] if job.key?("cost")
+      end
+      view["held"] = Array(lab["held"]).reject { |held| (view["running"] + view["queued"]).any? { |job| job["lab_key"] == held["key"] } }
+      view["lab"] = lab.select { |key, _| %w[url problem pools notes].include?(key) }
+      view
+    end
+
+    private
+
+    def cached(key, seconds)
+      at, value = @cache[key]
+      return value if at && Time.now - at < seconds
+
+      value = yield
+      @cache[key] = [ Time.now, value ]
+      value
+    end
+
+    def jobs(view)
+      workspaces = @paneyard.call("list_workspaces").fetch("workspaces")
+      local = cached("runners", 30) { runners }
+      capacity = nil
+      active = []
+      workspaces.each do |workspace|
+        listed = @paneyard.call("list_runs", "workspace" => workspace["name"], "limit" => 100)
+        capacity ||= listed["capacity"]
+        Array(listed["runs"]).each { |run| active << [ workspace["name"], run ] }
+      end
+      here, elsewhere = active.partition { |_, run| run["runner"].nil? || run["runner"] == local["name"] }
+      queued, running = here.partition { |_, run| run["status"] == "queued" }
+      view["slots"] = { "limit" => capacity && capacity["limit"], "in_flight" => capacity && capacity["inFlight"], "local_cap" => local["cap"],
+        "elsewhere" => elsewhere.count { |_, run| run["status"] != "queued" } }
+      view["running"] = running.map { |workspace, run| running_job(workspace, run) }.sort_by { |job| job["since"].to_s }
+      slots_here = running.count { |_, run| run["kind"] != "command" }
+      view["queued"] = queued.sort_by { |_, run| run["runId"] }.map do |workspace, run|
+        job(workspace, run).merge("reason" => reason(run, view["slots"], slots_here), "since" => queued_at(run["runId"]), "cancel" => true)
+      end
+      view["finished"] = cached("finished", 10) { finished(workspaces, local) }
+      view["subscription"] = cached("subscription", 60) { subscription(view["notes"]) }
+      view["machine"]["checkouts"] = cached("checkouts", 60) { checkouts(workspaces) }.map do |checkout|
+        live = view["running"].map { |job| job["worktree"] }
+        checkout.reject { |key, _| key == "paths" }.merge("idle" => checkout["paths"].count { |path| live.none? { |used| used && (used == path || path.start_with?("#{used}/")) } })
+      end
+    end
+
+    # This machine's runner, as Paneyard names it, and its own cap if it has one.
+    def runners
+      found = Array(@paneyard.call("list_runners")["runners"]).find { |runner| runner["kind"] == "local" } || {}
+      { "name" => found["name"] || "local", "cap" => found["maxConcurrentRuns"] }
+    rescue Problem
+      { "name" => "local" } # an older Paneyard has one machine
+    end
+
+    def job(workspace, run)
+      title = run["task"].to_s.lines.first.to_s.sub(/\A#+\s*/, "").sub(/\ALab launch lab-[\w-]+: /, "").strip
+      key = run["clientKey"].to_s[/\Alab-[\w-]+\z/] || run["task"].to_s[/\ALab launch (lab-[\w-]+):/, 1]
+      { "run_id" => run["runId"], "workspace" => workspace, "title" => title, "lab_key" => key, "driver" => run["driver"], "model" => run["model"], "status" => run["status"] }
+    end
+
+    # A live job: its terminal's tail and worktree come from get_run.
+    def running_job(workspace, run)
+      session = run["session"] || {}
+      entry = job(workspace, run).merge("agent_status" => session["agentStatus"], "since" => run["startedAt"],
+        "cost" => cost(session), "attach" => session.dig("attach", "command"), "tail" => [], "cancel" => true)
+      detail = @paneyard.call("get_run", "runId" => run["runId"], "workspace" => workspace, "transcriptFrom" => -TAIL)
+      entry["worktree"] = detail["worktree"]
+      lines = detail.dig("transcript", "lines") || detail["transcriptTail"].to_s.lines
+      entry["tail"] = lines.last(TAIL).map { |line| Now.plain(line)[0, 300] }
+      entry["tail_note"] = "Paneyard gives no log for a #{run['backend'] || 'herdr'} job: see it in herdr." if entry["tail"].empty? && run["backend"] != "process"
+      entry
+    rescue Problem => error
+      entry.merge("tail_note" => error.message)
+    end
+
+    # Terminal text without its escape sequences and control characters.
+    def self.plain(text)
+      text.to_s.scrub.gsub(/\e\[[0-?]*[ -\/]*[@-~]|\e\][^\a\e]*(\a|\e\\)?/, "").gsub(/[[:cntrl:]]+/, " ").rstrip
+    end
+
+    def reason(run, slots, here)
+      waits = run["dependencies"]
+      return "after another job: #{waits['reason']}" if waits && waits["state"] != "met" && waits["reason"]
+      return "no slot: #{slots['in_flight']} of #{slots['limit']} in use" if slots["limit"] && slots["in_flight"].to_i >= slots["limit"]
+      return "no slot on this machine: #{here} of #{slots['local_cap']} in use" if slots["local_cap"] && here >= slots["local_cap"]
+
+      "next for a free slot"
+    end
+
+    # A run's id says when it was queued (run-YYYYMMDD-HHMMSS-…, UTC).
+    def queued_at(id)
+      parts = id.to_s.match(/\Arun-(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)-/)
+      parts && Time.utc(*parts.captures.map(&:to_i)).iso8601
+    end
+
+    def cost(session)
+      dollars = session.dig("usage", "costUsd")
+      dollars && format("$%.2f", dollars)
+    end
+
+    def finished(workspaces, local)
+      found = workspaces.flat_map do |workspace|
+        Array(@paneyard.call("list_runs", "workspace" => workspace["name"], "includeFinished" => true, "limit" => 20)["runs"])
+          .select { |run| ENDED.include?(run["status"]) && run["stoppedAt"] && (run["runner"].nil? || run["runner"] == local["name"]) }
+          .map { |run| [ workspace["name"], run ] }
+      end
+      found.sort_by { |_, run| run["stoppedAt"] }.reverse.first(FINISHED).map do |workspace, run|
+        session = run["session"] || {}
+        outcome = [ run["status"], session["outcome"] ].compact.uniq
+        outcome = [ outcome.last ] if outcome == %w[completed done]
+        seconds = run["startedAt"] && (Time.parse(run["stoppedAt"]) - Time.parse(run["startedAt"])).round
+        job(workspace, run).merge("outcome" => outcome.join(", "), "ended" => run["stoppedAt"], "seconds" => seconds, "cost" => cost(session))
+      end
+    end
+
+    def subscription(notes)
+      %w[claude codex].map do |driver|
+        begin
+          found = @paneyard.call("get_subscription_usage", "driver" => driver)
+          { "driver" => driver, "observed_at" => found["observedAt"], "windows" => Array(found["windows"]).map do |window|
+            { "id" => window["id"], "used" => window["usedFraction"], "resets_at" => window["resetAt"] }
+          end }
+        rescue Problem => error
+          notes << "No #{driver} subscription window: #{error.message}"
+          nil
+        end
+      end.compact
+    end
+
+    def checkouts(workspaces)
+      workspaces.map do |workspace|
+        paths = Host.worktrees(workspace["repositoryPath"])
+        paths && !paths.empty? && { "workspace" => workspace["name"], "path" => workspace["repositoryPath"], "worktrees" => paths.size, "paths" => paths }
+      end.select { |found| found }.sort_by { |found| -found["worktrees"] }
+    end
+  end
+
+  # The same view, as `status` prints it.
+  module NowText
+    def self.lines(view, tail: 3)
+      said = []
+      paneyard = view["paneyard"]
+      said << "Paneyard: #{paneyard['problem']}" if paneyard["problem"]
+      if paneyard["url"] && !paneyard["problem"]
+        slots = view["slots"]
+        said << "Slots: #{slots['in_flight']} of #{slots['limit']} in use#{" (#{slots['elsewhere']} on other machines)" if slots['elsewhere'].to_i.positive?}"
+        said << "Running (#{view['running'].size}):"
+        view["running"].each do |job|
+          said << "  #{job['workspace']}  #{job['title']}"
+          said << "    #{job['run_id']}  #{model(job)}  #{job['agent_status'] || job['status']}  for #{age(job['since'])}#{"  #{job['cost']}" if job['cost']}"
+          said << "    #{lab_line(job)}" if job["lab"]
+          job["tail"].last(tail).each { |line| said << "    | #{line[0, 160]}" }
+          said << "    #{job['tail_note']}" if job["tail_note"]
+          said << "    attach: #{job['attach']}" if job["attach"]
+        end
+      end
+      unless view["queued"].empty? && view["held"].empty?
+        said << "Queued and held (#{view['queued'].size + view['held'].size}):"
+        view["queued"].each do |job|
+          said << "  #{job['workspace']}  #{job['title']}"
+          said << "    #{job['run_id']}  #{model(job)}  #{job['reason']}"
+          said << "    #{lab_line(job)}" if job["lab"]
+        end
+        view["held"].each do |job|
+          said << "  Lab  #{job['title']}"
+          said << "    #{job['reason']}  #{job['url']}"
+        end
+      end
+      view["subscription"].each do |usage|
+        windows = usage["windows"].map { |window| "#{window['id']} #{percent(window['used'])}#{" (resets in #{age(window['resets_at'], until_then: true)})" if window['resets_at']}" }
+        said << "Subscription, #{usage['driver']}: #{windows.join(', ')}"
+      end
+      lab = view["lab"]
+      said << "Lab: #{lab['problem']}. Above is Paneyard's side alone." if lab["problem"]
+      Array(lab["notes"]).each { |note| said << note }
+      Array(lab["pools"]).each do |pool|
+        windows = Array(pool["windows"]).map { |window| "#{window['id']} #{percent(window['used_fraction'])}" }
+        Array(pool["spending_windows"]).each { |window| windows << format("%s $%.2f left of $%.2f", window["id"], window["remaining_usd"].to_f, window["limit_usd"].to_f) }
+        said << "Budget pool #{pool['pool']}: #{pool['active_concurrency']} active of #{pool['target_concurrency']} allowed now#{"; #{windows.join(', ')}" unless windows.empty?}"
+      end
+      said.concat(machine(view["machine"]))
+      unless view["finished"].empty?
+        said << "Finished lately:"
+        view["finished"].each do |job|
+          said << "  #{job['outcome']}  #{job['workspace']}  #{job['title']}"
+          said << "    #{age(job['ended'])} ago, took #{duration(job['seconds'])}, cost #{job['cost'] || 'not known'}#{"  #{job.dig('lab', 'url') || job.dig('lab', 'job_url')}" if job['lab']}"
+        end
+      end
+      said.concat(view["notes"])
+      said.map { |line| Now.plain(line) }
+    end
+
+    def self.machine(found)
+      said = []
+      parts = []
+      parts << format("load %.2f on %d CPUs", found["cpu"]["load"], found["cpu"]["cpus"]) if found["cpu"]
+      parts << "memory #{bytes(found['memory']['used'])} of #{bytes(found['memory']['total'])}" if found["memory"]
+      parts << "disk #{bytes(found['disk']['free'])} free of #{bytes(found['disk']['total'])}" if found["disk"]
+      said << "Machine: #{parts.join(', ')}"
+      checkouts = Array(found["checkouts"])
+      unless checkouts.empty?
+        said << "Worktrees: #{checkouts.map { |each| "#{each['workspace']} #{each['worktrees']} (#{each['idle']} with no live job)" }.join(', ')}"
+      end
+      said
+    end
+
+    def self.lab_line(job)
+      lab = job["lab"]
+      return "Lab run ##{lab['run_id']} #{lab['run_title']}, piece #{lab['piece']}: #{lab['url']}" if lab["run_id"]
+
+      "Lab job: #{lab['job_url']}"
+    end
+
+    def self.model(job)
+      [ job["driver"], job["model"] ].compact.join("/")
+    end
+
+    def self.percent(fraction)
+      fraction ? "#{(fraction * 100).round}%" : "?"
+    end
+
+    def self.bytes(count)
+      format("%.1f GB", count.to_f / 1024**3)
+    end
+
+    def self.age(time, until_then: false)
+      return "?" unless time
+
+      seconds = Time.now - Time.parse(time)
+      duration(until_then ? -seconds : seconds)
+    end
+
+    def self.duration(seconds)
+      return "?" unless seconds
+
+      minutes = [ seconds.to_i, 0 ].max / 60
+      return "#{seconds.to_i}s" if minutes < 1
+      return "#{minutes}m" if minutes < 60
+      return "#{minutes / 60}h #{minutes % 60}m" if minutes < 48 * 60
+
+      "#{minutes / 1440}d"
+    end
+  end
+
+  # `gembani dashboard`: the same view as a page, served on 127.0.0.1 only, for as long as
+  # the command runs. The address carries a key made for this run: without it, and without a
+  # Host that is this address (a web page elsewhere cannot borrow the name), nothing is
+  # answered. It reads; its two buttons attach to a job (a terminal on this machine) and
+  # cancel one (Paneyard's cancel_run, or close_session for a job that started).
+  class Dashboard
+    REFRESH = 3
+    LAB_REFRESH = 15
+    WATCHED = 30 # nothing is read once no page has asked for this long
+
+    attr_reader :url
+
+    def initialize(paneyard, settings, port: 0)
+      require "securerandom"
+      @paneyard = paneyard
+      @now = Now.new(paneyard)
+      @lab = Lab.new(settings)
+      @key = SecureRandom.hex(16)
+      @server = TCPServer.new("127.0.0.1", port)
+      @port = @server.addr[1]
+      @url = "http://127.0.0.1:#{@port}/?key=#{@key}"
+      @lock = Mutex.new
+      @lab_lock = Mutex.new
+      @asked = Time.now
+    end
+
+    def run
+      follow_lab
+      loop { Thread.new(@server.accept) { |client| serve(client) } }
+    end
+
+    private
+
+    # Lab is read beside the page, never in its way.
+    def follow_lab
+      Thread.new do
+        loop do
+          begin
+            if @view && Time.now - @asked < WATCHED
+              keys = (@view["running"] + @view["queued"] + @view["finished"]).map { |job| job["lab_key"] }.compact
+              found = @lab.look(keys)
+              @lab_lock.synchronize { @lab_view = found }
+              sleep LAB_REFRESH
+            else
+              sleep 0.2
+            end
+          rescue StandardError => error
+            @lab_lock.synchronize { @lab_view = { "problem" => error.message } }
+            sleep LAB_REFRESH
+          end
+        end
+      end
+    end
+
+    def view
+      @asked = Time.now
+      found = @lock.synchronize do
+        @view = @now.collect unless @view && Time.now - Time.parse(@view["at"]) < REFRESH - 1
+        @view
+      end
+      Now.join(found, @lab_lock.synchronize { @lab_view })
+    end
+
+    def serve(client)
+      return unless IO.select([ client ], nil, nil, 10)
+
+      method, target = client.gets.to_s.split(" ")
+      headers = {}
+      while (line = client.gets) && line != "\r\n" && headers.size < 100
+        name, value = line.split(":", 2)
+        headers[name.to_s.downcase] = value.to_s.strip
+      end
+      length = headers["content-length"].to_i
+      body = length.between?(1, 4096) ? client.read(length) : ""
+      answer(client, *route(method, URI(target.to_s), headers, body))
+    rescue IOError, SystemCallError
+      nil
+    rescue StandardError => error
+      answer(client, 500, "application/json", JSON.generate("error" => error.message)) rescue nil
+    ensure
+      client.close unless client.closed?
+    end
+
+    def answer(client, status, type, body, extra = "")
+      client.write("HTTP/1.1 #{status} #{status == 200 ? 'OK' : 'No'}\r\nContent-Type: #{type}; charset=utf-8\r\nContent-Length: #{body.bytesize}\r\n" \
+        "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n#{extra}\r\n")
+      client.write(body)
+    end
+
+    def route(method, target, headers, body)
+      return refused(403, "not this address") unless [ "127.0.0.1:#{@port}", "localhost:#{@port}" ].include?(headers["host"])
+
+      given = headers["x-gembani-key"] || URI.decode_www_form(target.query.to_s).to_h["key"]
+      return refused(403, "open the address `#{PROGRAM} dashboard` printed") unless given == @key
+
+      case [ method, target.path ]
+      when [ "GET", "/" ]
+        nonce = SecureRandom.hex(12)
+        [ 200, "text/html", PAGE.gsub("NONCE", nonce), "Content-Security-Policy: default-src 'none'; script-src 'nonce-#{nonce}'; " \
+          "style-src 'nonce-#{nonce}'; connect-src 'self'; frame-ancestors 'none'\r\n" ]
+      when [ "GET", "/data" ] then [ 200, "application/json", JSON.generate(view) ]
+      when [ "POST", "/cancel" ], [ "POST", "/attach" ]
+        # A header a page elsewhere cannot send without asking first (which is refused).
+        return refused(403, "no key header") unless headers["x-gembani-key"] == @key
+
+        asked = JSON.parse(body)
+        [ 200, "application/json", JSON.generate(target.path == "/cancel" ? cancel(asked) : attach(asked)) ]
+      else refused(404, "nothing here")
+      end
+    rescue Problem, JSON::ParserError, URI::Error, ArgumentError => error
+      refused(422, error.message)
+    end
+
+    def refused(status, why)
+      [ status, "application/json", JSON.generate("error" => why) ]
+    end
+
+    # The job, as Paneyard has it now: never as the page says it is.
+    def job(asked)
+      shown = view
+      found = (shown["running"] + shown["queued"]).find { |job| job["run_id"] == asked["run_id"] }
+      raise Problem, "#{asked['run_id']} is not running or queued on this machine." unless found
+
+      [ found, @paneyard.call("get_run", "runId" => found["run_id"], "workspace" => found["workspace"]) ]
+    end
+
+    # `queued`: what the button that was pressed said. A job that started since is not
+    # closed by a button that offered to take it out of the queue.
+    def cancel(asked)
+      found, now = job(asked)
+      queued = now["status"] == "queued"
+      raise Problem, "#{found['run_id']} is #{now['status']} now, not what the page showed: look again." unless queued == (asked["queued"] == true)
+
+      tool = queued || now["kind"] == "command" ? "cancel_run" : "close_session"
+      @paneyard.call(tool, "runId" => found["run_id"], "workspace" => found["workspace"])
+      @lock.synchronize { @view = nil }
+      { "cancelled" => found["run_id"], "with" => tool }
+    end
+
+    def attach(asked)
+      _, now = job(asked)
+      command = Attach.command(now.dig("session", "attach", "command"))
+      raise Problem, "Paneyard names no way to attach to it (a herdr job is in your herdr already)." unless command
+
+      { "opened" => Attach.open(command), "command" => Shellwords.join(command) }
+    end
+  end
+
+  # Opening a terminal here on the command Paneyard gives for a job. Only the two forms it
+  # gives are run, each word checked; never a command the page sent.
+  module Attach
+    def self.command(said)
+      require "shellwords"
+      case said.to_s
+      when /\Apaneyard attach (run-[\w-]+)\z/ then [ program("paneyard"), "attach", Regexp.last_match(1) ]
+      when /\Aherdr session attach ([a-z0-9][a-z0-9-]*)\z/ then [ program("herdr"), "session", "attach", Regexp.last_match(1) ]
+      end
+    end
+
+    # On the PATH, else (paneyard, as a herdr plugin) in herdr's plugin checkout.
+    def self.program(name)
+      found = ENV["PATH"].to_s.split(File::PATH_SEPARATOR).map { |dir| File.join(dir, name) }.find { |path| File.executable?(path) && !File.directory?(path) }
+      found || Dir.glob(File.expand_path("~/.config/herdr/plugins/github-installations/paneyard-*/*/checkout/bin/#{name}")).max_by { |path| File.mtime(path) } || name
+    end
+
+    # GEMBANI_TERMINAL (e.g. "xterm -e"), else the desktop's terminal; false when this
+    # machine has no screen to open one on, and the page shows the command instead.
+    def self.open(command)
+      terminal = Gembani.env("TERMINAL").to_s.split
+      if terminal.empty? && RbConfig::CONFIG["host_os"] =~ /darwin/
+        script = "tell application \"Terminal\" to do script #{JSON.generate(Shellwords.join(command))}"
+        return system("osascript", "-e", script, out: File::NULL, err: File::NULL) == true
+      end
+      if terminal.empty? && (ENV["DISPLAY"] || ENV["WAYLAND_DISPLAY"])
+        terminal = [ [ "x-terminal-emulator", "-e" ], [ "gnome-terminal", "--" ], [ "konsole", "-e" ], [ "xterm", "-e" ] ]
+          .find { |name, _| program(name) != name } || []
+      end
+      return false if terminal.empty?
+
+      Process.detach(Process.spawn(*terminal, *command, in: File::NULL, out: File::NULL, err: File::NULL, pgroup: true))
+      true
+    rescue SystemCallError
+      false
+    end
+  end
+
+  class Dashboard
+    # The page: no library, nothing fetched from elsewhere. Every value goes in as text.
+    PAGE = <<~'HTML'
+      <!doctype html>
+      <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+      <title>gembani: this machine</title>
+      <style nonce="NONCE">
+        :root { color-scheme: light dark; --line: #8884; }
+        body { font: 14px/1.45 system-ui, sans-serif; margin: 0 auto; max-width: 70rem; padding: 1rem; }
+        h1 { font-size: 1.2rem; } h2 { font-size: 1rem; margin: 1.4rem 0 .4rem; }
+        .job { border: 1px solid var(--line); border-radius: 6px; padding: .5rem .7rem; margin: .5rem 0; }
+        .dim { opacity: .7; } .problem { color: #c0392b; }
+        pre { font-size: 12px; max-height: 16rem; overflow: auto; background: #8881; padding: .5rem; white-space: pre-wrap; word-break: break-word; }
+        button { margin-right: .4rem; } table { border-collapse: collapse; } td { padding: .15rem .8rem .15rem 0; vertical-align: top; }
+        meter { width: 10rem; vertical-align: middle; }
+      </style></head>
+      <body><h1>This machine</h1><p id="status" class="dim">Reading...</p><p id="told"></p><div id="view"></div>
+      <script nonce="NONCE">
+      "use strict";
+      const key = new URLSearchParams(location.search).get("key");
+      const scrolled = {};
+      function el(tag, attrs, ...children) {
+        const node = document.createElement(tag);
+        for (const [name, value] of Object.entries(attrs || {})) node.setAttribute(name, value);
+        for (const child of children) if (child !== null && child !== undefined) node.append(child);
+        return node;
+      }
+      function link(url, text) {
+        return /^https?:\/\//.test(url || "") ? el("a", {href: url, target: "_blank", rel: "noreferrer"}, text) : text;
+      }
+      function ago(time, ahead) {
+        if (!time) return "?";
+        const minutes = Math.max(0, Math.floor((ahead ? -1 : 1) * (Date.now() - Date.parse(time)) / 60000));
+        return duration(minutes * 60);
+      }
+      function duration(seconds) {
+        if (seconds === null || seconds === undefined) return "?";
+        if (seconds < 60) return Math.floor(seconds) + "s";
+        const m = Math.floor(seconds / 60);
+        return m < 60 ? m + "m" : m < 2880 ? Math.floor(m / 60) + "h " + (m % 60) + "m" : Math.floor(m / 1440) + "d";
+      }
+      const gb = (bytes) => (bytes / 1073741824).toFixed(1) + " GB";
+      const meter = (label, fraction, after) => el("div", null, label + " ", el("meter", {min: "0", max: "1", value: String(fraction)}),
+        " " + Math.round(fraction * 100) + "% " + (after || ""));
+      function labLine(job) {
+        const lab = job.lab;
+        if (!lab) return null;
+        return el("div", null, lab.run_id ? link(lab.url, "Lab run #" + lab.run_id + " " + (lab.run_title || "") + ", piece " + lab.piece) : link(lab.job_url, "Lab job"));
+      }
+      async function press(action, job, queued) {
+        if (action === "cancel" && !confirm((queued ? "Take this job out of the queue?\n" : "Cancel this running job? Its agent quits.\n") + job.title)) return;
+        const answer = await fetch("/" + action, {method: "POST", headers: {"X-Gembani-Key": key, "Content-Type": "application/json"},
+          body: JSON.stringify({run_id: job.run_id, queued: queued})});
+        const said = await answer.json();
+        document.getElementById("told").textContent = said.error ? said.error : action === "cancel" ? "Cancelled " + said.cancelled + "." :
+          said.opened ? "Opened a terminal: " + said.command : "No terminal can be opened from here. Run: " + said.command;
+        refresh(true);
+      }
+      function button(action, job, queued) {
+        const node = el("button", {type: "button"}, action);
+        node.addEventListener("click", () => press(action, job, queued));
+        return node;
+      }
+      function jobBox(job, queued) {
+        const head = el("div", null, el("strong", null, job.title || job.run_id), " " + job.workspace);
+        const facts = [job.run_id, [job.driver, job.model].filter(Boolean).join("/"),
+          queued ? job.reason + " (" + ago(job.since) + ")" : (job.agent_status || job.status) + " for " + ago(job.since), job.cost];
+        const box = el("div", {class: "job"}, head, el("div", {class: "dim"}, facts.filter(Boolean).join("  ·  ")), labLine(job));
+        if (!queued) {
+          if (job.tail.length) box.append(el("pre", {"data-run": job.run_id}, job.tail.join("\n")));
+          if (job.tail_note) box.append(el("div", {class: "dim"}, job.tail_note));
+        }
+        box.append(el("div", null, !queued && job.attach ? button("attach", job, false) : null, job.cancel ? button("cancel", job, queued) : null));
+        return box;
+      }
+      function draw(data) {
+        const out = [];
+        const paneyard = data.paneyard, lab = data.lab, slots = data.slots;
+        if (paneyard.problem) out.push(el("p", {class: "problem"}, paneyard.problem));
+        if (lab.problem) out.push(el("p", {class: "problem"}, "Lab: " + lab.problem + ". This is Paneyard's side alone."));
+        if (slots) out.push(el("p", null, "Slots: " + slots.in_flight + " of " + slots.limit + " in use" +
+          (slots.elsewhere ? " (" + slots.elsewhere + " on other machines)" : "")));
+        out.push(el("h2", null, "Running (" + data.running.length + ")"), ...data.running.map((job) => jobBox(job, false)));
+        out.push(el("h2", null, "Queued and held (" + (data.queued.length + data.held.length) + ")"), ...data.queued.map((job) => jobBox(job, true)),
+          ...data.held.map((job) => el("div", {class: "job"}, el("strong", null, job.title), el("div", {class: "dim"}, job.reason), link(job.url, "In Lab"))));
+        out.push(el("h2", null, "Subscription and budget"));
+        for (const usage of data.subscription) for (const window of usage.windows)
+          out.push(meter(usage.driver + " " + window.id, window.used, window.resets_at ? "resets in " + ago(window.resets_at, true) : ""));
+        for (const pool of lab.pools || []) {
+          out.push(el("div", null, "Budget pool " + pool.pool + ": " + pool.active_concurrency + " active of " + pool.target_concurrency + " allowed now"));
+          for (const window of pool.windows || []) out.push(meter(pool.pool + " " + window.id, window.used_fraction));
+          for (const window of pool.spending_windows || []) out.push(el("div", null, window.id + ": $" + Number(window.remaining_usd).toFixed(2) + " left of $" + Number(window.limit_usd).toFixed(2)));
+        }
+        const machine = data.machine;
+        out.push(el("h2", null, "Machine"));
+        if (machine.cpu) out.push(el("div", null, "Load " + machine.cpu.load.toFixed(2) + " on " + machine.cpu.cpus + " CPUs"));
+        if (machine.memory) out.push(meter("Memory", machine.memory.used / machine.memory.total, gb(machine.memory.used) + " of " + gb(machine.memory.total)));
+        if (machine.disk) out.push(meter("Disk", machine.disk.used / machine.disk.total, gb(machine.disk.free) + " free"));
+        if ((machine.checkouts || []).length) out.push(el("table", null, ...machine.checkouts.map((each) =>
+          el("tr", null, el("td", null, each.workspace), el("td", null, each.worktrees + (each.worktrees === 1 ? " worktree" : " worktrees")), el("td", null, each.idle + " with no live job")))));
+        out.push(el("h2", null, "Finished lately"), el("table", null, ...data.finished.map((job) => el("tr", null,
+          el("td", null, job.outcome), el("td", null, job.workspace), el("td", null, job.title),
+          el("td", null, ago(job.ended) + " ago"), el("td", null, "took " + duration(job.seconds)), el("td", null, job.cost || "cost not known"),
+          el("td", null, job.lab ? link(job.lab.url || job.lab.job_url, "Lab") : "")))));
+        for (const note of data.notes.concat(lab.notes || [])) out.push(el("p", {class: "dim"}, note));
+        // A log being read keeps its place; one left at the end follows it.
+        for (const pre of document.querySelectorAll("pre[data-run]"))
+          scrolled[pre.dataset.run] = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 8 ? null : pre.scrollTop;
+        document.getElementById("view").replaceChildren(...out);
+        for (const pre of document.querySelectorAll("pre[data-run]"))
+          pre.scrollTop = scrolled[pre.dataset.run] ?? pre.scrollHeight;
+      }
+      let timer;
+      async function refresh() {
+        clearTimeout(timer);
+        const status = document.getElementById("status");
+        try {
+          const answer = await fetch("/data", {headers: {"X-Gembani-Key": key}});
+          const data = await answer.json();
+          if (data.error) throw new Error(data.error);
+          draw(data);
+          status.textContent = "Updated " + new Date().toLocaleTimeString();
+        } catch (error) {
+          status.textContent = "Not updating: " + error.message + ". Is `gembani dashboard` still running?";
+        }
+        timer = setTimeout(refresh, 3000);
+      }
+      refresh();
+      </script></body></html>
+    HTML
+  end
+
   # The commands a person types.
   class Cli
     # Where a machine's Paneyard says it is, when PANEYARD_URL does not.
@@ -1543,6 +2372,7 @@ module Gembani
       when "skill" then install_skill
       when "sync" then @arguments.include?("--watch") ? watch : report(true)
       when "status", "doctor" then status
+      when "dashboard" then dashboard
       when "work" then work
       when "preview" then preview
       when "version", "--version" then @out.puts VERSION
@@ -1748,7 +2578,7 @@ module Gembani
       @out.puts "#{PROGRAM} #{VERSION} (#{File.expand_path(__FILE__)})"
       unless @settings.url.empty?
         begin
-          current = Server.new(@settings.url).get("/client/version")
+          current = Server.new(@settings.url, wait: Lab::WAIT).get("/client/version")
           newer = Gem::Version.new(current["version"]) > Gem::Version.new(VERSION)
           @out.puts newer ? "  An update is available: #{current['version']}. Run `#{PROGRAM} update`." : "  The server's current version."
           @out.puts "  The server no longer accepts this version (#{current['oldest']} or newer): run `#{PROGRAM} update`." if Gem::Version.new(current["oldest"]) > Gem::Version.new(VERSION)
@@ -1760,15 +2590,60 @@ module Gembani
       @out.puts "This machine can: #{@settings.connected? ? 'use Factory from Claude' : 'nothing yet (not signed in)'}" \
         "#{missing.empty? ? ', and run jobs (`' + PROGRAM + ' work`)' : '. It cannot run jobs: ' + missing.map { |need| need.split(':').first }.join(', ') + ' missing (optional)'}."
       paneyard_status.each { |line| @out.puts line }
-      raise not_connected unless @settings.connected?
+      # A machine with a Paneyard has something to say even when it is not signed in.
+      raise not_connected unless @settings.connected? || paneyard_in_use_url
 
-      report(false)
+      @out.flush
+      right_now
+      return unless @settings.connected?
+
+      begin
+        report(false, wait: Lab::WAIT)
+      rescue Server::Unreachable => error
+        @out.puts "Factory's projects are not known: #{error.message}"
+      end
     end
 
-    def report(sync)
+    def paneyard
+      url = paneyard_in_use_url
+      url && !url.empty? ? Paneyard.new(url) : nil
+    end
+
+    # The Paneyard `status` and `dashboard` read: the one `work` sends jobs to. With gembani's
+    # own (bundled) that is the one it started, and only that: the operator's is not called.
+    def paneyard_in_use_url
+      return paneyard_url unless paneyard_mode == "bundled"
+
+      running = OwnPaneyard.new.running
+      running && running["url"]
+    end
+
+    def right_now
+      view = Now.new(paneyard).collect
+      keys = (view["running"] + view["queued"] + view["finished"]).map { |job| job["lab_key"] }.compact
+      tail = option("--lines")
+      @out.puts NowText.lines(Now.join(view, Lab.new(@settings).look(keys)), tail: tail ? tail.to_i : 3)
+    end
+
+    def dashboard
+      port = option("--port").to_i
+      board = begin
+        Dashboard.new(paneyard, @settings, port: port)
+      rescue SystemCallError => error
+        raise Problem, "Port #{port} could not be used: #{error.message}"
+      end
+      @out.puts "This machine's dashboard (ctrl-c stops it):\n\n  #{board.url}\n\n"
+      @out.flush
+      open_browser(board.url) unless @arguments.include?("--no-browser")
+      board.run
+    rescue Interrupt
+      @out.puts
+    end
+
+    def report(sync, wait: 30)
       raise not_connected unless @settings.connected?
 
-      source = Source.new(server)
+      source = Source.new(Server.new(@settings.url, @settings.token, wait: wait))
       list, note = source.sync(nil, force: sync)
       @out.puts "Factory: #{@settings.url}" unless sync
       @out.puts note if note
