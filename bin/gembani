@@ -2383,9 +2383,11 @@ module Gembani
   # (~/.config/factory/commands.yml), the workspaces of gembani's own Paneyard
   # GEMBANI_PANEYARD_WORKSPACES (set by `work`): where bin/machine kept them.
   #
-  # Not here yet, so refused as a machine with no checks refuses them: run_check and
-  # stop_check. Until they are, `work` still runs Lab's bin/machine; this one runs only as
-  # `gembani machine`, which is not in USAGE.
+  # Its checks (Checks: run_check, stop_check) run under GEMBANI_CHECKS / FACTORY_CHECKS
+  # (~/.local/state/factory/checks), where bin/machine ran them.
+  #
+  # `work` still runs Lab's bin/machine; this one runs only as `gembani machine`, which is not
+  # in USAGE.
   # ==========================================================================================
   module MachineRole
     STATE_FILE = "~/.local/state/factory/machine.json"
@@ -3302,6 +3304,156 @@ module Gembani
       end
     end
 
+    # A repository's named command run on a commit, on this machine (Lab's MachineRole::Checks
+    # and what it used of CheckCommand): in a scratch clone of the machine's own clone (`git
+    # clone --shared`, which only reads it), checked out at that commit, in a process group of
+    # its own, so that a restart of the agent does not stop it. It passes when it exits 0, and
+    # the scratch clone is removed. What it runs is the repository's (or this machine's) to say
+    # (Repositories#commands), never the server's: the server names a command and a commit.
+    #
+    # Each check is a directory under the root, by the key the server gave it: the command, the
+    # script around it, its log, its pid files, and $FACTORY_OUT, whose files go up with how it
+    # ended. A check that serves (`serve: true`, the last piece of a run) is given $FACTORY_PORT
+    # and kept up until the server says its run was stopped (stop!), a day at most. That is a
+    # run's own server, on the run's machine: previews (Preview, `gembani preview`) are a
+    # person's, are kept elsewhere and share nothing with it.
+    class Checks
+      class Error < StandardError; end
+
+      DIRECTORY = "~/.local/state/factory/checks"
+      KEY = /\A[\w.-]{1,100}\z/.freeze
+      TIMEOUT = 3600
+      SERVE_TIMEOUT = 86_400
+      FILES = 2000
+      FILE_BYTES = 32 * 1024 * 1024
+      LOG = 4000
+      # This agent's own settings are not the command's.
+      OWN_SETTINGS = /\A(LAB_|FACTORY_|GEMBANI_|PANEYARD_)/.freeze
+
+      def self.free_port
+        server = TCPServer.new("127.0.0.1", 0)
+        server.addr[1]
+      ensure
+        server.close if server
+      end
+
+      # How run.sh starts the command, in a group of its own (`timeout` makes one). A server's
+      # pid is written down, for stop!.
+      def self.run_line(command_file, pid_file, serve:)
+        line = "CODE_DIR=\"$code_dir\" timeout --kill-after=30 #{serve ? SERVE_TIMEOUT : TIMEOUT} sh #{command_file.shellescape}"
+        serve ? "#{line} &\necho $! > #{pid_file.shellescape}\nwait $!" : line
+      end
+
+      def initialize(root:)
+        require "shellwords"
+        @root = root
+      end
+
+      def started?(key)
+        File.exist?(file(key, "pid")) || File.exist?(file(key, "status"))
+      end
+
+      # `source`: the machine's clone holding `commit`.
+      def start!(key, source:, command:, commit:, base_branch:, serve: false)
+        directory = directory(key)
+        FileUtils.mkdir_p(directory)
+        FileUtils.rm_f([ file(key, "status"), file(key, "log"), file(key, "pid"), file(key, "port"), file(key, "command.pid") ])
+        File.write(file(key, "port"), self.class.free_port.to_s) if serve
+        File.write(file(key, "command.sh"), "#{command}\n")
+        File.write(file(key, "run.sh"), <<~SH)
+          code_dir=#{file(key, 'code').shellescape}
+          rm -rf "$code_dir"
+          { git clone --quiet --shared --no-checkout "$REPO" "$code_dir" && git -C "$code_dir" checkout --quiet --detach "$COMMIT"; } ||
+            { echo "could not check out $COMMIT"; rm -rf "$code_dir"; echo 2 > #{file(key, 'status').shellescape}; exit 2; }
+          cd "$code_dir"
+          mkdir -p "$FACTORY_OUT"
+          #{self.class.run_line(file(key, 'command.sh'), file(key, 'command.pid'), serve: serve).gsub("\n", "\n          ")}
+          code=$?
+          cd / && rm -rf "$code_dir"
+          echo "exit status: $code"
+          echo "$code" > #{file(key, 'status').shellescape}
+        SH
+        FileUtils.rm_rf(file(key, "out"))
+        own = ENV.keys.grep(OWN_SETTINGS).map { |name| [ name, nil ] }.to_h
+        port = port(key)
+        environment = own.merge("REPO" => source, "BASE" => base_branch, "COMMIT" => commit, "FACTORY_OUT" => file(key, "out"),
+                                "GIT_TERMINAL_PROMPT" => "0", "RAILS_ENV" => nil, "FACTORY_PORT" => port && port.to_s)
+        pid = Process.spawn(environment, "sh", file(key, "run.sh"), chdir: directory, pgroup: true,
+                            in: File::NULL, out: [ file(key, "log"), "a" ], err: [ :child, :out ])
+        File.write(file(key, "pid"), pid.to_s)
+        Process.detach(pid)
+      rescue SystemCallError => error
+        raise Error, error.message
+      end
+
+      # "running", "passed", "failed" or "interrupted" (it stopped without saying).
+      def state(key)
+        status = file(key, "status")
+        return (File.read(status).strip == "0" ? "passed" : "failed") if File.exist?(status)
+        return "interrupted" unless File.exist?(file(key, "pid"))
+
+        Process.kill(0, Integer(File.read(file(key, "pid")).strip))
+        "running"
+      rescue Errno::ESRCH, Errno::EPERM, ArgumentError
+        File.exist?(status) ? state(key) : "interrupted"
+      end
+
+      # The end of what it said.
+      def log(key)
+        return nil unless File.exist?(file(key, "log"))
+
+        text = MachineRole.utf8(File.binread(file(key, "log"))).scrub
+        text.length > LOG ? text[-LOG..-1] : text
+      end
+
+      # The port a check that serves was given.
+      def port(key)
+        File.exist?(file(key, "port")) ? Integer(File.read(file(key, "port")).strip, exception: false) : nil
+      end
+
+      # Ends what a check started here runs (the command's process group and the script's), by
+      # the key it was started with: the pid files under this machine's own checks directory are
+      # the only processes it signals. Once the check has said how it ended (its status file),
+      # nothing is signalled: those numbers may be another process's by now. True when it ended
+      # something.
+      def stop!(key)
+        directory(key)
+        stopped = File.exist?(file(key, "status")) ? false : [ file(key, "command.pid"), file(key, "pid") ].map { |pid_file| end_group(pid_file) }.any?
+        FileUtils.rm_rf(file(key, "code"))
+        stopped
+      end
+
+      # What the command left in $FACTORY_OUT: [ relative path, absolute path ], regular files
+      # only, the first FILES of them and none over FILE_BYTES.
+      def files(key)
+        out = file(key, "out")
+        found = Dir.glob("**/*", File::FNM_DOTMATCH, base: out).sort.map do |relative|
+          absolute = File.join(out, relative)
+          [ relative, absolute ] if File.file?(absolute) && !File.symlink?(absolute) && File.size(absolute) <= FILE_BYTES
+        end
+        found.compact.first(FILES)
+      end
+
+      private
+
+      def end_group(pid_file)
+        Process.kill("TERM", -Integer(File.read(pid_file).strip))
+        true
+      rescue Errno::ESRCH, Errno::EPERM, Errno::ENOENT, ArgumentError
+        false
+      end
+
+      def directory(key)
+        raise Error, "unsafe check key #{key.inspect}" unless key.to_s.match?(KEY) && !%w[. ..].include?(key.to_s)
+
+        File.join(@root, key.to_s)
+      end
+
+      def file(key, name)
+        File.join(directory(key), name)
+      end
+    end
+
     # Does what the server asks, with this machine's own Paneyard. The set is fixed and each
     # takes plain data: the server can name one of these, and never a command of its own.
     # The names are the server's (MachineCommand#op): none is added or renamed here.
@@ -3323,14 +3475,16 @@ module Gembani
       PRIVATE = %w[transcriptTail lastScreen promptPath transcripts].freeze
 
       # `repositories`: this machine's clones (Repositories); without them it only runs jobs.
+      # `checks`: where it runs check commands (Checks); without them, and its clones, it runs none.
       # `bundled`: `paneyard` is gembani's own (`gembani work`), which runs the process
       # backend only and whose workspaces are gembani's own checkouts (`workspaces`, which
       # makes one as a job needs it). `before`: the Paneyard this machine used before that
       # one, if it still answers: its runs are followed (and called off) there to the end,
       # and nothing new is sent to it.
-      def initialize(paneyard: Paneyard.new(timeout: 30), repositories: nil, workspaces: nil, bundled: !workspaces.nil?, before: nil)
+      def initialize(paneyard: Paneyard.new(timeout: 30), repositories: nil, checks: nil, workspaces: nil, bundled: !workspaces.nil?, before: nil)
         @paneyard = paneyard
         @repositories = repositories
+        @checks = checks
         @workspaces = workspaces
         @bundled = bundled
         @before = before
@@ -3344,7 +3498,7 @@ module Gembani
         raise Refused, "this machine does not know how to #{op.to_s.inspect}; it knows #{OPS.join(', ')}" unless OPS.include?(op)
 
         send(op, arguments.to_h)
-      rescue Paneyard::Unreachable, Paneyard::ToolError, Repositories::Error => error
+      rescue Paneyard::Unreachable, Paneyard::ToolError, Repositories::Error, Checks::Error => error
         raise Refused, error.message
       rescue Paneyard::NoAnswer => error
         raise NoAnswer, error.message
@@ -3452,14 +3606,31 @@ module Gembani
         end
       end
 
-      # Checks are not here yet: refused in the words of a machine that runs none (nothing
-      # happened, and the server says why).
-      def run_check(_arguments)
-        raise Refused, "this machine keeps no clones, so it runs no checks"
+      # Starts a repository's named command on a commit, in a scratch clone of this machine's
+      # own clone (Checks). The server gives the name; what it runs is read here
+      # (Repositories#commands), never taken from the server. How it ends is reported when it
+      # has (Agent#watch_checks). The key is the step's: a second delivery starts nothing.
+      def run_check(arguments)
+        raise Refused, "this machine keeps no clones, so it runs no checks" unless @repositories && @checks
+
+        key, repository, base, name, commit = arguments.values_at("key", "repository", "base_branch", "name", "commit").map(&:to_s)
+        return { "started" => true, "again" => true } if @checks.started?(key)
+
+        unless @repositories.bring(repository, commit, workspace_path: workspace_path(arguments["workspace"]))
+          raise Refused, "#{commit[0, 12]} is not on origin, nor on a branch of #{repository}'s repository on this machine"
+        end
+        command = @repositories.commands(repository, base)[name] or
+          raise Refused, "no command #{name}: #{Repositories::COMMANDS_FILE} on origin's #{base} names none, and neither does this machine's own commands file"
+        @checks.start!(key, source: @repositories.path(repository), command: command["run"], commit: commit, base_branch: base, serve: arguments["serve"] == true)
+        { "started" => true, "run" => command["run"], "from" => command["from"], "port" => @checks.port(key) }.reject { |_, value| value.nil? }
       end
 
-      def stop_check(_arguments)
-        raise Refused, "this machine runs no checks"
+      # Ends what a check of this machine runs (its run was stopped): only a check started
+      # here, by its key.
+      def stop_check(arguments)
+        raise Refused, "this machine runs no checks" unless @checks
+
+        { "stopped" => @checks.stop!(arguments["key"].to_s) }
       end
 
       # Pushes a run's own PR branch to origin from this machine's clone, with this machine's
@@ -3789,9 +3960,10 @@ module Gembani
                                       local_commands: File.expand_path(Gembani.env("COMMANDS") || Repositories::LOCAL_COMMANDS))
       workspaces_root = presence(ENV["GEMBANI_PANEYARD_WORKSPACES"])
       workspaces = (Workspaces.new(root: File.expand_path(workspaces_root), repositories: repositories) if bundled && workspaces_root)
-      worker = Worker.new(paneyard: Paneyard.new(url: paneyard_url, timeout: 30), repositories: repositories, workspaces: workspaces,
+      checks = Checks.new(root: File.expand_path(Gembani.env("CHECKS") || Checks::DIRECTORY))
+      worker = Worker.new(paneyard: Paneyard.new(url: paneyard_url, timeout: 30), repositories: repositories, checks: checks, workspaces: workspaces,
                           bundled: !bundled.nil?, before: before)
-      Agent.new(server: ServerClient.new(url: settings.url, token: settings.token), state: state, worker: worker, repositories: repositories,
+      Agent.new(server: ServerClient.new(url: settings.url, token: settings.token), state: state, worker: worker, repositories: repositories, checks: checks,
                 capabilities: -> { Capabilities.discover(paneyard: Paneyard.new(url: paneyard_url, timeout: 5), bundled: bundled) },
                 disk: -> { Disk.measure(state_file) }, log: ->(line) { out.puts line }).run
     end
@@ -4266,7 +4438,7 @@ module Gembani
     end
 
     # bin/machine, from a checkout of Lab: what `work` runs until this file's own agent (MachineRole,
-    # `gembani machine`) does all it does; it runs no checks yet.
+    # `gembani machine`) takes its place.
     def machine_role
       File.expand_path("machine", Gembani.env("LAB") ? File.join(Gembani.env("LAB"), "bin") : __dir__)
     end
