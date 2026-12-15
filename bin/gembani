@@ -1854,7 +1854,7 @@ module Gembani
       "next for a free slot"
     end
 
-    # A run's id says when it was queued (run-YYYYMMDD-HHMMSS-…, UTC).
+    # A run's id says when it was queued (run-YYYYMMDD-HHMMSS-..., UTC).
     def queued_at(id)
       parts = id.to_s.match(/\Arun-(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)-/)
       parts && Time.utc(*parts.captures.map(&:to_i)).iso8601
@@ -2262,7 +2262,7 @@ module Gembani
         const head = el("div", null, el("strong", null, job.title || job.run_id), " " + job.workspace);
         const facts = [job.run_id, [job.driver, job.model].filter(Boolean).join("/"),
           queued ? job.reason + " (" + ago(job.since) + ")" : (job.agent_status || job.status) + " for " + ago(job.since), job.cost];
-        const box = el("div", {class: "job"}, head, el("div", {class: "dim"}, facts.filter(Boolean).join("  ·  ")), labLine(job));
+        const box = el("div", {class: "job"}, head, el("div", {class: "dim"}, facts.filter(Boolean).join("  \u00b7  ")), labLine(job));
         if (!queued) {
           if (job.tail.length) box.append(el("pre", {"data-run": job.run_id}, job.tail.join("\n")));
           if (job.tail_note) box.append(el("div", {class: "dim"}, job.tail_note));
