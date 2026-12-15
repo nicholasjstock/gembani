@@ -7,6 +7,69 @@ or branch on localhost for you to look at.
 It is one file of plain Ruby (`bin/gembani`), standard library only, with no secret in it. You need Ruby (a Mac
 has it already; 2.6 or newer), git that can read your repositories on GitHub, and the address of a Factory server.
 
+## How it fits together
+
+The parts:
+
+- **The Factory server** (Lab), a hosted web app, e.g. https://factory.gembani.com. It holds the workflow:
+  projects and their workflows, runs and their steps, what each job is told, results and PRs. It decides what job
+  comes next. It runs none of your jobs itself. It also serves gembani (`/client/install.sh`, `/client/gembani`),
+  from this repository's main; `gembani update` gets the newest.
+- **gembani**, this program, on your own machine.
+- **Paneyard**, under gembani: it runs each job as its own coding-agent session (Claude Code or Codex) in its own
+  git worktree. `gembani work` runs gembani's own pinned Paneyard, installed under `~/.local/share/gembani/paneyard`
+  with its state under `~/.local/state/gembani/paneyard`, beside the machine agent (`bin/machine`, from a checkout
+  of Lab), and starts either again when it ends.
+- **GitHub** says who may work on what (you sign in to Factory with GitHub; write access to a repository is what
+  counts), holds the code, and receives each run's branch and PR.
+- **Claude Code** on your machine talks to Factory through `gembani mcp`.
+
+```text
+  Claude Code ─stdio─> gembani mcp ──┐
+                                     │   HTTPS, always outward
+  gembani work ──────────────────────┴──────────> Factory server (Lab)
+    │ queues each job                             workflows, runs, results
+    v                                                     │
+  Paneyard: one agent session per job,                    │ opens the PR
+            each in its own git worktree                  v
+    │
+    └─── git: clone the base branch, push lab/pr-* ───> GitHub
+```
+
+Your machine always calls the server, over HTTPS; nothing calls your machine, so it works behind NAT with no open
+port. `gembani work` asks the server for commands for this machine, does them, and reports back what happened as
+numbered events; if the server is away the machine carries on and reports later.
+
+`gembani login` (or `setup`) shows a one-time code; you approve the machine in the browser, signed in with GitHub,
+and the machine gets a token, kept in `~/.config/gembani/machine.env`. The server keeps only a digest of it. The
+machine is yours: only your work runs on it. `gembani mcp` is a local stdio MCP server for Claude Code: it adds
+the machine's token and relays to the server's MCP, and answers a few tools itself (source, previews). The token is
+never put in the agent's own configuration.
+
+The machine does only a fixed set of operations the server may name: queue a job in its Paneyard, cancel it, run a
+named check command, stop it, push the run's own branch, add a change to that branch. The server never sends a
+command's text: what a check runs is read on the machine from the repository's own `factory.yml` on origin's base
+branch.
+
+Code moves through GitHub, not through the server. The machine agent keeps its own clones (under
+`~/.local/share/factory`) and gembani's Paneyard its own checkouts (under `~/.local/share/gembani/paneyard/workspaces`);
+a job starts from origin's base branch, and only the run's own `lab/pr-*` branch is pushed, never forced, never the
+base. Your own checkouts are not touched.
+
+The agent's transcript, screen and prompt never leave the machine. The server gets the job's state, its report and
+handoff, and the files a job or check saved. To see what jobs are doing, use `gembani status` or `gembani dashboard`
+on the machine. `gembani preview` runs a repository's `services:` from `factory.yml` on your own machine at a PR's
+head; it is not part of a workflow, and the server runs nothing for it.
+
+One piece of work, end to end:
+
+1. You ask for it in Claude Code (or on the server's page).
+2. The server saves a workflow run, and a command for your machine.
+3. `gembani work` picks the command up and queues the job in Paneyard.
+4. The agent works in its worktree and commits.
+5. The machine runs the checks, adds the change to the run's branch and pushes it.
+6. The server records the result and, where the workflow publishes, opens the PR. Merging it is yours.
+
 ## Install
 
 ```sh
@@ -14,8 +77,8 @@ curl -fsSL https://<factory>/client/install.sh | sh   # puts gembani in ~/.local
 gembani setup https://<factory>                       # sign in, fetch the source, connect Claude Code
 ```
 
-`setup` shows a code. You approve it on the server, signed in with GitHub, and the machine keeps its own token in
-`~/.config/gembani/machine.env` (readable by you only). `--no-claude` leaves Claude Code alone.
+`setup` signs the machine in as described above; `machine.env` is readable by you only. `--no-claude` leaves
+Claude Code alone.
 
 Or run it from a clone of this repository (`bin/gembani setup https://<factory>`), and update that with `git pull`.
 
@@ -50,8 +113,7 @@ repository) is updated with `git pull` instead.
 | `gembani skill` | Install (or refresh) the gembani skill for Claude Code and Codex |
 | `gembani version` | Print the version |
 
-`gembani mcp` passes each message on to the server with the machine's token, which the session never holds, and
-adds tools answered on your machine: `source`, `preview`, `preview_list`, `preview_stop` and `preview_log`.
+The tools `gembani mcp` answers on your machine are `source`, `preview`, `preview_list`, `preview_stop` and `preview_log`.
 
 The source copies are under `~/.local/share/gembani/source`, at each project's base branch. A copy you have
 changed is left as it is.
