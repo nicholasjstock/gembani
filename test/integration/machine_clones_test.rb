@@ -267,10 +267,10 @@ class MachineClonesTest < ClientTest
     assert_equal [ "add-1", true, { "head" => job_commit } ], results[2]
   end
 
-  test "`gembani machine` keeps its clones where GEMBANI_REPOS says and reports them under no locale, with a factory.yml that is not ASCII" do
+  test "`gembani machine` keeps its clones where GEMBANI_REPOS says and reports them under no locale, with a branch and a factory.yml that are not ASCII" do
     commit(@checkout, "factory.yml" => { "commands" => { "tests" => "echo « prêt »" } }.to_yaml)
-    git(@checkout, "push", "--quiet", "origin", "main")
-    @server.repositories = [ wanted ]
+    git(@checkout, "push", "--quiet", "origin", "main", "main:refs/heads/lab/pr-café-1234")
+    @server.repositories = [ wanted(branches: [ "lab/pr-café-1234" ]) ]
     repos = File.join(@sandbox, "machine-repos")
     tools = File.join(@sandbox, "tools")
     FileUtils.mkdir_p(tools)
@@ -282,6 +282,7 @@ class MachineClonesTest < ClientTest
     said = @server.events.find { |event| event["kind"] == "refs" }
     assert said, log
     assert_equal [ File.join(repos, "sim.git"), { "run" => "echo « prêt »", "from" => "repository" } ], [ said["payload"]["path"], said["payload"]["commands"]["tests"] ]
+    assert_equal [ "main", "lab/pr-café-1234" ], said["payload"]["refs"].keys, "a branch name that is not ASCII, from git under no locale"
     assert_equal "true", git(File.join(repos, "sim.git"), "rev-parse", "--is-bare-repository")
   end
 
