@@ -9,6 +9,8 @@ class FactoryNowTest < ClientTest
   class FakePaneyard
     attr_reader :calls, :heads, :server
     attr_accessor :limit, :queued_status, :lines, :usage, :agent_status, :idle
+    # Laid over the running job: what list_runs and get_run say, and what only get_run does.
+    attr_accessor :reported, :detail
 
     def initialize(checkout, worktree)
       @checkout = checkout
@@ -16,6 +18,8 @@ class FactoryNowTest < ClientTest
       @limit = 1
       @queued_status = "queued"
       @agent_status = "working"
+      @reported = {}
+      @detail = {}
       @lines = [ "older line", "\e[31mred\e[0m line\a", "newest <script>line" ]
       @calls = []
       @heads = []
@@ -50,7 +54,8 @@ class FactoryNowTest < ClientTest
       { "runId" => "run-20260101-000001-aaaa", "status" => "running", "driver" => "claude", "model" => "opus", "runner" => "local",
         "clientKey" => LAB_KEY, "task" => "Lab launch #{LAB_KEY}: build: Make the thing", "startedAt" => (Time.now - 600).utc.iso8601,
         "backend" => "process",
-        "session" => { "agentStatus" => agent_status, "attach" => { "command" => "paneyard attach run-20260101-000001-aaaa" }, "usage" => usage }.compact }
+        "session" => { "agentStatus" => agent_status, "attach" => { "command" => "paneyard attach run-20260101-000001-aaaa" }, "usage" => usage }
+          .merge(reported.fetch("session", {})).compact }.merge(reported.except("session"))
     end
 
     def queued
@@ -82,7 +87,7 @@ class FactoryNowTest < ClientTest
       run = [ running, queued, waiting ].find { |found| found["runId"] == arguments["runId"] }
       return run unless arguments["transcriptFrom"]
 
-      run.merge("worktree" => @worktree, "transcript" => { "lines" => lines })
+      run.merge("worktree" => @worktree, "transcript" => { "lines" => lines }).merge(run["runId"] == running["runId"] ? detail : {})
     end
   end
 
@@ -397,6 +402,50 @@ class FactoryNowTest < ClientTest
     assert_match "Needs you:\n  Lab could not be read: overview broke badly\n", said
     assert_no_match(/Nothing\./, said)
     assert_match "Lab run #7 The thing", said
+  end
+
+  # As Paneyard has a job that reported: its run awaiting_review, its agent still "working".
+  def report(policy, requested: nil, commit: nil)
+    session = { "outcome" => "done", "finalizationRequestedAt" => requested && (Time.now - requested).utc.iso8601 }
+    @paneyard.reported = { "status" => "awaiting_review", "finishPolicy" => policy, "session" => session }
+    @paneyard.detail = commit ? { "handoff" => { "commit" => commit } } : {}
+  end
+
+  test "a local_handoff job that called job_finished is finishing, with its commit and outcome" do
+    fake_lab
+    report("local_handoff", requested: 3, commit: "abc1234def5678")
+    said = status
+    assert_match "now: finishing: handing over its commit abc1234 (outcome: done)", said
+    assert_match "claude/opus  finishing  started 10m ago", said
+    assert_match "Needs you:\n  Nothing.\n", said
+    assert_no_match(/awaiting_review|  working  |not closed it/, said)
+  end
+
+  test "a job still finishing after a minute says Paneyard has not closed it" do
+    report("local_handoff", requested: 190, commit: "abc1234def5678")
+    assert_match "now: finishing: handing over its commit abc1234 (outcome: done); finishing for 3m: Paneyard has not closed it yet", status
+  end
+
+  test "an operator_review job awaiting review waits for its person, needs them, and keeps attach" do
+    fake_lab
+    report("operator_review")
+    @paneyard.detail = { "checkpoints" => [ { "at" => (Time.now - 300).utc.iso8601 } ] }
+    said = status
+    assert_match "Needs you (1):\n  build: Make the thing\n    waits for you to end it  5m  https://lab.example/launches/#{LAB_KEY}\n", said
+    assert_match "now: waits for you to end it", said
+    assert_match "attach: paneyard attach run-20260101-000001-aaaa", said
+    assert_no_match(/awaiting_review|finishing/, said)
+    start_dashboard
+    job = data["running"][0]
+    assert_equal [ "waits for you to end it", "awaiting_review", "paneyard attach run-20260101-000001-aaaa" ], job.values_at("state", "status", "attach")
+    assert_match '"Paneyard status: " + job.status', ask("/?key=#{@key}", headers: {}).body
+  end
+
+  test "a local_handoff job that only reported progress is running, not finishing" do
+    report("local_handoff")
+    said = status
+    assert_match "claude/opus  working  for 10m", said
+    assert_no_match(/awaiting_review|finishing|waits for you/, said)
   end
 
   test "status without Paneyard or a sign-in still asks to sign in" do

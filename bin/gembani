@@ -1912,6 +1912,7 @@ module Gembani
     ENDED = %w[completed failed stopped].freeze
     FINISHED = 10
     TAIL = 40
+    SLOW_FINISH = 60 # Paneyard closes a finished job about 5 seconds after job_finished
     READ = 500 # as much as Paneyard gives at once: the call still running may be above the tail shown
 
     def initialize(paneyard)
@@ -1960,15 +1961,17 @@ module Gembani
       view["idle"] = lab["problem"] || !Array(lab["notes"]).empty? ? "Nothing running, and nothing waiting in Paneyard. What waits in Lab is not all known." : "Nothing running and nothing waiting."
     end
 
-    # What waits on the operator: this machine's jobs whose agent waits for an answer, then
-    # Lab's list; and the page's title, which counts them.
+    # What waits on the operator: this machine's jobs whose agent waits for an answer or
+    # that wait to be ended, then Lab's list; and the page's title, which counts them.
     def self.needs_you(view, lab)
       read = lab["needs_you"]
-      mine = view["running"].select { |job| job["agent_status"] == "blocked" }.reject do |job|
+      mine = view["running"].select { |job| job["agent_status"] == "blocked" || job["waits"] }.reject do |job|
         Array(read).any? { |item| item["url"].to_s.include?(job["run_id"]) }
       end
       view["needs_you"] = mine.map do |job|
-        { "title" => job["title"], "what" => "its agent waits for an answer", "url" => job.dig("lab", "job_url") || job.dig("lab", "url"), "since" => job["since"] }
+        answer = job["agent_status"] == "blocked"
+        { "title" => job["title"], "what" => answer ? "its agent waits for an answer" : job["state"],
+          "url" => job.dig("lab", "job_url") || job.dig("lab", "url"), "since" => answer ? job["since"] : job["waits_since"] }
       end + Array(read)
       unless read
         why = lab["needs_you_problem"] || lab["problem"]
@@ -2042,9 +2045,35 @@ module Gembani
       entry["doing"] = run["kind"] == "command" ? "running its command" : Doing.line(lines, entry["worktree"]) || entry["doing"]
       entry["tail"] = lines.last(TAIL).map { |line| Now.plain(Doing.decoded(line))[0, 300] }
       entry["tail_note"] = "Paneyard gives no log for a #{run['backend'] || 'herdr'} job: see it in herdr." if entry["tail"].empty? && run["backend"] != "process"
-      entry
+      reported(entry, run, detail)
     rescue Problem => error
-      entry.merge("tail_note" => error.message)
+      reported(entry.merge("tail_note" => error.message), run, {})
+    end
+
+    # What Paneyard's "awaiting_review" means for a job that has not ended. Once job_finished
+    # was accepted (finalization requested, or a handoff) Paneyard closes it by itself.
+    # Otherwise an operator_review job waits for its person, and a local_handoff one only
+    # reported progress (report_idle, which leaves an outcome too) and goes on.
+    def reported(entry, run, detail)
+      return entry unless (detail["status"] || run["status"]) == "awaiting_review" && run["kind"] != "command"
+
+      session = detail["session"] || run["session"] || {}
+      handoff = detail["handoff"] || {}
+      requested = session["finalizationRequestedAt"]
+      if requested || handoff["commit"]
+        commit = handoff["commit"].to_s[0, 7]
+        said = "finishing: handing over its #{commit.empty? ? 'work' : "commit #{commit}"}"
+        said += " (outcome: #{session['outcome']})" if session["outcome"]
+        if requested && Time.now - Time.parse(requested) > SLOW_FINISH
+          said += "; finishing for #{NowText.age(requested)}: Paneyard has not closed it yet"
+        end
+        entry.merge("state" => "finishing", "doing" => said, "agent_status" => nil)
+      elsif (detail["finishPolicy"] || run["finishPolicy"]) != "local_handoff"
+        entry.merge("state" => "waits for you to end it", "doing" => "waits for you to end it", "waits" => true,
+          "waits_since" => Array(detail["checkpoints"]).last&.fetch("at", nil))
+      else
+        entry
+      end
     end
 
     # Terminal text without its escape sequences and control characters.
@@ -2212,7 +2241,8 @@ module Gembani
         said << "Running (#{view['running'].size}):" unless view["running"].empty?
         view["running"].each do |job|
           said << "  #{job['workspace']}  #{job['title']}"
-          said << "    #{job['run_id']}  #{model(job)}  #{job['agent_status'] || job['status']}  for #{age(job['since'])}#{"  #{job['cost']}" if job['cost']}"
+          time = job["state"] ? "started #{age(job['since'])} ago" : "for #{age(job['since'])}"
+          said << "    #{job['run_id']}  #{model(job)}  #{state(job)}  #{time}#{"  #{job['cost']}" if job['cost']}"
           said << "    now: #{job['doing']}#{"  (#{job['live']})" if job['live']}"
           said << "    #{lab_line(job)}" if job["lab"]
           job["tail"].last(tail).each { |line| said << "    | #{line[0, 160]}" }
@@ -2288,6 +2318,11 @@ module Gembani
       return "Lab run ##{lab['run_id']} #{lab['run_title']}, piece #{lab['piece']}: #{lab['url']}" if lab["run_id"]
 
       "Lab job: #{lab['job_url']}"
+    end
+
+    # A job's state in plain words; Paneyard's own status word stays in the data.
+    def self.state(job)
+      job["state"] || job["agent_status"] || (job["status"] == "launching" ? "starting" : "running")
     end
 
     def self.model(job)
@@ -2473,7 +2508,7 @@ module Gembani
     def cancel(asked)
       found, now = job(asked)
       queued = now["status"] == "queued"
-      raise Problem, "#{found['run_id']} is #{now['status']} now, not what the page showed: look again." unless queued == (asked["queued"] == true)
+      raise Problem, "#{found['run_id']} is #{queued ? 'queued' : 'no longer queued'} now, not what the page showed: look again." unless queued == (asked["queued"] == true)
 
       tool = queued || now["kind"] == "command" ? "cancel_run" : "close_session"
       @paneyard.call(tool, "runId" => found["run_id"], "workspace" => found["workspace"])
@@ -2552,7 +2587,8 @@ module Gembani
       const follow = (pre) => { pre.scrollTop = scrolled[pre.dataset.run] ?? pre.scrollHeight; };
       function log(job) {
         const pre = el("pre", {"data-run": job.run_id}, job.tail.join("\n"));
-        const node = el("details", null, el("summary", {class: "dim"}, "log"), pre);
+        const node = el("details", null, el("summary", {class: "dim"}, "log"),
+          el("div", {class: "dim"}, "Paneyard status: " + job.status), job.tail.length ? pre : null);
         node.open = opened.has(job.run_id);
         node.addEventListener("toggle", () => {
           if (!node.isConnected) return;
@@ -2606,11 +2642,12 @@ module Gembani
       function jobBox(job, queued) {
         const head = el("div", null, el("strong", null, job.title || job.run_id), " " + job.workspace);
         const facts = [job.run_id, [job.driver, job.model].filter(Boolean).join("/"),
-          queued ? "queued " + ago(job.since) : (job.agent_status || job.status) + " for " + ago(job.since), job.cost, job.live];
+          queued ? "queued " + ago(job.since) : job.state ? "started " + ago(job.since) + " ago" :
+            (job.agent_status || (job.status === "launching" ? "starting" : "running")) + " for " + ago(job.since), job.cost, job.live];
         const box = el("div", {class: "job"}, head, el("div", null, queued ? job.reason : job.doing),
           el("div", {class: "dim"}, facts.filter(Boolean).join("  \u00b7  ")), labLine(job));
         if (!queued) {
-          if (job.tail.length) box.append(log(job));
+          box.append(log(job));
           if (job.tail_note) box.append(el("div", {class: "dim"}, job.tail_note));
         }
         box.append(el("div", null, !queued && job.attach ? button("attach", job, false) : null, job.cancel ? button("cancel", job, queued) : null));
