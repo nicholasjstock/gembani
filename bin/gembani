@@ -1756,6 +1756,7 @@ module Gembani
     ENDED = %w[completed failed stopped].freeze
     FINISHED = 10
     TAIL = 40
+    READ = 500 # as much as Paneyard gives at once: the call still running may be above the tail shown
 
     def initialize(paneyard)
       @paneyard = paneyard
@@ -1785,7 +1786,8 @@ module Gembani
         next unless (found = launches[job["lab_key"]])
 
         job["lab"] = found.select { |key, _| %w[run_id run_title piece url job_url].include?(key) }
-        job["cost"] ||= found["spent"] if job.key?("cost")
+        # Lab's "0 turns" is a first turn that has not ended: the job's "live" says that.
+        job["cost"] ||= found["spent"] if job.key?("cost") && !(job.key?("doing") && found["spent"].to_s.match?(/(\A|· )0 turns\z/))
       end
       view["held"] = Array(lab["held"]).reject { |held| (view["running"] + view["queued"]).any? { |job| job["lab_key"] == held["key"] } }
       view["lab"] = lab.select { |key, _| %w[url problem pools notes].include?(key) }
@@ -1848,11 +1850,13 @@ module Gembani
     def running_job(workspace, run)
       session = run["session"] || {}
       entry = job(workspace, run).merge("agent_status" => session["agentStatus"], "since" => run["startedAt"],
-        "cost" => cost(session), "attach" => session.dig("attach", "command"), "tail" => [], "cancel" => true)
-      detail = @paneyard.call("get_run", "runId" => run["runId"], "workspace" => workspace, "transcriptFrom" => -TAIL)
+        "cost" => cost(session), "attach" => session.dig("attach", "command"), "tail" => [], "cancel" => true,
+        "doing" => "what it is doing is not known", "live" => live(run, session))
+      detail = @paneyard.call("get_run", "runId" => run["runId"], "workspace" => workspace, "transcriptFrom" => -READ)
       entry["worktree"] = detail["worktree"]
       lines = detail.dig("transcript", "lines") || detail["transcriptTail"].to_s.lines
-      entry["tail"] = lines.last(TAIL).map { |line| Now.plain(line)[0, 300] }
+      entry["doing"] = run["kind"] == "command" ? "running its command" : Doing.line(lines, entry["worktree"]) || entry["doing"]
+      entry["tail"] = lines.last(TAIL).map { |line| Now.plain(Doing.decoded(line))[0, 300] }
       entry["tail_note"] = "Paneyard gives no log for a #{run['backend'] || 'herdr'} job: see it in herdr." if entry["tail"].empty? && run["backend"] != "process"
       entry
     rescue Problem => error
@@ -1877,6 +1881,16 @@ module Gembani
     def queued_at(id)
       parts = id.to_s.match(/\Arun-(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)-/)
       parts && Time.utc(*parts.captures.map(&:to_i)).iso8601
+    end
+
+    # What is known of a first turn still running, which has no cost yet; else nil.
+    def live(run, session)
+      usage = session["usage"] || {}
+      return if run["kind"] == "command" || usage["costUsd"] || usage["turns"].to_i.positive?
+      return "turns and cost not known" unless run["backend"] == "process"
+
+      tokens = usage["inputTokens"].to_i + usage["outputTokens"].to_i
+      "first turn, #{NowText.age(run['startedAt'])} so far, #{tokens.positive? ? "#{tokens} tokens so far" : 'tokens and cost not known until it ends'}"
     end
 
     def cost(session)
@@ -1921,6 +1935,87 @@ module Gembani
     end
   end
 
+  # What a running job's agent is doing now, in one line, from Paneyard's rendering of its
+  # transcript: "* Name {input as JSON, maybe clipped}" (codex: "$ command"), "  -> result",
+  # the agent's text and "[...]" notes. No line says when, and a result's later lines look
+  # like text: only what follows a clipped result, or the turn's start, is taken for text.
+  module Doing
+    CALL = /\A\* ([A-Za-z_][\w.-]*) (\{.*)\z/
+    SHOWN = 100
+
+    def self.line(lines, worktree = nil)
+      doing = nil
+      result = false
+      lines.each do |raw|
+        line = raw.to_s.scrub.chomp
+        if (call = CALL.match(line))
+          doing, result = describe(call[1], call[2], worktree), false
+        elsif line.start_with?("$ ")
+          doing, result = "running `#{cut(line[2..])}`", false
+        elsif line.start_with?("* changed ")
+          doing, result = "editing #{cut(short(line.delete_prefix('* changed '), worktree))}", false
+        elsif line.start_with?("  -> ")
+          result = true
+          result = :closed if line.end_with?(" [...]")
+        elsif line.start_with?("> ") || line.match?(MachineRole::Paneyard::SESSION_LINE) || line.start_with?("[codex thread ")
+          doing, result = "thinking", :closed
+        elsif line.match?(/\A\[(turn |session process exited)/)
+          doing, result = "its turn has ended", false
+        elsif result == :closed && !line.strip.empty?
+          doing = "writing its answer"
+        elsif result && line.end_with?(" [...]")
+          result = :closed
+        end
+      end
+      doing || ("writing its answer" if lines.any? { |line| !line.to_s.strip.empty? })
+    end
+
+    def self.describe(name, input, worktree)
+      path = field(input, "file_path") || field(input, "notebook_path") || field(input, "path")
+      case name
+      when "Bash" then (command = field(input, "command")) && "running `#{cut(command)}`"
+      when "Read" then path && "reading #{cut(short(path, worktree))}"
+      when "Edit", "MultiEdit", "NotebookEdit" then path && "editing #{cut(short(path, worktree))}"
+      when "Write" then path && "writing #{cut(short(path, worktree))}"
+      when "Grep", "Glob" then (pattern = field(input, "pattern")) && "searching for #{cut(pattern)}"
+      end || "using #{name.split('__').last}"
+    end
+
+    # One string field of a call's input, which Paneyard may have clipped part way.
+    def self.field(input, name)
+      found = input.match(/"#{name}":"((?:\\.|[^"\\])*)("?)/)
+      return unless found
+
+      closed = !found[2].empty?
+      text = closed ? found[1] : found[1].delete_suffix(" [...]").sub(/\\(u\h{0,3})?\z/, "")
+      value = unescape(text) { |letter| " " if "nrtbf".include?(letter) }
+      closed ? value : "#{value}…"
+    end
+
+    # A call's line with its JSON escapes read (\n and \t stay, so it stays one line).
+    def self.decoded(line)
+      line.to_s.scrub.match?(CALL) ? unescape(line.scrub) : line
+    end
+
+    def self.unescape(text)
+      text.gsub(/\\u(\h{4})|\\(.)/) do
+        code, letter = Regexp.last_match(1), Regexp.last_match(2)
+        next [ code.hex ].pack("U").scrub if code
+
+        (block_given? && yield(letter)) || ('"\\/'.include?(letter) ? letter : "\\#{letter}")
+      end
+    end
+
+    def self.short(path, worktree)
+      worktree ? path.gsub("#{worktree}/", "") : path
+    end
+
+    def self.cut(text)
+      text = Now.plain(text).split.join(" ")
+      text.length > SHOWN ? "#{text[0, SHOWN - 1]}…" : text
+    end
+  end
+
   # The same view, as `status` prints it.
   module NowText
     def self.lines(view, tail: 3)
@@ -1934,6 +2029,7 @@ module Gembani
         view["running"].each do |job|
           said << "  #{job['workspace']}  #{job['title']}"
           said << "    #{job['run_id']}  #{model(job)}  #{job['agent_status'] || job['status']}  for #{age(job['since'])}#{"  #{job['cost']}" if job['cost']}"
+          said << "    now: #{job['doing']}#{"  (#{job['live']})" if job['live']}"
           said << "    #{lab_line(job)}" if job["lab"]
           job["tail"].last(tail).each { |line| said << "    | #{line[0, 160]}" }
           said << "    #{job['tail_note']}" if job["tail_note"]
@@ -2255,7 +2351,19 @@ module Gembani
       <script nonce="NONCE">
       "use strict";
       const key = new URLSearchParams(location.search).get("key");
-      const scrolled = {};
+      const scrolled = {}, opened = new Set();
+      const follow = (pre) => { pre.scrollTop = scrolled[pre.dataset.run] ?? pre.scrollHeight; };
+      function log(job) {
+        const pre = el("pre", {"data-run": job.run_id}, job.tail.join("\n"));
+        const node = el("details", null, el("summary", {class: "dim"}, "log"), pre);
+        node.open = opened.has(job.run_id);
+        node.addEventListener("toggle", () => {
+          if (!node.isConnected) return;
+          if (!node.open) opened.delete(job.run_id);
+          else if (!opened.has(job.run_id)) { opened.add(job.run_id); follow(pre); }
+        });
+        return node;
+      }
       function el(tag, attrs, ...children) {
         const node = document.createElement(tag);
         for (const [name, value] of Object.entries(attrs || {})) node.setAttribute(name, value);
@@ -2301,10 +2409,11 @@ module Gembani
       function jobBox(job, queued) {
         const head = el("div", null, el("strong", null, job.title || job.run_id), " " + job.workspace);
         const facts = [job.run_id, [job.driver, job.model].filter(Boolean).join("/"),
-          queued ? job.reason + " (" + ago(job.since) + ")" : (job.agent_status || job.status) + " for " + ago(job.since), job.cost];
-        const box = el("div", {class: "job"}, head, el("div", {class: "dim"}, facts.filter(Boolean).join("  \u00b7  ")), labLine(job));
+          queued ? job.reason + " (" + ago(job.since) + ")" : (job.agent_status || job.status) + " for " + ago(job.since), job.cost, job.live];
+        const box = el("div", {class: "job"}, head, queued ? null : el("div", null, job.doing),
+          el("div", {class: "dim"}, facts.filter(Boolean).join("  \u00b7  ")), labLine(job));
         if (!queued) {
-          if (job.tail.length) box.append(el("pre", {"data-run": job.run_id}, job.tail.join("\n")));
+          if (job.tail.length) box.append(log(job));
           if (job.tail_note) box.append(el("div", {class: "dim"}, job.tail_note));
         }
         box.append(el("div", null, !queued && job.attach ? button("attach", job, false) : null, job.cancel ? button("cancel", job, queued) : null));
@@ -2341,11 +2450,10 @@ module Gembani
           el("td", null, job.lab ? link(job.lab.url || job.lab.job_url, "Lab") : "")))));
         for (const note of data.notes.concat(lab.notes || [])) out.push(el("p", {class: "dim"}, note));
         // A log being read keeps its place; one left at the end follows it.
-        for (const pre of document.querySelectorAll("pre[data-run]"))
+        for (const pre of document.querySelectorAll("details[open] > pre[data-run]"))
           scrolled[pre.dataset.run] = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 8 ? null : pre.scrollTop;
         document.getElementById("view").replaceChildren(...out);
-        for (const pre of document.querySelectorAll("pre[data-run]"))
-          pre.scrollTop = scrolled[pre.dataset.run] ?? pre.scrollHeight;
+        for (const pre of document.querySelectorAll("details[open] > pre[data-run]")) follow(pre);
       }
       let timer;
       async function refresh() {

@@ -176,7 +176,8 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
 On a machine with [Paneyard](https://github.com/nicholasjstock/paneyard), `gembani status` and `gembani dashboard`
 show what it is doing:
 
-- jobs running: workspace, title, driver and model, for how long, and the end of each one's terminal
+- jobs running: workspace, title, driver and model, for how long, in one line what its agent is doing now (the
+  command it runs, the file it edits or reads), and the end of its terminal (folded away on the dashboard)
 - jobs queued and held, each with why: another job first, no free slot, or Factory's execution budget
 - slots in use, the 5-hour and weekly subscription windows, and Factory's budget pools
 - load, memory, disk, and the worktrees each repository has, with how many no live job is using

@@ -8,13 +8,14 @@ class FactoryNowTest < ClientTest
   # Paneyard's /mcp/admin tools, from a fixed picture of a machine.
   class FakePaneyard
     attr_reader :calls, :heads, :server
-    attr_accessor :limit, :queued_status
+    attr_accessor :limit, :queued_status, :lines, :usage
 
     def initialize(checkout, worktree)
       @checkout = checkout
       @worktree = worktree
       @limit = 1
       @queued_status = "queued"
+      @lines = [ "older line", "\e[31mred\e[0m line\a", "newest <script>line" ]
       @calls = []
       @heads = []
       @server = FakeServer.new do |_, path, head, body|
@@ -47,7 +48,8 @@ class FactoryNowTest < ClientTest
     def running
       { "runId" => "run-20260101-000001-aaaa", "status" => "running", "driver" => "claude", "model" => "opus", "runner" => "local",
         "clientKey" => LAB_KEY, "task" => "Lab launch #{LAB_KEY}: build: Make the thing", "startedAt" => (Time.now - 600).utc.iso8601,
-        "session" => { "agentStatus" => "working", "attach" => { "command" => "paneyard attach run-20260101-000001-aaaa" } } }
+        "backend" => "process",
+        "session" => { "agentStatus" => "working", "attach" => { "command" => "paneyard attach run-20260101-000001-aaaa" }, "usage" => usage }.compact }
     end
 
     def queued
@@ -79,7 +81,7 @@ class FactoryNowTest < ClientTest
       run = [ running, queued, waiting ].find { |found| found["runId"] == arguments["runId"] }
       return run unless arguments["transcriptFrom"]
 
-      run.merge("worktree" => @worktree, "transcript" => { "lines" => [ "older line", "\e[31mred\e[0m line\a", "newest <script>line" ] })
+      run.merge("worktree" => @worktree, "transcript" => { "lines" => lines })
     end
   end
 
@@ -106,6 +108,55 @@ class FactoryNowTest < ClientTest
     @paneyard.server.stop
     @lab&.stop
     @deaf&.close
+  end
+
+  # A tool call's line as Paneyard renders it: the input as Rails writes JSON, clipped.
+  def call(name, **input)
+    json = JSON.generate(input).gsub(/[<>&]/) { |char| format("\\u%04x", char.ord) }
+    "* #{name} #{json.length > 300 ? "#{json[0, 300]} [...]" : json}"
+  end
+
+  def doing(*lines) = Gembani::Doing.line(lines, "/work/tree")
+
+  test "the line says the command a Bash call runs, unescaped and cut" do
+    bash = call("Bash", command: %(cd a && bin/rails test 2>&1 | grep "x" \\n\nhead), description: "Run")
+    assert_equal %(running `cd a && bin/rails test 2>&1 | grep "x" \\n head`), doing("[claude-sonnet-5 session 0]", bash)
+    long = doing(call("Bash", command: "echo #{'>' * 400}"))
+    assert_match(/\Arunning `echo >+…`\z/, long)
+    assert_operator long.length, :<, 120
+    assert_equal "running `bin/test`", doing("$ bin/test", "  -> ok")
+  end
+
+  test "the line says what is edited, read or searched for, by its path in the worktree" do
+    assert_equal "editing lib/client_source.rb", doing(call("Edit", replace_all: false, file_path: "/work/tree/lib/client_source.rb", old_string: "a" * 400))
+    assert_equal "reading app/models/launch.rb", doing(call("Read", file_path: "/work/tree/app/models/launch.rb"), "  -> 1\tclass Launch", "end")
+    assert_equal "searching for def <=>", doing(call("Grep", pattern: "def <=>"))
+    assert_equal "using get_run", doing(call("mcp__paneyard__get_run", runId: "x"))
+  end
+
+  test "the line says thinking, writing or done when the last thing is not a tool call" do
+    read = call("Read", file_path: "a.rb")
+    assert_equal "thinking", doing("> Do the thing")
+    assert_equal "writing its answer", doing("[claude-sonnet-5 session 01234567-0123-0123-0123-0123456789ab]", "Here is what I found.")
+    assert_equal "writing its answer", doing(read, "  -> long output [...]", "Now the fix.")
+    assert_equal "writing its answer", doing(read, "  -> two", "lines, clipped [...]", "Now the fix.")
+    assert_equal "its turn has ended", doing(read, "[turn success, total $0.1000]")
+    assert_nil doing
+  end
+
+  test "status and the dashboard say what a running job is doing, decoded, and never 0 turns" do
+    fake_lab
+    @paneyard.lines = [ call("Bash", command: "bin/rails test 2>&1 | tail -15") ]
+    @paneyard.usage = { "turns" => 0, "inputTokens" => 0, "outputTokens" => 0 }
+    said = status
+    assert_match "now: running `bin/rails test 2>&1 | tail -15`  (first turn, 10m so far, tokens and cost not known until it ends)", said
+    assert_match %(| * Bash {"command":"bin/rails test 2>&1 | tail -15"}), said
+    assert_no_match(/u003e|0 turns/, said)
+
+    @paneyard.usage = { "turns" => 2, "costUsd" => 0.4 }
+    said = status
+    assert_match(/working  for 10m  \$0\.40\n/, said)
+    assert_no_match(/first turn/, said)
   end
 
   def lab_at(url) = @env.merge!("GEMBANI_URL" => url, "GEMBANI_TOKEN" => "secret-token")
@@ -141,7 +192,7 @@ class FactoryNowTest < ClientTest
           { "key" => "lab-theirs", "title" => "Another machine's", "run_id" => 9, "pool" => "max" } ] }
     when "launch"
       { "key" => arguments["key"], "title" => "t", "state" => "running", "url" => "https://lab.example/launches/#{arguments['key']}",
-        "machine" => arguments["key"] == "lab-theirs" ? "other" : "box",
+        "machine" => arguments["key"] == "lab-theirs" ? "other" : "box", "spent" => "0 turns",
         "then" => (arguments["key"] == LAB_KEY ? [ { "key" => "lab-after", "title" => "Then check it", "state" => "held" } ] : nil) }
     when "work_graph" then { "work" => [ { "run_id" => 7, "standing" => "running" } ] }
     when "workflow_run" then { "run_id" => 7, "title" => "The thing", "url" => "https://lab.example/workflows/runs/7", "steps" => [ { "piece" => "make", "key" => LAB_KEY } ] }
