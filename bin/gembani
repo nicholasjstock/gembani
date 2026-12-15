@@ -33,6 +33,7 @@ require "open3"
 require "fileutils"
 require "rbconfig"
 require "socket"
+require "ipaddr"
 require "time"
 require "securerandom"
 require "digest"
@@ -63,7 +64,10 @@ module Gembani
                                    slots and log tails, with what Lab knows of them; --lines N of
                                    each log), then the version, what it can do and the source it has
       #{PROGRAM} dashboard            the same as a live page on 127.0.0.1, until ctrl-c, with buttons
-                                   to attach to a job or cancel it (--port N, --no-browser)
+                                   to attach to a job or cancel it (--port N, --no-browser);
+                                   --bind ADDRESS serves on another address (guarded only by its key),
+                                   --allow-host HOST (repeatable) accepts another Host, a name alone on
+                                   any port; set as GEMBANI_DASHBOARD_BIND, _HOSTS (comma-separated), _PORT
       #{PROGRAM} update               replace this program with the server's current version, and refresh
                                    the #{PROGRAM} skill
       #{PROGRAM} skill                install or refresh the #{PROGRAM} skill (how an agent works with Factory)
@@ -160,6 +164,12 @@ module Gembani
 
     def connected?
       !url.empty? && !token.empty?
+    end
+
+    # Any other setting, as the client reads them: the environment (GEMBANI_ before
+    # FACTORY_), then this machine's file.
+    def value(name)
+      Gembani.env(name) || read.values_at("GEMBANI_#{name}", "FACTORY_#{name}").find { |found| !found.to_s.empty? }
     end
 
     def read
@@ -2009,10 +2019,16 @@ module Gembani
     end
   end
 
-  # `gembani dashboard`: the same view as a page, served on 127.0.0.1 only, for as long as
-  # the command runs. The address carries a key made for this run: without it, and without a
-  # Host that is this address (a web page elsewhere cannot borrow the name), nothing is
-  # answered. It reads; its two buttons attach to a job (a terminal on this machine) and
+  # `gembani dashboard`: the same view as a page, served on 127.0.0.1 unless told otherwise,
+  # for as long as the command runs. The address carries a key made for this run: without it,
+  # and without an accepted Host (a web page elsewhere cannot borrow the name), nothing is
+  # answered. Accepted Hosts are 127.0.0.1:<port> and localhost:<port>, and what is allowed:
+  # --allow-host / GEMBANI_DASHBOARD_HOSTS (a name alone matches any port, name:port only that
+  # port, case ignored: `localhost` lets an SSH tunnel on any local port in). --bind /
+  # GEMBANI_DASHBOARD_BIND serves on another address; unless it is a loopback one, that
+  # address and this machine's hostname at the port are accepted too, and the dashboard is
+  # reachable beyond this machine, guarded only by its key (an allowed Host never replaces
+  # the key). The default port is GEMBANI_DASHBOARD_PORT, else a random one; --port wins. It reads; its two buttons attach to a job (a terminal on this machine) and
   # cancel one (Paneyard's cancel_run, or close_session for a job that started).
   class Dashboard
     REFRESH = 3
@@ -2021,18 +2037,29 @@ module Gembani
 
     attr_reader :url
 
-    def initialize(paneyard, settings, port: 0)
+    def initialize(paneyard, settings, port: 0, bind: "127.0.0.1", hosts: [])
       require "securerandom"
       @paneyard = paneyard
       @now = Now.new(paneyard)
       @lab = Lab.new(settings)
       @key = SecureRandom.hex(16)
-      @server = TCPServer.new("127.0.0.1", port)
+      @server = TCPServer.new(bind, port)
       @port = @server.addr[1]
-      @url = "http://127.0.0.1:#{@port}/?key=#{@key}"
+      shown = bind.include?(":") ? "[#{bind}]" : bind
+      @url = "http://#{shown}:#{@port}/?key=#{@key}"
+      @exact = [ "127.0.0.1:#{@port}", "localhost:#{@port}" ]
+      @anyport = []
+      (hosts.map { |host| host.to_s.strip.downcase }.reject(&:empty?)).each { |host| (host.match?(/:\d+\z/) ? @exact : @anyport) << host }
+      @exact += [ "#{shown}:#{@port}", "#{Socket.gethostname.downcase}:#{@port}" ] unless self.class.loopback?(bind)
       @lock = Mutex.new
       @lab_lock = Mutex.new
       @asked = Time.now
+    end
+
+    def self.loopback?(address)
+      address.casecmp?("localhost") || IPAddr.new(address).loopback?
+    rescue IPAddr::Error
+      false
     end
 
     def run
@@ -2099,7 +2126,7 @@ module Gembani
     end
 
     def route(method, target, headers, body)
-      return refused(403, "not this address") unless [ "127.0.0.1:#{@port}", "localhost:#{@port}" ].include?(headers["host"])
+      return refused(403, "not this address") unless host_allowed?(headers["host"].to_s.downcase)
 
       given = headers["x-gembani-key"] || URI.decode_www_form(target.query.to_s).to_h["key"]
       return refused(403, "open the address `#{PROGRAM} dashboard` printed") unless given == @key
@@ -2120,6 +2147,10 @@ module Gembani
       end
     rescue Problem, JSON::ParserError, URI::Error, ArgumentError => error
       refused(422, error.message)
+    end
+
+    def host_allowed?(host)
+      @exact.include?(host) || @anyport.include?(host.sub(/:\d+\z/, ""))
     end
 
     def refused(status, why)
@@ -2626,13 +2657,20 @@ module Gembani
     end
 
     def dashboard
-      port = option("--port").to_i
+      given = option("--port") || @settings.value("DASHBOARD_PORT")
+      port = given.to_i
+      raise Problem, "The dashboard port must be a number from 0 to 65535, not #{given}." if given && !(given.match?(/\A\d+\z/) && port <= 65_535)
+
+      bind = option("--bind") || @settings.value("DASHBOARD_BIND") || "127.0.0.1"
+      hosts = @arguments.each_cons(2).select { |flag, _| flag == "--allow-host" }.map(&:last)
+      hosts = @settings.value("DASHBOARD_HOSTS").to_s.split(",") if hosts.empty?
       board = begin
-        Dashboard.new(paneyard, @settings, port: port)
-      rescue SystemCallError => error
-        raise Problem, "Port #{port} could not be used: #{error.message}"
+        Dashboard.new(paneyard, @settings, port: port, bind: bind, hosts: hosts)
+      rescue SystemCallError, SocketError => error
+        raise Problem, "#{bind} port #{port} could not be used: #{error.message}"
       end
       @out.puts "This machine's dashboard (ctrl-c stops it):\n\n  #{board.url}\n\n"
+      @out.puts "It is reachable beyond this machine, and guarded only by its key.\n\n" unless Dashboard.loopback?(bind)
       @out.flush
       open_browser(board.url) unless @arguments.include?("--no-browser")
       board.run

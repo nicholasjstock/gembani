@@ -37,7 +37,7 @@ repository) is updated with `git pull` instead.
 | `gembani login [server-url]` | Sign this machine in (`--name NAME`, `--no-browser`) |
 | `gembani logout` | Revoke this machine's token on the server and forget it here |
 | `gembani status` | What this machine is running now, then its version, updates and connections (`--lines N`) |
-| `gembani dashboard` | The same as a live page on localhost (`--port N`, `--no-browser`) |
+| `gembani dashboard` | The same as a live page on localhost (`--port N`, `--no-browser`, `--bind ADDRESS`, `--allow-host HOST`) |
 | `gembani update` | Replace the program with the server's current version |
 | `gembani sync [--watch]` | Bring the source copies up to date now (`--watch`: keep doing it) |
 | `gembani mcp` | The local MCP server Claude Code runs (stdin/stdout) |
@@ -98,7 +98,19 @@ show what it is doing:
 
 `status` prints it once (`--lines N` of each terminal, 3 by default). `dashboard` serves the same as a page that
 updates itself, until ctrl-c. It listens on 127.0.0.1 only, and its address carries a key made for that run: use
-the address the command prints. The page only reads, but for two buttons:
+the address the command prints.
+
+To reach it through an SSH tunnel or over Tailscale, set (environment or `machine.env`; a flag wins):
+
+- `GEMBANI_DASHBOARD_HOSTS` / `--allow-host HOST` (repeatable; the variable is comma-separated): Host values accepted
+  besides `127.0.0.1:<port>` and `localhost:<port>`. A name alone matches any port (`localhost` lets a tunnel on any
+  local port in); `host:port` matches only that. Case is ignored.
+- `GEMBANI_DASHBOARD_BIND` / `--bind ADDRESS`: where to listen (default 127.0.0.1). A non-loopback address, e.g. a
+  Tailscale one, is accepted as a Host with the port, as is this machine's hostname, the printed URL uses it, and a
+  note says the dashboard is reachable beyond this machine and guarded only by its key.
+- `GEMBANI_DASHBOARD_PORT`: the default port, so a tunnel can be set up once (`--port` wins).
+
+An allowed host never bypasses the key. The page only reads, but for two buttons:
 
 - **attach** opens a terminal here on the command Paneyard gives for the job (`GEMBANI_TERMINAL="xterm -e"` names
   the terminal). With no screen to open one on, it shows the command.

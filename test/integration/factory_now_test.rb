@@ -202,8 +202,8 @@ class FactoryNowTest < ClientTest
     assert_match "Paneyard: Paneyard could not be asked at #{@nowhere}", status
   end
 
-  def start_dashboard
-    @dashboard = IO.popen(@env, [ "ruby", PROGRAM, "dashboard", "--no-browser" ], err: [ :child, :out ])
+  def start_dashboard(*flags, env: {})
+    @dashboard = IO.popen(@env.merge(env), [ "ruby", PROGRAM, "dashboard", "--no-browser", *flags ], err: [ :child, :out ])
     line = @dashboard.gets until line.to_s.include?("http://")
     @address = URI(line.strip)
     @key = @address.query[/key=(\h+)/, 1]
@@ -239,6 +239,54 @@ class FactoryNowTest < ClientTest
     # A form on another page can carry the key in the address only, never the header.
     assert_equal "403", ask("/cancel?key=#{@key}", post: { "run_id" => "run-20260101-000002-bbbb", "queued" => true }, headers: {}).code
     assert_empty @paneyard.changes
+  end
+
+  def code(path, host, key: @key) = ask(path, headers: { "X-Gembani-Key" => key, "Host" => host }.compact).code
+
+  test "the dashboard refuses a foreign Host by default, and --allow-host localhost accepts a tunnel on any port" do
+    start_dashboard
+    assert_equal "403", code("/data", "localhost:4301")
+    assert_equal "200", code("/data", "localhost:#{@address.port}")
+    Process.kill("TERM", @dashboard.pid)
+    @dashboard.close
+    start_dashboard("--allow-host", "LocalHost")
+    assert_equal "200", code("/data", "localhost:4301")
+    assert_equal "403", code("/data", "localhost:4301", key: "0" * 32)
+    assert_equal "403", code("/data", "localhost:4301", key: nil)
+    assert_equal "403", code("/data", "evil.example:4301")
+  end
+
+  test "an allowed host with a port matches only that port, from the environment" do
+    start_dashboard(env: { "GEMBANI_DASHBOARD_HOSTS" => "Box.Example:4301, other.example" })
+    assert_equal "200", code("/data", "box.example:4301")
+    assert_equal "403", code("/data", "box.example:4302")
+    assert_equal "200", code("/data", "other.example:9")
+    assert_equal "403", code("/data", "box.example:4301", key: nil)
+  end
+
+  test "--bind serves there, accepts that address and this hostname, says so, and still wants the key" do
+    start_dashboard("--bind", "0.0.0.0")
+    assert_equal "0.0.0.0", @address.host
+    assert_equal "200", code("/data", "0.0.0.0:#{@address.port}")
+    assert_equal "200", code("/data", "#{Socket.gethostname.downcase}:#{@address.port}")
+    assert_equal "403", code("/data", "0.0.0.0:#{@address.port + 1}")
+    assert_equal "403", code("/data", "0.0.0.0:#{@address.port}", key: nil)
+    assert_match "guarded only by its key", @dashboard.gets.to_s + @dashboard.gets.to_s + @dashboard.gets.to_s
+  end
+
+  test "the dashboard's default port is GEMBANI_DASHBOARD_PORT, and --port wins" do
+    free = TCPServer.new("127.0.0.1", 0)
+    one, two = free.addr[1], nil
+    free.close
+    start_dashboard(env: { "GEMBANI_DASHBOARD_PORT" => one.to_s })
+    assert_equal one, @address.port
+    Process.kill("TERM", @dashboard.pid)
+    @dashboard.close
+    other = TCPServer.new("127.0.0.1", 0)
+    two = other.addr[1]
+    other.close
+    start_dashboard("--port", two.to_s, env: { "GEMBANI_DASHBOARD_PORT" => one.to_s })
+    assert_equal two, @address.port
   end
 
   test "the dashboard's buttons cancel a queued job, close a running one and attach to it" do
