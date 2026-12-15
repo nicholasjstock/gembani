@@ -181,7 +181,10 @@ show what it is doing:
   waits for, its age where Factory gives one, and its page. The dashboard's tab title starts with their count
 - jobs running: workspace, title, driver and model, for how long, in one line what its agent is doing now (the
   command it runs, the file it edits or reads), and the end of its terminal (folded away on the dashboard)
-- jobs queued and held, each with why: another job first, no free slot, or Factory's execution budget
+- under them (or in their place), what waits, each with why in plain words: a queued job (another job first, no free
+  slot), a job in Factory's execution queue (no fresh usage reading, the pool full, a window used up or a spending
+  limit, with when the next can start where Factory says) and a run held until another run's result, each with its
+  page. With neither, "Nothing running and nothing waiting."
 - slots in use, the 5-hour and weekly subscription windows, and Factory's budget pools
 - load, memory, disk, and the worktrees each repository has, with how many no live job is using
 - what finished lately: outcome, how long it took, what it cost

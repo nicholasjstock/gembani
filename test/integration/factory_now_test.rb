@@ -8,7 +8,7 @@ class FactoryNowTest < ClientTest
   # Paneyard's /mcp/admin tools, from a fixed picture of a machine.
   class FakePaneyard
     attr_reader :calls, :heads, :server
-    attr_accessor :limit, :queued_status, :lines, :usage, :agent_status
+    attr_accessor :limit, :queued_status, :lines, :usage, :agent_status, :idle
 
     def initialize(checkout, worktree)
       @checkout = checkout
@@ -73,7 +73,7 @@ class FactoryNowTest < ClientTest
     end
 
     def list_runs(arguments)
-      runs = [ running, queued, waiting, elsewhere ]
+      runs = idle ? [] : [ running, queued, waiting, elsewhere ]
       runs += [ done ] if arguments["includeFinished"]
       { "runs" => runs, "capacity" => { "limit" => limit, "inFlight" => 2 } }
     end
@@ -169,7 +169,10 @@ class FactoryNowTest < ClientTest
   end
 
   # A Lab whose `get` and `lab_overview` answer as LabTools does.
-  def fake_lab(waits: [], overview_error: nil)
+  def fake_lab(waits: [], overview_error: nil, budget: nil, graph: nil, runs: {})
+    @budget = budget
+    @graph = graph
+    @runs = runs
     @asked = []
     @waits = waits
     @lab = FakeServer.new do |_, path, _, body|
@@ -194,15 +197,15 @@ class FactoryNowTest < ClientTest
   def lab_get(arguments)
     case arguments["kind"]
     when "execution_budget"
-      { "pools" => [ { "pool" => "max", "active_concurrency" => 1, "target_concurrency" => 2, "windows" => [ { "id" => "weekly", "used_fraction" => 0.4 } ] } ],
+      @budget || { "pools" => [ { "pool" => "max", "active_concurrency" => 1, "target_concurrency" => 2, "windows" => [ { "id" => "weekly", "used_fraction" => 0.4 } ] } ],
         "budget_blocked" => [ { "key" => "lab-mine", "title" => "Needs budget", "run_id" => 8, "pool" => "max" },
           { "key" => "lab-theirs", "title" => "Another machine's", "run_id" => 9, "pool" => "max" } ] }
     when "launch"
       { "key" => arguments["key"], "title" => "t", "state" => "running", "url" => "https://lab.example/launches/#{arguments['key']}",
         "machine" => arguments["key"] == "lab-theirs" ? "other" : "box", "spent" => "0 turns",
         "then" => (arguments["key"] == LAB_KEY ? [ { "key" => "lab-after", "title" => "Then check it", "state" => "held" } ] : nil) }
-    when "work_graph" then { "work" => [ { "run_id" => 7, "standing" => "running" } ] }
-    when "workflow_run" then { "run_id" => arguments["run_id"], "last_change_at" => (Time.now - 7200).utc.iso8601, "title" => "The thing", "url" => "https://lab.example/workflows/runs/7", "steps" => [ { "piece" => "make", "key" => LAB_KEY } ] }
+    when "work_graph" then { "work" => @graph || [ { "run_id" => 7, "standing" => "running" } ] }
+    when "workflow_run" then @runs[arguments["run_id"]] || { "run_id" => arguments["run_id"], "last_change_at" => (Time.now - 7200).utc.iso8601, "title" => "The thing", "url" => "https://lab.example/workflows/runs/7", "steps" => [ { "piece" => "make", "key" => LAB_KEY } ] }
     end
   end
 
@@ -242,11 +245,92 @@ class FactoryNowTest < ClientTest
     said = status
     assert_match "Lab run #7 The thing, piece make: https://lab.example/workflows/runs/7", said
     assert_match "Budget pool max: 1 active of 2 allowed now; weekly 40%", said
-    assert_match(/Needs budget\n.*waiting for the execution budget \(pool max\)/, said)
+    assert_match(/Needs budget\n    pool max has a slot: it starts at Lab's next look  https:\/\/lab\.example\/launches\/lab-mine/, said)
     assert_match(/Then check it\n.*held to start after #{LAB_KEY}/, said)
     assert_no_match(/Another machine's/, said)
-    assert_match "Queued and held (4)", said
+    assert_match "Waiting (4)", said
     assert_equal %w[execution_budget lab_overview launch work_graph workflow_run], @asked.map { |asked| asked["kind"] }.uniq.sort, "reads only"
+  end
+
+  def budget_words(pool, **job)
+    Gembani::Waits.budget({ "pool" => "max" }.merge(job.transform_keys(&:to_s)), pool && JSON.parse(JSON.generate(pool)))
+  end
+
+  def later(seconds) = (Time.now + seconds).utc.iso8601
+
+  def window(concurrency, used: 0.6, resets_in: 7200, next_in: nil)
+    { id: "weekly", concurrency:, used_fraction: used, resets_at: later(resets_in), next_start_at: next_in && later(next_in) }
+  end
+
+  test "a queued job waiting for a fresh usage reading says so" do
+    pool = { admitted_concurrency: 0, target_concurrency: 0, windows: [], target_reason: "no fresh usage reading since 2026-12-15 10:00 UTC, so no jobs are admitted" }
+    assert_equal "waiting for a fresh usage reading for pool max: no fresh usage reading since 2026-12-15 10:00 UTC, so no jobs are admitted", budget_words(pool)
+  end
+
+  test "a full pool says N of M, and when the next can start where Lab says" do
+    full = { admitted_concurrency: 2, target_concurrency: 2, windows: [ window(2) ] }
+    assert_equal "pool max is full: 2 of 2 places taken (the weekly window allows 2 at 60% used)", budget_words(full)
+    paced = { admitted_concurrency: 1, target_concurrency: 1, windows: [ window(1, next_in: 630) ] }
+    assert_match(/\Apool max is full: 1 of 1 places taken; the next job can start in 10m \(.*\d\d:\d\d\)\z/, budget_words(paced))
+    assert_match(/\Apool max is pacing its usage window: nothing can start yet; the next job can start in 10m /,
+      budget_words({ admitted_concurrency: 0, target_concurrency: 0, windows: [ window(0, next_in: 630) ] }))
+    assert_equal "pool max is full: 4 of 4 places taken", budget_words({ admitted_concurrency: 4, target_concurrency: 4 })
+  end
+
+  test "a window used up says which, how much and when it resets" do
+    pool = { admitted_concurrency: 0, target_concurrency: 0, reserved_fraction: 0.2, windows: [ window(0, used: 0.85, resets_in: 7230) ] }
+    assert_match(/\Athe weekly window of pool max is used up \(85% used, 20% kept in reserve\); it resets in 2h 0m \(.*\d\d:\d\d\)\z/, budget_words(pool))
+  end
+
+  test "a spending limit reached says which and when it resets" do
+    pool = { admitted_concurrency: 0, target_concurrency: 0,
+      spending_windows: [ { id: "daily", available_slots: 0, remaining_usd: 0.5, limit_usd: 10, resets_at: later(3630) } ] }
+    assert_match(/\Athe daily spending limit of pool max is reached \(\$0\.50 left of \$10\.00, too little for another job\); it resets in 1h 0m /, budget_words(pool))
+  end
+
+  test "what only Lab knows is said in Lab's words, and a job behind others says so" do
+    assert_equal "Lab cannot start it: machine 3 (box) is revoked", budget_words({}, waiting_because: "machine 3 (box) is revoked")
+    assert_equal "behind jobs ahead of it in the queue for pool max",
+      budget_words({ admitted_concurrency: 0, target_concurrency: 1 }, waiting_because: "the pool is at its target: 1 admitted of 1")
+    assert_equal "waiting for the execution budget: its pool is elsewhere", budget_words(nil, waiting_because: "its pool is elsewhere")
+  end
+
+  test "a held run says what it is held until" do
+    held = ->(takes, where: "held: not yet", standing: "waiting for results") { Gembani::Waits.run("standing" => standing, "where" => where, "takes" => takes) }
+    assert_equal "held until run #300 finishes", held.([ { "run_id" => 300, "result" => "complete", "state" => "to come" }, { "run_id" => 2, "state" => "consumed" } ])
+    assert_equal "held until run #12's tests passes", held.([ { "run_id" => 12, "result" => "tests", "state" => "to come", "stacked" => true } ])
+    assert_equal "blocked: run #3 stopped", held.([], where: "held: blocked: run #3 stopped", standing: "blocked")
+    assert_equal "held: not yet", held.([])
+  end
+
+  HELD = [ { "run_id" => 301, "title" => "Integrate the two", "standing" => "waiting for results", "where" => "held: run #300's result has not passed yet",
+    "takes" => [ { "run_id" => 300, "result" => "complete", "state" => "to come" } ] },
+    { "run_id" => 302, "title" => "On another machine", "standing" => "waiting for results", "where" => "held: x" } ].freeze
+
+  test "runs held for another run are listed, this machine's only, and no job without a Lab key hides them" do
+    fake_lab(budget: { "pools" => [], "budget_blocked" => [] }, graph: HELD,
+      runs: { 301 => { "run_id" => 301, "machine" => "box", "url" => "https://lab.example/workflows/runs/301" }, 302 => { "run_id" => 302, "machine" => "other" } })
+    said = status
+    assert_match "  Lab  Integrate the two\n    held until run #300 finishes  https://lab.example/workflows/runs/301\n", said
+    assert_no_match(/On another machine/, said)
+  end
+
+  test "with nothing running, what waits takes its place, and with nothing at all it says so" do
+    @paneyard.idle = true
+    fake_lab
+    said = status
+    assert_no_match(/Running \(|Nothing running/, said)
+    assert_match "Waiting (1):\n  Lab  Needs budget\n", said
+
+    @lab.stop
+    fake_lab(budget: { "pools" => [], "budget_blocked" => [] })
+    said = status
+    assert_match "Nothing running and nothing waiting.\n", said
+    assert_no_match(/Waiting \(/, said)
+
+    lab_at(@nowhere)
+    said = status
+    assert_match "Nothing running, and nothing waiting in Paneyard. What waits in Lab is not all known.", said
   end
 
   WAITS = [

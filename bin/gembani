@@ -1560,7 +1560,8 @@ module Gembani
   class Lab
     WAIT = 5
     PATIENCE = 20 # seconds one look may take; the rest is read by the next one
-    OPEN_STANDINGS = [ "running", "queued", "waiting on you", "blocked" ].freeze
+    OPEN_STANDINGS = [ "waiting for results", "blocked", "queued", "running", "waiting on you" ].freeze
+    HELD_STANDINGS = [ "waiting for results", "blocked" ].freeze
 
     class Said < Problem; end # a tool that answered with an error
 
@@ -1583,6 +1584,7 @@ module Gembani
         budget(view)
         keys.uniq.each { |key| (found = launch(key)) && view["launches"][key] = found }
         held(view)
+        held_runs(view, repositories)
         places(view, repositories)
       rescue Problem => error
         view["problem"] = error.message
@@ -1692,12 +1694,13 @@ module Gembani
     # server's own, and said to be.
     def held(view)
       mine = @cache["repositories"] && @cache["repositories"][1]["machine"]
+      pools = view["pools"].to_h { |pool| [ pool["pool"], pool ] }
       Array(view.delete("blocked")).first(30).each do |job|
         found = launch(job["key"]) || {}
         next if found["machine"] && found["machine"] != mine
 
-        view["held"] << { "key" => job["key"], "title" => job["title"], "url" => found["job_url"], "lab_run" => job["run_id"],
-          "reason" => "waiting for the execution budget (pool #{job['pool']})#{found['machine'] ? '' : ', for the Lab server\'s own Paneyard'}" }
+        view["held"] << { "key" => job["key"], "title" => job["title"], "url" => found["job_url"] || "#{@settings.url}/launches/#{job['key']}",
+          "lab_run" => job["run_id"], "reason" => "#{Waits.budget(job, pools[job['pool']])}#{for_server(found)}" }
       end
       view["launches"].values.each do |first|
         Array(first["then"]).each do |job|
@@ -1709,6 +1712,51 @@ module Gembani
       end
     end
 
+    def for_server(found) = found["machine"] ? "" : ", for the Lab server's own Paneyard"
+
+    # Runs held for another run's result or an upstream step have no job yet: the work
+    # graph lists them, and each run says whose machine it is.
+    def held_runs(view, repositories)
+      nodes = graphs(view, repositories).select { |node| !node["project"] && HELD_STANDINGS.include?(node["standing"]) }
+      nodes.uniq { |node| node["run_id"] }.first(20).each do |node|
+        id = node["run_id"]
+        if Time.now > @deadline && !@cache["run #{id}"]
+          view["notes"] << "Not every held run is read yet."
+          break
+        end
+        begin
+          found = cached("run #{id}", 30) { get("workflow_run", "run_id" => id) }
+        rescue Said => error
+          view["notes"] << "Lab's run ##{id} was not read: #{error.message}"
+          next
+        end
+        next if found["machine"] && found["machine"] != repositories["machine"]
+
+        url = found["url"] || "#{@settings.url}/workflows/runs/#{id}"
+        next if Array(view["needs_you"]).any? { |item| item["url"] == url }
+
+        view["held"] << { "title" => node["title"], "url" => url, "lab_run" => id, "reason" => "#{Waits.run(node)}#{for_server(found)}" }
+      end
+    end
+
+    # The work of every project this machine keeps, each graph read once in half a minute.
+    def graphs(view, repositories)
+      Array(repositories["repositories"]).flat_map do |repository|
+        name = repository["name"]
+        if Time.now > @deadline && !@cache["graph #{name}"]
+          view["notes"] << "Not every project's work is read yet."
+          break []
+        end
+
+        begin
+          Array(cached("graph #{name}", 30) { get("work_graph", "repository" => name) }["work"])
+        rescue Said => error
+          view["notes"] << "Lab's work of #{name} was not read: #{error.message}"
+          []
+        end
+      end
+    end
+
     # Which workflow run and piece each job is: Lab says it on the run (its steps name
     # their jobs), so runs are read, the open ones first and then the newest, until each
     # job is found. A run that ended is read once.
@@ -1716,16 +1764,8 @@ module Gembani
       wanted = view["launches"].keys - @places.keys
       return if wanted.empty?
 
-      names = Array(repositories["repositories"]).map { |each| each["name"] }
-      runs = names.flat_map do |name|
-        break [] if Time.now > @deadline
-
-        begin
-          Array(cached("graph #{name}", 30) { get("work_graph", "repository" => name) }["work"])
-        rescue Said
-          []
-        end
-      end
+      runs = graphs(view, repositories)
+      view["notes"].uniq!
       runs.sort_by { |run| [ OPEN_STANDINGS.include?(run["standing"]) ? 0 : 1, -run["run_id"].to_i ] }.first(40).each do |run|
         break if wanted.empty? || Time.now > @deadline
 
@@ -1741,6 +1781,77 @@ module Gembani
         end
         wanted -= @places.keys
       end
+    end
+  end
+
+  # Why something of Lab's waits, in plain words: a job in its execution queue, from its
+  # pool as Lab reports it (get execution_budget), with Lab's own words where only it
+  # knows; a held run, from its place in the work graph.
+  module Waits
+    def self.budget(job, pool)
+      name = "pool #{job['pool']}"
+      said = job["waiting_because"].to_s
+      return "Lab cannot start it: #{said}" if said.match?(/\Amachine |is not configured\z/)
+      return "waiting for the execution budget#{said.empty? ? " (#{name})" : ": #{said}"}" unless pool
+
+      spent = Array(pool["spending_windows"]).select { |window| window["available_slots"] == 0 }
+      return spending(name, spent) unless spent.empty?
+      return "waiting for a fresh usage reading for #{name}: #{pool['target_reason']}" if pool["target_reason"]
+
+      admitted = (pool["admitted_concurrency"] || pool["active_concurrency"]).to_i
+      target = pool["target_concurrency"]
+      return "waiting for the execution budget (#{name})" unless target
+
+      if admitted < target
+        return "#{name} has a slot: it starts at Lab's next look" if said.empty? || said.include?("has a slot")
+
+        return "behind jobs ahead of it in the queue for #{name}"
+      end
+      full(name, pool, admitted, target)
+    end
+
+    # The windows that hold the pool at its target say when more can start.
+    def self.full(name, pool, admitted, target)
+      windows = Array(pool["windows"]).select { |window| window["concurrency"] == target }
+      used_up = target.zero? ? windows.reject { |window| window["next_start_at"] } : []
+      unless used_up.empty?
+        window = used_up.max_by { |each| each["resets_at"].to_s }
+        reserve = pool["reserved_fraction"].to_f.positive? ? ", #{NowText.percent(pool['reserved_fraction'])} kept in reserve" : ""
+        return "the #{window['id']} window of #{name} is used up (#{NowText.percent(window['used_fraction'])} used#{reserve})" \
+          "#{"; it resets #{time(window['resets_at'])}" if window['resets_at']}"
+      end
+
+      words = target.zero? ? "#{name} is pacing its usage window: nothing can start yet" : "#{name} is full: #{admitted} of #{target} places taken"
+      start = windows.filter_map { |window| window["next_start_at"] }.max
+      return "#{words}; the next job can start #{time(start)}" if start
+
+      window = windows.first
+      window ? "#{words} (the #{window['id']} window allows #{target} at #{NowText.percent(window['used_fraction'])} used)" : words
+    end
+
+    def self.spending(name, windows)
+      window = windows.max_by { |each| each["resets_at"].to_s }
+      format("the %s spending limit of %s is reached ($%.2f left of $%.2f, too little for another job)", window["id"], name,
+        window["remaining_usd"].to_f, window["limit_usd"].to_f) + (window["resets_at"] ? "; it resets #{time(window['resets_at'])}" : "")
+    end
+
+    # "in 2h 5m (16:30)", in this machine's time, with the day when it is not today.
+    def self.time(said)
+      at = Time.parse(said.to_s).localtime
+      clock = at.strftime(at.strftime("%F") == Time.now.strftime("%F") ? "%H:%M" : "%a %-d %b %H:%M")
+      at <= Time.now ? "now (#{clock})" : "in #{NowText.duration(at - Time.now)} (#{clock})"
+    rescue ArgumentError
+      "at #{said}"
+    end
+
+    def self.run(node)
+      where = node["where"].to_s.delete_prefix("held: ")
+      return Doing.cut(where) if where.start_with?("blocked:")
+
+      waits = Array(node["takes"]).reject { |take| %w[consumed available].include?(take["state"]) || !take["run_id"] }.map do |take|
+        [ nil, "complete" ].include?(take["result"]) ? "run ##{take['run_id']} finishes" : "run ##{take['run_id']}'s #{take['result']} passes"
+      end
+      waits.empty? ? "held: #{Doing.cut(where)}" : "held until #{waits.uniq.join(' and ')}"
     end
   end
 
@@ -1834,10 +1945,19 @@ module Gembani
         # Lab's "0 turns" is a first turn that has not ended: the job's "live" says that.
         job["cost"] ||= found["spent"] if job.key?("cost") && !(job.key?("doing") && found["spent"].to_s.match?(/(\A|· )0 turns\z/))
       end
-      view["held"] = Array(lab["held"]).reject { |held| (view["running"] + view["queued"]).any? { |job| job["lab_key"] == held["key"] } }
+      view["held"] = Array(lab["held"]).reject { |held| held["key"] && (view["running"] + view["queued"]).any? { |job| job["lab_key"] == held["key"] } }
       view["lab"] = lab.select { |key, _| %w[url problem pools notes].include?(key) }
       needs_you(view, lab)
+      idle(view, lab)
       view
+    end
+
+    # Said only of what was read: a Lab not (wholly) read may hold something.
+    def self.idle(view, lab)
+      return unless view.dig("paneyard", "url") && !view.dig("paneyard", "problem")
+      return unless (view["running"] + view["queued"] + view["held"]).empty?
+
+      view["idle"] = lab["problem"] || !Array(lab["notes"]).empty? ? "Nothing running, and nothing waiting in Paneyard. What waits in Lab is not all known." : "Nothing running and nothing waiting."
     end
 
     # What waits on the operator: this machine's jobs whose agent waits for an answer, then
@@ -2089,7 +2209,7 @@ module Gembani
       if paneyard["url"] && !paneyard["problem"]
         slots = view["slots"]
         said << "Slots: #{slots['in_flight']} of #{slots['limit']} in use#{" (#{slots['elsewhere']} on other machines)" if slots['elsewhere'].to_i.positive?}"
-        said << "Running (#{view['running'].size}):"
+        said << "Running (#{view['running'].size}):" unless view["running"].empty?
         view["running"].each do |job|
           said << "  #{job['workspace']}  #{job['title']}"
           said << "    #{job['run_id']}  #{model(job)}  #{job['agent_status'] || job['status']}  for #{age(job['since'])}#{"  #{job['cost']}" if job['cost']}"
@@ -2101,7 +2221,7 @@ module Gembani
         end
       end
       unless view["queued"].empty? && view["held"].empty?
-        said << "Queued and held (#{view['queued'].size + view['held'].size}):"
+        said << "Waiting (#{view['queued'].size + view['held'].size}):"
         view["queued"].each do |job|
           said << "  #{job['workspace']}  #{job['title']}"
           said << "    #{job['run_id']}  #{model(job)}  #{job['reason']}"
@@ -2112,6 +2232,7 @@ module Gembani
           said << "    #{job['reason']}  #{job['url']}"
         end
       end
+      said << view["idle"] if view["idle"]
       view["subscription"].each do |usage|
         windows = usage["windows"].map { |window| "#{window['id']} #{percent(window['used'])}#{" (resets in #{age(window['resets_at'], until_then: true)})" if window['resets_at']}" }
         said << "Subscription, #{usage['driver']}: #{windows.join(', ')}"
@@ -2485,8 +2606,8 @@ module Gembani
       function jobBox(job, queued) {
         const head = el("div", null, el("strong", null, job.title || job.run_id), " " + job.workspace);
         const facts = [job.run_id, [job.driver, job.model].filter(Boolean).join("/"),
-          queued ? job.reason + " (" + ago(job.since) + ")" : (job.agent_status || job.status) + " for " + ago(job.since), job.cost, job.live];
-        const box = el("div", {class: "job"}, head, queued ? null : el("div", null, job.doing),
+          queued ? "queued " + ago(job.since) : (job.agent_status || job.status) + " for " + ago(job.since), job.cost, job.live];
+        const box = el("div", {class: "job"}, head, el("div", null, queued ? job.reason : job.doing),
           el("div", {class: "dim"}, facts.filter(Boolean).join("  \u00b7  ")), labLine(job));
         if (!queued) {
           if (job.tail.length) box.append(log(job));
@@ -2507,9 +2628,11 @@ module Gembani
         if (lab.problem) out.push(el("p", {class: "problem"}, "Lab: " + lab.problem + ". This is Paneyard's side alone."));
         if (slots) out.push(el("p", null, "Slots: " + slots.in_flight + " of " + slots.limit + " in use" +
           (slots.elsewhere ? " (" + slots.elsewhere + " on other machines)" : "")));
-        out.push(el("h2", null, "Running (" + data.running.length + ")"), ...data.running.map((job) => jobBox(job, false)));
-        out.push(el("h2", null, "Queued and held (" + (data.queued.length + data.held.length) + ")"), ...data.queued.map((job) => jobBox(job, true)),
-          ...data.held.map((job) => el("div", {class: "job"}, el("strong", null, job.title), el("div", {class: "dim"}, job.reason), link(job.url, "In Lab"))));
+        if (data.running.length) out.push(el("h2", null, "Running (" + data.running.length + ")"), ...data.running.map((job) => jobBox(job, false)));
+        const waiting = data.queued.length + data.held.length;
+        if (waiting) out.push(el("h2", null, "Waiting (" + waiting + ")"), ...data.queued.map((job) => jobBox(job, true)),
+          ...data.held.map((job) => el("div", {class: "job"}, el("strong", null, job.title), el("div", null, job.reason), link(job.url, "In Lab"))));
+        if (data.idle) out.push(el("p", null, data.idle));
         out.push(el("h2", null, "Subscription and budget"));
         for (const usage of data.subscription) for (const window of usage.windows)
           out.push(meter(usage.driver + " " + window.id, window.used, window.resets_at ? "resets in " + ago(window.resets_at, true) : ""));
