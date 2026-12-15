@@ -85,7 +85,10 @@ class GembaniPaneyardTest < ClientTest
     assert_match "It runs #{@first[0, 12]} at #{url}, started", status
     assert_match "it answers.", status
     assert_match "Its state: #{@state} (separate from any other Paneyard here); 3 job slots, process backend.", status
-    assert_equal status, client("doctor")
+    # The machine's load and memory are read live and move between two calls (the agent runs beside them now).
+    live = ->(said) { said.sub(/^Machine: .*$/, "Machine: (read live)") }
+    assert_match(/^Machine: /, status)
+    assert_equal live.(status), live.(client("doctor"))
     assert_includes mcp_calls.map(&:first), "list_workspaces", "status reads gembani's own Paneyard, the one jobs go to"
 
     # Paneyard dies: started again, on the same port, while the agent goes on.
