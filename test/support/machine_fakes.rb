@@ -146,7 +146,7 @@ end
 
 # Enough of Paneyard's /mcp/admin for the machine agent: queue_run (with clientKey,
 # `files` where it takes them, and the process backend's refusals), get_run (a live
-# process session's transcript only when asked), list_runs, list_workspaces, cancel_run,
+# process session's transcript only when asked), list_runs, list_workspaces, register_workspace, cancel_run,
 # close_session, send_session_message, get_subscription_usage, get_settings and tools/list;
 # and finishing a run the way its handoff does, saving the artifacts it names.
 class FakeMachinePaneyard
@@ -271,6 +271,12 @@ class FakeMachinePaneyard
       [ { "workspace" => arguments["workspace"], "runs" => mine.map { |run| run.reject { |key, _| key == "arguments" } } }, false ]
     when "list_workspaces"
       [ { "workspaces" => workspaces }, false ]
+    when "register_workspace"
+      return [ { "message" => "a workspace named #{arguments['name']} is already registered" }, true ] if workspaces.any? { |each| each["name"] == arguments["name"] }
+
+      workspace = { "name" => arguments["name"], "repositoryPath" => arguments["path"], "defaultBaseBranch" => arguments["defaultBaseBranch"], "activeRuns" => 0 }
+      workspaces << workspace
+      [ workspace, false ]
     when "cancel_run"
       run = runs[arguments["runId"]] or return [ { "message" => "run not found" }, true ]
       return [ { "message" => "Run #{run['runId']} is #{run['status']}, not queued" }, true ] unless run["status"] == "queued" && !live?(run)

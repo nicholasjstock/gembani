@@ -2378,11 +2378,14 @@ module Gembani
   # GEMBANI_PANEYARD_BUNDLED (its own Paneyard's commit) and GEMBANI_PANEYARD_BEFORE (the
   # Paneyard this machine used before it, whose runs are followed there to the end).
   #
-  # Not here yet, so refused as a machine with no clones refuses them: the machine's own
-  # clones (run_check, stop_check, push_branch, add_to_branch, a job's input checkouts and
-  # its repository's refs) and the workspaces of gembani's own Paneyard. Until they are,
-  # `work` still runs Lab's bin/machine; this one runs only as `gembani machine`, which is
-  # not in USAGE.
+  # Its own clones (Repositories) are under GEMBANI_REPOS / FACTORY_REPOS (default
+  # ~/.local/share/factory/repos), its own commands file GEMBANI_COMMANDS / FACTORY_COMMANDS
+  # (~/.config/factory/commands.yml), the workspaces of gembani's own Paneyard
+  # GEMBANI_PANEYARD_WORKSPACES (set by `work`): where bin/machine kept them.
+  #
+  # Not here yet, so refused as a machine with no checks refuses them: run_check and
+  # stop_check. Until they are, `work` still runs Lab's bin/machine; this one runs only as
+  # `gembani machine`, which is not in USAGE.
   # ==========================================================================================
   module MachineRole
     STATE_FILE = "~/.local/state/factory/machine.json"
@@ -2855,6 +2858,450 @@ module Gembani
       end
     end
 
+    # The machine's own clones of the repositories the server asks it to keep: bare, under
+    # one directory of the machine's (GEMBANI_REPOS / FACTORY_REPOS, else
+    # ~/.local/share/factory/repos, where bin/machine kept them), made with the machine's own
+    # git credentials and never a developer's checkout. Each is looked at on a schedule (one
+    # `ls-remote`), fetched when origin has moved, and what the server asked about is
+    # reported when it changed: origin's base branch and the branches it named (those of open
+    # PRs).
+    #
+    # Origin is written to by push! and add! only: a run's own lab/pr-* branch, never forced,
+    # never the base. Nothing but these clones is changed; the repository a job worked in is
+    # only read (its branches fetched under refs/factory/workspace/).
+    class Repositories
+      class Error < StandardError; end
+
+      NAME = /\A[A-Za-z0-9][\w.-]{0,99}\z/.freeze
+      COMMIT = /\A\h{40,64}\z/.freeze
+      OWN_BRANCH = %r{\Alab/pr-[\w.-]{1,150}\z}.freeze
+      COMMAND_NAME = /\A[\w.-]{1,60}\z/.freeze
+      DIRECTORY = "~/.local/share/factory/repos"
+      LOCAL_COMMANDS = "~/.config/factory/commands.yml"
+
+      # The file in a repository that says what its named commands run.
+      COMMANDS_FILE = "factory.yml"
+
+      # Never a prompt, and never a connection left hanging.
+      ENVIRONMENT = { "GIT_TERMINAL_PROMPT" => "0", "GIT_SSH_COMMAND" => "ssh -o BatchMode=yes -o ConnectTimeout=15" }.freeze
+
+      # `local_commands`: a file of this machine's own, { repository => { name => command } },
+      # for a repository that does not say yet. The operator of the machine writes it; the
+      # server cannot.
+      def initialize(root:, state:, every: 60, local_commands: nil)
+        @root = root
+        @state = state
+        @every = every
+        @local_commands = local_commands
+      end
+
+      # What a repository's named commands run, and who says so: from factory.yml on origin's
+      # base branch (so only what went through the repository's own review), else this
+      # machine's own file. Never from the server. { name => { "run" =>, "from" => "repository" | "machine" } }
+      def commands(name, base_branch)
+        local = local_commands_for(name).map { |command, text| [ command, { "run" => text, "from" => "machine" } ] }.to_h
+        local.merge(repository_commands(name, base_branch).map { |command, text| [ command, { "run" => text, "from" => "repository" } ] }.to_h)
+      end
+
+      # What a repository's services are, from factory.yml on origin's base branch only (the
+      # shape `gembani preview` reads, Gembani::Services). A machine reports them; it runs none.
+      def services(name, base_branch)
+        Services.from(commands_document(name, base_branch))
+      rescue Error, Psych::Exception
+        {}
+      end
+
+      def has?(name, commit)
+        commit.to_s.match?(COMMIT) && File.directory?(path(name)) && system("git", "-C", path(name), "cat-file", "-e", "#{commit}^{commit}", err: File::NULL)
+      end
+
+      # Brings `commit` into the clone when it is not there: from origin, then from the
+      # branches of `workspace_path` (the repository a job on this machine worked in, where its
+      # commits are until they are pushed; several when a job may have worked in either),
+      # kept under refs/factory/workspace/ and never as branches of the clone. Only reads the
+      # other repository. True when the clone has the commit.
+      def bring(name, commit, workspace_path: nil)
+        return true if has?(name, commit)
+
+        directory = path(name)
+        git(directory, "fetch", "--quiet", "--prune", "--no-tags", "origin")
+        return true if has?(name, commit)
+
+        Array(workspace_path).select { |each| !MachineRole.blank?(each) && File.directory?(each) }.each do |each|
+          git(directory, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", each, "+refs/heads/*:refs/factory/workspace/*")
+          return true if has?(name, commit)
+        end
+        false
+      end
+
+      def path(name)
+        File.join(@root, "#{name}.git")
+      end
+
+      # Where the checkouts of other projects' work for one run's jobs go.
+      def inputs_directory(key)
+        File.join(File.expand_path(@root), "inputs", key)
+      end
+
+      # `wanted`: [ { "name", "origin", "base_branch", "branches" } ]. Returns what to tell
+      # the server: a payload for each repository whose branches, or whose trouble, differ
+      # from what was last said.
+      def sync(wanted, now: Time.now)
+        kept = (@state["repositories"] ||= {})
+        Array(wanted).map do |repository|
+          name = repository["name"].to_s
+          next unless name.match?(NAME)
+
+          entry = (kept[name] ||= {})
+          next if entry["looked_at"] && now.to_i - entry["looked_at"] < @every
+
+          entry["looked_at"] = now.to_i
+          payload = begin
+            refs = look(repository, entry)
+            entry["problem"] = false
+            { "repository" => name, "origin" => repository["origin"], "path" => path(name), "refs" => refs,
+              "commands" => commands(name, repository["base_branch"]), "services" => services(name, repository["base_branch"]) }
+          rescue Error => error
+            entry["problem"] = true
+            { "repository" => name, "origin" => repository["origin"], "path" => path(name), "problem" => error.message }
+          end
+          said = Digest::SHA256.hexdigest(JSON.generate(payload))
+          next if said == entry["said"]
+
+          entry["said"] = said
+          payload
+        end.compact
+      end
+
+      # Pushes `commit` to origin as `branch`: one of Lab's own PR branches, never the base,
+      # and only forward (origin's branch must be behind it or absent). Refuses when that would
+      # publish commits that are only on the local base branch of the repository the job
+      # worked in: those are the developer's, not the run's. Returns the commit origin's
+      # branch is at.
+      def push!(name, branch:, commit:, base_branch:, workspace_path: nil)
+        directory = own_branch!(name, branch, base_branch)
+        refresh(directory, workspace_path)
+        raise Error, "#{commit.to_s[0, 12]} is not on origin, nor on a branch of #{name}'s repository on this machine" unless has?(name, commit)
+
+        origin_base = "refs/remotes/origin/#{base_branch}"
+        local_base = "refs/factory/workspace/#{base_branch}"
+        if ref?(directory, local_base)
+          only_local = subjects(directory, local_base, origin_base)
+          held = only_local & subjects(directory, commit, origin_base)
+          unless held.empty?
+            raise Error, "it would publish #{held.size} commit#{'s' if held.size > 1} that #{held.size > 1 ? 'are' : 'is'} only on this machine's local #{base_branch} " \
+              "(#{held.first(3).join('; ')}). Push #{base_branch} yourself, or start the work from origin's #{base_branch}."
+          end
+        end
+
+        there = git(directory, "ls-remote", "--heads", "origin", "refs/heads/#{branch}").split.first
+        return commit if there == commit
+        if there && !ancestor?(directory, there, commit)
+          raise Error, "origin's #{branch} has commits this one lacks (#{there[0, 12]}); it is not forced over"
+        end
+
+        git(directory, "push", "--quiet", "--no-follow-tags", "origin", "#{commit}:refs/heads/#{branch}")
+        commit
+      end
+
+      # Brings `commit` into one of Lab's own PR branches and pushes it: a fast-forward, or a
+      # merge made without a working tree. The branch is where origin has it, or where the
+      # repository the job worked in has it when that is further on, or new at `start`. A
+      # conflict changes nothing and is the answer: { "conflict" => files }. Otherwise
+      # { "head" => commit }, pushed.
+      def add!(name, branch:, commit:, start:, base_branch:, label:, workspace_path: nil)
+        directory = own_branch!(name, branch, base_branch)
+        refresh(directory, workspace_path)
+        raise Error, "#{commit.to_s[0, 12]} is not on origin, nor on a branch of #{name}'s repository on this machine" unless has?(name, commit)
+
+        there = commit_of(directory, "refs/remotes/origin/#{branch}")
+        here = commit_of(directory, "refs/factory/workspace/#{branch}")
+        head = here && (there.nil? || ancestor?(directory, there, here)) ? here : there
+        head ||= start.to_s if has?(name, start)
+        raise Error, "#{branch} is on neither origin nor this machine, and where it starts (#{start.to_s[0, 12]}) is not here either" unless head
+
+        made = if ancestor?(directory, commit, head)
+          head
+        elsif ancestor?(directory, head, commit)
+          commit
+        else
+          output, error, status = Open3.capture3(ENVIRONMENT, "git", "-C", directory, "merge-tree", "--write-tree", "--name-only", head, commit)
+          raise Error, "git merge-tree failed: #{MachineRole.cut(MachineRole.utf8(error).strip, 300)}" unless [ 0, 1 ].include?(status.exitstatus)
+
+          tree, account = MachineRole.utf8(output).split("\n", 2)
+          return { "conflict" => account.to_s.strip } unless status.success?
+
+          git(directory, "commit-tree", tree, "-p", head, "-p", commit, "-m", "Merge #{MachineRole.cut(label.to_s.gsub(/\s+/, ' ').strip, 200)}").strip
+        end
+        { "head" => push!(name, branch: branch, commit: made, base_branch: base_branch, workspace_path: workspace_path) }
+      end
+
+      # When each clone was last brought into step with origin without trouble:
+      # { repository => seconds since the epoch }. Sent with every call, so the server knows
+      # how fresh what it was told is though nothing changed.
+      def looked
+        (@state["repositories"] || {}).select { |_, entry| entry["looked_at"] && !entry["problem"] }.map { |name, entry| [ name, entry["looked_at"] ] }.to_h
+      end
+
+      private
+
+      def own_branch!(name, branch, base_branch)
+        raise Error, "#{branch.inspect} is not one of Lab's own PR branches" unless branch.match?(OWN_BRANCH) && branch != base_branch
+        raise Error, "no clone of #{name} on this machine yet" unless name.to_s.match?(NAME) && File.directory?(path(name))
+
+        path(name)
+      end
+
+      def refresh(directory, workspace_path)
+        git(directory, "fetch", "--quiet", "--prune", "--no-tags", "origin")
+        Array(workspace_path).reverse.select { |each| !MachineRole.blank?(each) && File.directory?(each) }.each do |each| # the first one's branches win
+          git(directory, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", each, "+refs/heads/*:refs/factory/workspace/*")
+        end
+      end
+
+      # "<short> <subject>" of each commit on `tip` and not on `other`, merges left out.
+      def subjects(directory, tip, other)
+        git(directory, "rev-list", "--no-merges", "--format=%h %s", tip, "--not", other).lines.reject { |line| line.start_with?("commit ") }.map(&:strip)
+      end
+
+      def commit_of(directory, ref)
+        output, _, status = Open3.capture3("git", "-C", directory, "rev-parse", "--verify", "--quiet", "#{ref}^{commit}")
+        output.strip if status.success?
+      end
+
+      def ancestor?(directory, one, other)
+        system("git", "-C", directory, "merge-base", "--is-ancestor", one, other, err: File::NULL)
+      end
+
+      def ref?(directory, ref)
+        system("git", "-C", directory, "rev-parse", "--verify", "--quiet", "#{ref}^{commit}", out: File::NULL, err: File::NULL)
+      end
+
+      def commands_document(name, base_branch)
+        require "yaml"
+        YAML.safe_load(git(path(name), "cat-file", "blob", "refs/remotes/origin/#{base_branch}:#{COMMANDS_FILE}"))
+      end
+
+      def repository_commands(name, base_branch)
+        named(commands_document(name, base_branch))
+      rescue Error, Psych::Exception
+        {}
+      end
+
+      def local_commands_for(name)
+        return {} unless @local_commands && File.file?(@local_commands)
+
+        require "yaml"
+        document = YAML.safe_load(MachineRole.utf8(File.binread(@local_commands)))
+        named(document.is_a?(Hash) ? { "commands" => document[name] } : nil)
+      rescue SystemCallError, Psych::Exception
+        {}
+      end
+
+      def named(document)
+        commands = document.is_a?(Hash) ? document["commands"] : nil
+        return {} unless commands.is_a?(Hash)
+
+        commands.select { |command, text| command.to_s.match?(COMMAND_NAME) && text.is_a?(String) && !MachineRole.blank?(text) }.map { |command, text| [ command.to_s, text ] }.to_h
+      end
+
+      # Origin's branches now, fetched into the clone if any moved; those asked about.
+      def look(repository, entry)
+        name, origin, base = repository.values_at("name", "origin", "base_branch")
+        directory = path(name)
+        ensure_clone(directory, origin.to_s)
+        heads = git(directory, "ls-remote", "--heads", "origin").lines.map do |line|
+          sha, ref = line.split
+          [ ref.to_s.sub(%r{\Arefs/heads/}, ""), sha ]
+        end.to_h
+        digest = Digest::SHA256.hexdigest(JSON.generate(heads.sort))
+        if digest != entry["heads"]
+          git(directory, "fetch", "--quiet", "--prune", "--no-tags", "origin")
+          entry["heads"] = digest
+        end
+        asked = [ base, *Array(repository["branches"]) ].map(&:to_s)
+        heads.slice(*asked)
+      end
+
+      def ensure_clone(directory, origin)
+        raise Error, "the server named no origin" if origin.empty?
+
+        if File.directory?(directory)
+          has = git(directory, "config", "--get", "remote.origin.url").strip
+          raise Error, "#{directory} is a clone of #{has}, not of #{origin}: left as it is" unless same?(has, origin)
+        else
+          FileUtils.mkdir_p(File.dirname(directory))
+          git(File.dirname(directory), "init", "--quiet", "--bare", directory)
+          git(directory, "remote", "add", "origin", origin)
+        end
+      end
+
+      # git@host:o/r.git and https://host/o/r are one repository.
+      def same?(one, other)
+        normal(one) == normal(other)
+      end
+
+      def normal(url)
+        url.to_s.strip.chomp("/").chomp(".git").sub(%r{\A(?:https?://|ssh://)?(?:[^@/]+@)?}, "").sub(":", "/").downcase
+      end
+
+      def git(directory, *arguments)
+        output, error, status = Open3.capture3(ENVIRONMENT, "git", "-C", directory, "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=30", *arguments)
+        raise Error, "git #{arguments.first} failed: #{MachineRole.cut(MachineRole.utf8(error).strip, 300)}" unless status.success?
+
+        MachineRole.utf8(output)
+      rescue SystemCallError => error
+        raise Error, error.message
+      end
+    end
+
+    # The workspaces of gembani's own Paneyard (`gembani work`, OwnPaneyard): a fresh instance
+    # knows none, and a job's workspace and base branch must be there before queue_run. Each
+    # is a checkout of gembani's own, one per repository under `root` (GEMBANI_PANEYARD_WORKSPACES:
+    # never the operator's herdr-plugin Paneyard, its state, or anyone's checkout), filled
+    # from the machine's own bare clone (Repositories) with origin pointed at the real origin,
+    # HEAD detached so every branch can be moved. Paneyard's process backend puts each job's
+    # worktree beside it (<root>/.paneyard-worktrees/<repository>/).
+    #
+    # A job's base branch is made a local branch at the launch's base commit: created when
+    # missing, moved forward when it is behind, and never moved back or sideways (refused,
+    # saying so). Nothing here pushes.
+    class Workspaces
+      class Error < StandardError; end
+
+      def initialize(root:, repositories:)
+        @root = root
+        @repositories = repositories
+      end
+
+      def path(repository)
+        File.join(@root, repository)
+      end
+
+      # Ready for queue_run in `paneyard`: the workspace named `workspace` is this
+      # repository's checkout here, and `base_branch` is at `base_commit`. A commit the
+      # checkout lacks is fetched as the job starts: from origin into the machine's clone,
+      # then from there.
+      def prepare!(paneyard, repository:, workspace:, base_branch:, base_commit:)
+        raise Error, "no repository named for #{workspace}: this Lab is older than its machine; update Lab" if MachineRole.blank?(repository)
+        raise Error, "#{repository.inspect} is not a repository name" unless repository.match?(Repositories::NAME)
+        raise Error, "no base commit for #{base_branch}" unless base_commit.to_s.match?(Repositories::COMMIT)
+
+        directory = path(repository)
+        checkout!(repository, directory)
+        if !has?(directory, base_commit) && @repositories.bring(repository, base_commit, workspace_path: directory)
+          git(directory, "fetch", "--quiet", "--no-tags", @repositories.path(repository), "+refs/*:refs/factory/machine/*")
+        end
+        raise Error, "#{base_commit[0, 12]} is not on origin, nor on a branch of #{repository} on this machine" unless has?(directory, base_commit)
+
+        detach!(directory, base_commit)
+        branch!(directory, base_branch, base_commit)
+        register!(paneyard, directory, workspace, base_branch)
+        directory
+      rescue Repositories::Error => error
+        raise Error, error.message
+      end
+
+      private
+
+      def checkout!(repository, directory)
+        return if File.directory?(File.join(directory, ".git"))
+
+        clone = @repositories.path(repository)
+        raise Error, "this machine has no clone of #{repository} yet: it is made when Lab asks for it" unless File.directory?(clone)
+
+        origin = git(clone, "config", "--get", "remote.origin.url", ok: [ 0, 1 ]).strip
+        raise Error, "this machine's clone of #{repository} has no origin" if origin.empty?
+
+        FileUtils.mkdir_p(@root)
+        partial = "#{directory}.partial"
+        FileUtils.rm_rf(partial)
+        git(@root, "init", "--quiet", partial)
+        git(partial, "remote", "add", "origin", origin)
+        File.rename(partial, directory)
+      end
+
+      # The work tree is checked out once, detached, so no branch is ever checked out here.
+      def detach!(directory, commit)
+        return unless git(directory, "rev-parse", "--verify", "--quiet", "HEAD^{commit}", ok: [ 0, 1 ]).strip.empty?
+
+        git(directory, "checkout", "--quiet", "--detach", commit)
+      end
+
+      def branch!(directory, branch, commit)
+        raise Error, "#{branch.inspect} is not a branch name" unless system("git", "check-ref-format", "--branch", branch, out: File::NULL, err: File::NULL)
+
+        at = MachineRole.presence(git(directory, "rev-parse", "--verify", "--quiet", "refs/heads/#{branch}^{commit}", ok: [ 0, 1 ]).strip)
+        return if at == commit
+
+        if at && !system("git", "-C", directory, "merge-base", "--is-ancestor", at, commit, err: File::NULL)
+          raise Error, "#{branch} is at #{at[0, 12]} in #{directory}, which #{commit[0, 12]} does not follow: it is not moved back or sideways"
+        end
+        git(directory, "update-ref", "refs/heads/#{branch}", commit, *at)
+      end
+
+      def register!(paneyard, directory, workspace, base_branch)
+        found = paneyard.call("list_workspaces").fetch("workspaces").find { |each| each["name"] == workspace }
+        if found
+          return if File.expand_path(found["repositoryPath"].to_s) == File.expand_path(directory)
+
+          raise Error, "this machine's Paneyard has a workspace #{workspace} at #{found['repositoryPath']}, not gembani's own #{directory}"
+        end
+        paneyard.call("register_workspace", "path" => directory, "name" => workspace, "defaultBaseBranch" => base_branch)
+      end
+
+      def has?(directory, commit)
+        system("git", "-C", directory, "cat-file", "-e", "#{commit}^{commit}", err: File::NULL)
+      end
+
+      def git(directory, *arguments, ok: [ 0 ])
+        out, err, status = Open3.capture3("git", "-C", directory, *arguments)
+        raise Error, "git #{arguments.first}: #{MachineRole.presence(MachineRole.utf8(err).strip) || MachineRole.utf8(out).strip}" unless ok.include?(status.exitstatus)
+
+        MachineRole.utf8(out)
+      end
+    end
+
+    # The read-only checkouts of other projects' work a job is to build against (Lab's
+    # InputCheckouts, the machine's half): the server names a repository and a commit, never
+    # a path, and its brief says PLACEHOLDER where the machine puts the directory. Each is a
+    # `git clone --shared` of the machine's own clone (which only reads it), with no remote,
+    # so nothing in it can be pushed back, and its files not writable.
+    module InputCheckouts
+      PLACEHOLDER = "{{LAB_INPUTS}}"
+
+      def self.directory_name(repository, commit)
+        "#{repository}-#{commit[0, 12]}"
+      end
+
+      # `commit` of the repository at `source`, checked out at `target`. Left as it is when it
+      # is already there.
+      def self.clone!(source, commit, target)
+        return target if File.directory?(File.join(target, ".git")) && git("-C", target, "rev-parse", "HEAD").strip == commit
+
+        FileUtils.rm_rf(target)
+        FileUtils.mkdir_p(File.dirname(target))
+        git("clone", "--quiet", "--shared", "--no-checkout", source, target)
+        git("-C", target, "checkout", "--quiet", "--detach", commit)
+        git("-C", target, "remote", "remove", "origin")
+        Dir.glob("**/*", File::FNM_DOTMATCH, base: target).each do |path|
+          file = File.join(target, path)
+          File.chmod(File.stat(file).mode & 0o555, file) if !path.start_with?(".git/") && File.file?(file) && !File.symlink?(file)
+        end
+        target
+      rescue Repositories::Error
+        FileUtils.rm_rf(target)
+        raise
+      end
+
+      def self.git(*arguments)
+        output, error, status = Open3.capture3({ "GIT_TERMINAL_PROMPT" => "0" }, "git", *arguments)
+        raise Repositories::Error, "git could not check out another project's work: #{MachineRole.cut(MachineRole.utf8(error).strip, 300)}" unless status.success?
+
+        MachineRole.utf8(output)
+      end
+    end
+
     # Does what the server asks, with this machine's own Paneyard. The set is fixed and each
     # takes plain data: the server can name one of these, and never a command of its own.
     # The names are the server's (MachineCommand#op): none is added or renamed here.
@@ -2875,13 +3322,15 @@ module Gembani
       # conversation is its developer's own, whoever else can see the repository.
       PRIVATE = %w[transcriptTail lastScreen promptPath transcripts].freeze
 
+      # `repositories`: this machine's clones (Repositories); without them it only runs jobs.
       # `bundled`: `paneyard` is gembani's own (`gembani work`), which runs the process
       # backend only and whose workspaces are gembani's own checkouts (`workspaces`, which
       # makes one as a job needs it). `before`: the Paneyard this machine used before that
       # one, if it still answers: its runs are followed (and called off) there to the end,
       # and nothing new is sent to it.
-      def initialize(paneyard: Paneyard.new(timeout: 30), workspaces: nil, bundled: !workspaces.nil?, before: nil)
+      def initialize(paneyard: Paneyard.new(timeout: 30), repositories: nil, workspaces: nil, bundled: !workspaces.nil?, before: nil)
         @paneyard = paneyard
+        @repositories = repositories
         @workspaces = workspaces
         @bundled = bundled
         @before = before
@@ -2895,7 +3344,7 @@ module Gembani
         raise Refused, "this machine does not know how to #{op.to_s.inspect}; it knows #{OPS.join(', ')}" unless OPS.include?(op)
 
         send(op, arguments.to_h)
-      rescue Paneyard::Unreachable, Paneyard::ToolError => error
+      rescue Paneyard::Unreachable, Paneyard::ToolError, Repositories::Error => error
         raise Refused, error.message
       rescue Paneyard::NoAnswer => error
         raise NoAnswer, error.message
@@ -2923,11 +3372,11 @@ module Gembani
 
       def queue_job(arguments)
         key = arguments.fetch("launch").to_s
-        # Other projects' work to build against comes from this machine's own clones.
-        raise Refused, "this machine keeps no clones, so it has none of the other project's work to give the job" if arguments["inputs"]
-
         # With the brief files where this machine's Paneyard takes them.
         queue_arguments = @paneyard.with_brief(arguments.fetch("queue_arguments").to_h, arguments["brief"]).merge("clientKey" => key)
+        if (inputs = arguments["inputs"]) # after the brief, whose instructions name the checkouts too
+          queue_arguments["instructions"] = queue_arguments["instructions"].to_s.gsub(InputCheckouts::PLACEHOLDER, reference_checkouts(inputs.to_h))
+        end
         prepare_workspace(arguments, queue_arguments) if bundled?
         attempt = 0
         begin
@@ -2947,10 +3396,35 @@ module Gembani
         if queue_arguments["backend"] != "process"
           raise Refused, "this machine runs gembani's own Paneyard, which has no herdr: it runs jobs on the process backend only, and this one asks for herdr"
         end
-        raise Refused, "gembani's own Paneyard could not take it: this gembani does not make its workspaces yet" unless @workspaces
+        raise Refused, "gembani's own Paneyard could not take it: GEMBANI_PANEYARD_WORKSPACES does not say where its workspaces go" unless @workspaces
 
         @workspaces.prepare!(@paneyard, repository: arguments["repository"].to_s, workspace: queue_arguments["workspace"].to_s,
           base_branch: queue_arguments["baseBranch"].to_s, base_commit: arguments["base_commit"].to_s)
+      rescue Workspaces::Error => error
+        raise Refused, "gembani's own Paneyard could not take it: #{error.message}"
+      end
+
+      # The read-only checkouts of other projects' work a job is to build against, made from
+      # this machine's own clones under its own directory. The server names a repository and
+      # a commit, never a path. Returns the directory they are in.
+      def reference_checkouts(inputs)
+        raise Refused, "this machine keeps no clones, so it has none of the other project's work to give the job" unless @repositories
+
+        key = inputs["key"].to_s
+        raise Refused, "#{key.inspect} is not a run's key" unless key.match?(/\Arun-\d+\z/)
+
+        directory = @repositories.inputs_directory(key)
+        Array(inputs["checkouts"]).each do |checkout|
+          name, commit, workspace = checkout.to_h.values_at("repository", "commit", "workspace")
+          unless name.to_s.match?(Repositories::NAME) && commit.to_s.match?(Repositories::COMMIT)
+            raise Refused, "#{name.inspect} at #{commit.inspect} is not a repository and a commit"
+          end
+          unless @repositories.bring(name, commit, workspace_path: workspace_path(workspace))
+            raise Refused, "#{commit[0, 12]} is not on origin, nor on a branch of #{name}'s repository on this machine"
+          end
+          InputCheckouts.clone!(@repositories.path(name), commit, File.join(directory, InputCheckouts.directory_name(name, commit)))
+        end
+        directory
       end
 
       def paneyard_of(via)
@@ -2978,8 +3452,8 @@ module Gembani
         end
       end
 
-      # The operations that work in this machine's own clones, refused in the words of a
-      # machine that keeps none: nothing happened, and the server says why.
+      # Checks are not here yet: refused in the words of a machine that runs none (nothing
+      # happened, and the server says why).
       def run_check(_arguments)
         raise Refused, "this machine keeps no clones, so it runs no checks"
       end
@@ -2988,12 +3462,38 @@ module Gembani
         raise Refused, "this machine runs no checks"
       end
 
-      def push_branch(_arguments)
-        raise Refused, "this machine keeps no clones, so it pushes nothing"
+      # Pushes a run's own PR branch to origin from this machine's clone, with this machine's
+      # credentials. Only a lab/pr-* branch, never forced, and never commits that are only on
+      # this machine's local base branch.
+      def push_branch(arguments)
+        raise Refused, "this machine keeps no clones, so it pushes nothing" unless @repositories
+
+        repository, base, branch, commit = arguments.values_at("repository", "base_branch", "branch", "commit").map(&:to_s)
+        { "pushed" => @repositories.push!(repository, branch: branch, commit: commit, base_branch: base, workspace_path: workspace_path(arguments["workspace"])) }
       end
 
-      def add_to_branch(_arguments)
-        raise Refused, "this machine keeps no clones, so it changes no branch"
+      # Brings a change into a run's own PR branch, in this machine's clone, and pushes it. A
+      # conflict is an answer, not a failure.
+      def add_to_branch(arguments)
+        raise Refused, "this machine keeps no clones, so it changes no branch" unless @repositories
+
+        repository, base, branch, commit, start, label = arguments.values_at("repository", "base_branch", "branch", "commit", "start", "label").map(&:to_s)
+        @repositories.add!(repository, branch: branch, commit: commit, start: start, base_branch: base, label: label,
+                                       workspace_path: workspace_path(arguments["workspace"]))
+      end
+
+      # Where Paneyard has the workspace's repository on this machine, or nil; with gembani's
+      # own Paneyard, also where the one before it has it.
+      def workspace_path(workspace)
+        found = [ @paneyard, (@before if bundled?) ].compact.map { |paneyard| repository_path(paneyard, workspace) }.compact.uniq
+        found.size > 1 ? found : found.first
+      end
+
+      def repository_path(paneyard, workspace)
+        found = paneyard.call("list_workspaces").fetch("workspaces").find { |each| each["name"] == workspace }
+        found && found["repositoryPath"]
+      rescue Paneyard::Error, KeyError
+        nil
       end
     end
 
@@ -3285,8 +3785,13 @@ module Gembani
       if bundled
         out.puts "machine: jobs go to gembani's own Paneyard #{bundled[0, 12]} (process backend)#{"; runs queued before it are followed in #{before_url}" if before}"
       end
-      worker = Worker.new(paneyard: Paneyard.new(url: paneyard_url, timeout: 30), bundled: !bundled.nil?, before: before)
-      Agent.new(server: ServerClient.new(url: settings.url, token: settings.token), state: state, worker: worker,
+      repositories = Repositories.new(root: File.expand_path(Gembani.env("REPOS") || Repositories::DIRECTORY), state: state,
+                                      local_commands: File.expand_path(Gembani.env("COMMANDS") || Repositories::LOCAL_COMMANDS))
+      workspaces_root = presence(ENV["GEMBANI_PANEYARD_WORKSPACES"])
+      workspaces = (Workspaces.new(root: File.expand_path(workspaces_root), repositories: repositories) if bundled && workspaces_root)
+      worker = Worker.new(paneyard: Paneyard.new(url: paneyard_url, timeout: 30), repositories: repositories, workspaces: workspaces,
+                          bundled: !bundled.nil?, before: before)
+      Agent.new(server: ServerClient.new(url: settings.url, token: settings.token), state: state, worker: worker, repositories: repositories,
                 capabilities: -> { Capabilities.discover(paneyard: Paneyard.new(url: paneyard_url, timeout: 5), bundled: bundled) },
                 disk: -> { Disk.measure(state_file) }, log: ->(line) { out.puts line }).run
     end
@@ -3761,7 +4266,7 @@ module Gembani
     end
 
     # bin/machine, from a checkout of Lab: what `work` runs until this file's own agent (MachineRole,
-    # `gembani machine`) does all it does; it has no clones or checks yet.
+    # `gembani machine`) does all it does; it runs no checks yet.
     def machine_role
       File.expand_path("machine", Gembani.env("LAB") ? File.join(Gembani.env("LAB"), "bin") : __dir__)
     end
