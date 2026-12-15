@@ -110,7 +110,7 @@ class FactoryClientTest < ClientTest
     # Told to use a Paneyard of its own, and with none here: that is missing.
     said = client("work", success: false, "GEMBANI_PANEYARD" => "own")
     assert_match "- Paneyard: this machine is set to use its own (GEMBANI_PANEYARD=own), and none was found here", said
-    assert_match "`gembani work --bundled` uses gembani's own", said
+    assert_match "`gembani work --bundled` goes back to gembani's own", said
   end
 
   test "work --install writes a systemd user unit that restarts the agent and holds no secret, starts it, and --uninstall removes it" do

@@ -76,10 +76,12 @@ the Factory server's repository, which is private (`GEMBANI_LAB=/path/to/lab`).
 - **As a service** (2.3). `gembani work --install` writes a systemd user unit (Linux) or a launchd agent (macOS)
   that starts `work` at login and again 5 seconds after it ends, whatever the reason (a crash, a full disk).
   The unit holds no token: it is read from `machine.env` as `work` starts. `--uninstall` removes it.
-- **Its own Paneyard** (2.4). `gembani work --bundled` (kept as `GEMBANI_PANEYARD=bundled`) installs a pinned
+- **Its own Paneyard** (2.4). `gembani work` runs it by default, on every machine, including one that has a Paneyard of its own
+  (`--bundled` is still accepted and keeps the choice as `GEMBANI_PANEYARD=bundled`). It installs a pinned
   Paneyard (`PANEYARD_COMMIT`, from `nicholasjstock/paneyard`) under `~/.local/share/gembani/paneyard`, runs it
   with state, port and job slots of its own and no herdr, beside the machine agent, and starts each again when
-  it ends. It is separate from the operator's own Paneyard, which is never read or changed. `status` says which
+  it ends. It is separate from the operator's own Paneyard, which is never read or changed: jobs already queued or running there are followed to the end, and new ones go to
+  gembani's. `gembani work --own-paneyard` (kept as `GEMBANI_PANEYARD=own`) uses the machine's own instead. `status` says which
   version runs and whether it answers; `update` moves gembani and its Paneyard together.
 - **The skill** (2.5). The server serves a skill at `/client/skills/gembani`: how an agent works with Factory.
   `setup` and `skill` install it for Claude Code, and for Codex where Codex is; `update` refreshes it. A copy

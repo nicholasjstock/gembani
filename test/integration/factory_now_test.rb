@@ -92,7 +92,7 @@ class FactoryNowTest < ClientTest
     system(*git, "-C", checkout, "worktree", "add", "--quiet", "--detach", @worktree, exception: true)
     system(*git, "-C", checkout, "worktree", "add", "--quiet", "--detach", "#{@worktree}-left-behind", exception: true)
     @paneyard = FakePaneyard.new(checkout, @worktree)
-    @env = { "PANEYARD_URL" => @paneyard.url }
+    @env = { "PANEYARD_URL" => @paneyard.url, "GEMBANI_PANEYARD" => "own" }
     closed = TCPServer.new("127.0.0.1", 0)
     @nowhere = "http://127.0.0.1:#{closed.addr[1]}"
     closed.close

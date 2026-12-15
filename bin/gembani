@@ -45,7 +45,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.6"
+  VERSION = "2.7"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -89,8 +89,8 @@ module Gembani
                                    time) and the machine agent beside it, and keeps both running
       #{PROGRAM} work --install       run `work` as a login service (systemd on Linux, launchd on macOS)
                                    that starts it again whenever it ends; --uninstall removes it
-      #{PROGRAM} work --bundled       use #{PROGRAM}'s own Paneyard from now on, on a machine that has one of
-                                   its own (--own-paneyard: that one again)
+      #{PROGRAM} work --bundled       use #{PROGRAM}'s own Paneyard (the default, kept as the choice;
+                                   --own-paneyard: this machine's own Paneyard instead)
       #{PROGRAM} doctor               the same as status
       #{PROGRAM} version              print the version
 
@@ -2834,7 +2834,7 @@ module Gembani
     def needed_for_work
       missing = []
       if paneyard_mode == "own"
-        missing << "Paneyard: this machine is set to use its own (GEMBANI_PANEYARD=own), and none was found here (no PANEYARD_URL, no #{PANEYARD_FILE}); `#{PROGRAM} work --bundled` uses #{PROGRAM}'s own" unless paneyard_url
+        missing << "Paneyard: this machine is set to use its own (GEMBANI_PANEYARD=own), and none was found here (no PANEYARD_URL, no #{PANEYARD_FILE}); `#{PROGRAM} work --bundled` goes back to #{PROGRAM}'s own, the default" unless paneyard_url
       else
         %w[git curl tar].each { |tool| missing << "#{tool}: installing #{PROGRAM}'s own Paneyard needs it" unless on_path?(tool) }
       end
@@ -2844,21 +2844,19 @@ module Gembani
 
     # Which Paneyard `work` sends jobs to: "bundled" (gembani's own, OwnPaneyard) or "own" (one
     # this machine has: PANEYARD_URL or the herdr plugin's). Chosen with `work --bundled` or
-    # `--own-paneyard` (kept in the machine's file as GEMBANI_PANEYARD); unchosen, a machine
-    # that has a Paneyard of its own keeps it, and any other gets gembani's own.
+    # `--own-paneyard` (kept in the machine's file as GEMBANI_PANEYARD); unchosen, every machine,
+    # one with a Paneyard of its own too, gets gembani's own.
     def paneyard_mode
       chosen = Gembani.env("PANEYARD") || @settings.read["GEMBANI_PANEYARD"]
-      return chosen if %w[bundled own].include?(chosen)
-
-      paneyard_url ? "own" : "bundled"
+      %w[bundled own].include?(chosen) ? chosen : "bundled"
     end
 
     def paneyard_status
       own = OwnPaneyard.new
       if paneyard_mode == "own"
         url = paneyard_url
-        return [ "Paneyard: this machine's own#{" at #{url}" if url}, not #{PROGRAM}'s: #{url && own.answers?(url) ? 'it answers' : 'it does not answer'}. " \
-          "`#{PROGRAM} work --bundled` moves new jobs to #{PROGRAM}'s own (README: run jobs on a machine)." ]
+        return [ "Paneyard: this machine's own#{" at #{url}" if url}, chosen with `#{PROGRAM} work --own-paneyard` (not #{PROGRAM}'s): #{url && own.answers?(url) ? 'it answers' : 'it does not answer'}. " \
+          "`#{PROGRAM} work --bundled` goes back to #{PROGRAM}'s own, the default (README: run jobs on a machine)." ]
       end
 
       lines = [ "Paneyard: #{PROGRAM}'s own, version #{own.short} (#{PANEYARD_REPOSITORY}): #{own.installed? ? "installed in #{own.checkout}" : "not installed yet (`#{PROGRAM} work` installs it)"}." ]
