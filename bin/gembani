@@ -34,6 +34,8 @@ require "fileutils"
 require "rbconfig"
 require "socket"
 require "time"
+require "securerandom"
+require "digest"
 
 module Gembani
   # What it is called: said here only.
@@ -42,20 +44,28 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.2"
+  VERSION = "2.5"
+  # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
+  # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
+  PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
+  PANEYARD_COMMIT = "c7c99b9af6a5844f2a7f13f971d3ce835cbca39b"
 
   USAGE = <<~TEXT
     #{PROGRAM} #{VERSION}: use Factory from this machine.
 
-      #{PROGRAM} setup [server-url]   sign this machine in (as login), fetch the projects' source and
-                                   connect Claude Code to Factory
+      #{PROGRAM} setup [server-url]   sign this machine in (as login), fetch the projects' source,
+                                   connect Claude Code to Factory and install the #{PROGRAM} skill
       #{PROGRAM} login [server-url]   sign this machine in: it shows a code, you approve it on the server
                                    signed in with GitHub, and this machine keeps its own token
                                    (--name NAME, --no-browser)
       #{PROGRAM} logout               forget this machine's token here and revoke it on the server
       #{PROGRAM} status               the version, whether an update is available, what this machine
                                    is connected to, what it can do and the source it has
-      #{PROGRAM} update               replace this program with the server's current version
+      #{PROGRAM} update               replace this program with the server's current version, and refresh
+                                   the #{PROGRAM} skill
+      #{PROGRAM} skill                install or refresh the #{PROGRAM} skill (how an agent works with Factory)
+                                   for Claude Code (~/.claude/skills) and Codex ($CODEX_HOME/skills); a copy
+                                   you changed is left as it is
       #{PROGRAM} sync                 bring this machine's copy of each project's source up to date now
                                    (--watch: keep doing so, for a machine with no session open)
       #{PROGRAM} mcp                  the local MCP server an agent session is connected to (stdin/stdout)
@@ -67,8 +77,14 @@ module Gembani
       #{PROGRAM} preview list         what is being previewed here, and whether its head has moved since
       #{PROGRAM} preview stop [id|all]  stop one: everything it started, and its copy of the project
       #{PROGRAM} preview log <id>     the end of its log (--lines N)
-      #{PROGRAM} work                 also run jobs on this machine (optional: it needs Paneyard here;
-                                   using Factory from Claude does not)
+      #{PROGRAM} work                 also run jobs on this machine (optional; using Factory from Claude
+                                   does not need it): starts #{PROGRAM}'s own Paneyard (installed the first
+                                   time) and the machine agent beside it, and keeps both running
+      #{PROGRAM} work --install       run `work` as a login service (systemd on Linux, launchd on macOS)
+                                   that starts it again whenever it ends; --uninstall removes it
+      #{PROGRAM} work --bundled       use #{PROGRAM}'s own Paneyard from now on, on a machine that has one of
+                                   its own (--own-paneyard: that one again)
+      #{PROGRAM} doctor               the same as status
       #{PROGRAM} version              print the version
 
     #{OLD_NAMES.join(' and ')} are its old names: they still run it, for one version.
@@ -153,6 +169,11 @@ module Gembani
         saved[name] = value if name.to_s.match?(/\A[A-Z_]+\z/) && !value.empty?
       end
       saved
+    end
+
+    # One setting kept in the file (GEMBANI_PANEYARD), with whatever else it holds.
+    def set(name, value)
+      save(read.merge(name => value))
     end
 
     # Keeps whatever else the file holds; readable by its owner only.
@@ -824,6 +845,659 @@ module Gembani
     end
   end
 
+  # gembani's own Paneyard: the job queue `work` runs beside the machine agent, so a machine
+  # that runs Factory's jobs needs nothing else installed (no herdr, no plugin). It is a
+  # pinned commit of PANEYARD_REPOSITORY, the version this gembani works with: a checkout
+  # under ~/.local/share/gembani/paneyard/versions/<commit> (GEMBANI_PANEYARD_HOME) with its
+  # runtime (Ruby and its production gems) from the matching runtime-<sha> release, put
+  # there by the checkout's own script/install_plugin_runtime, as herdr's [[build]] does
+  # for the plugin. `update` moves gembani and this pin together.
+  #
+  # Everything it keeps is its own: its state (databases, logs, the secret, its port) under
+  # ~/.local/state/gembani/paneyard (GEMBANI_PANEYARD_STATE), its port (kept from start to
+  # start: a running session's tools are reached there), its job slots
+  # (GEMBANI_PANEYARD_SLOTS, default SLOTS), and the process backend only: it is pointed at
+  # a herdr socket that does not exist, so it never reaches the operator's herdr, and its
+  # default backend is set to process. It never reads or touches the herdr plugin's
+  # Paneyard, its state or its settings. Its workspaces are gembani's own checkouts, under
+  # <home>/workspaces, made by the machine agent as jobs need them (Lab's
+  # MachineRole::Workspaces).
+  class OwnPaneyard
+    SLOTS = 2
+    START_SECONDS = 120
+    STOP_SECONDS = 15
+    MARKER = ".paneyard/gembani-installed"
+    # Never passed on from whoever started gembani: another bundle, app, Paneyard or herdr's own settings.
+    DROPPED = %w[RUBYOPT RUBYLIB GEM_HOME GEM_PATH RAILS_ENV RACK_ENV PORT PIDFILE BINDING SECRET_KEY_BASE RAILS_MASTER_KEY DATABASE_URL].freeze
+    DROPPED_PREFIXES = %w[BUNDLE_ BUNDLER_ PANEYARD_ HERDR_].freeze
+
+    attr_reader :commit, :home, :state
+
+    def initialize(commit: PANEYARD_COMMIT, env: ENV)
+      @commit = commit
+      @env = env
+      home_directory = present(env["HOME"]) || Dir.home
+      @home = File.expand_path(Gembani.env("PANEYARD_HOME") || File.join(home_directory, ".local", "share", "gembani", "paneyard"))
+      @state = File.expand_path(Gembani.env("PANEYARD_STATE") || File.join(present(env["XDG_STATE_HOME"]) || File.join(home_directory, ".local", "state"), "gembani", "paneyard"))
+      @origin = Gembani.env("PANEYARD_ORIGIN") || "https://github.com/#{PANEYARD_REPOSITORY}.git"
+    end
+
+    def short
+      commit[0, 12]
+    end
+
+    def checkout(at = commit)
+      File.join(home, "versions", at)
+    end
+
+    def ruby
+      File.join(checkout, ".paneyard", "runtime", "bin", "ruby")
+    end
+
+    def workspaces
+      File.join(home, "workspaces")
+    end
+
+    def log_file
+      File.join(state, "log", "paneyard.log")
+    end
+
+    def running_file
+      File.join(state, "running.json")
+    end
+
+    def installed?(at = commit)
+      marker = File.join(checkout(at), MARKER)
+      File.file?(marker) && File.read(marker).strip == at
+    end
+
+    # Versions installed here besides the pinned one (an earlier pin, until removed by hand).
+    def others
+      Dir.glob(File.join(home, "versions", "*")).map { |path| File.basename(path) }.select { |at| at != commit && installed?(at) }.sort
+    end
+
+    # Installs the pinned commit when it is missing, saying what it does. A failed install
+    # leaves nothing that counts as installed, and is tried again next time. The runtime is
+    # put in the checkout where it stays (it is not moved after), so the marker file says
+    # it is whole.
+    def install!(say)
+      return false if installed?
+
+      FileUtils.mkdir_p(File.join(home, "versions"))
+      File.open(File.join(home, "install.lock"), File::RDWR | File::CREAT, 0o600) do |lock|
+        lock.flock(File::LOCK_EX)
+        return false if installed?
+
+        target = checkout
+        FileUtils.rm_rf(target)
+        say.call("Installing Paneyard #{short} (#{PANEYARD_REPOSITORY}) in #{target}: its code, then its runtime from the release that matches it.")
+        begin
+          run!("git", "init", "--quiet", target)
+          run!("git", "-C", target, "fetch", "--quiet", "--depth", "1", @origin, commit)
+          run!("git", "-C", target, "-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", "FETCH_HEAD")
+          at, = Open3.capture2("git", "-C", target, "rev-parse", "HEAD")
+          raise Problem, "#{@origin} gave #{at.strip} for #{commit}" unless at.strip == commit
+
+          run!("sh", File.join(target, "script", "install_plugin_runtime"), chdir: target, env: clean_env)
+          raise Problem, "its runtime has no #{ruby}" unless File.executable?(ruby)
+        rescue Problem
+          FileUtils.rm_rf(target)
+          raise
+        end
+        File.write(File.join(target, MARKER), "#{commit}\n")
+      end
+      say.call("Paneyard #{short} is installed.")
+      true
+    end
+
+    # The port it keeps: chosen once (GEMBANI_PANEYARD_PORT, else a free one) and kept,
+    # unless something else has taken it since.
+    def port(say = ->(_) {})
+      kept = File.file?(port_file) ? File.read(port_file).to_i : nil
+      chosen = kept if kept && kept.positive? && free?(kept)
+      wanted = Gembani.env("PANEYARD_PORT").to_i
+      chosen ||= wanted if wanted.positive? && free?(wanted)
+      chosen ||= free_port
+      say.call("Port #{kept} is taken by something else: gembani's Paneyard moves to #{chosen} (a session started on #{kept} loses Paneyard's tools).") if kept && kept.positive? && kept != chosen
+      FileUtils.mkdir_p(state)
+      File.write(port_file, "#{chosen}\n")
+      chosen
+    end
+
+    def url(at = nil)
+      at ||= File.file?(port_file) ? File.read(port_file).to_i : nil
+      at && at.positive? ? "http://127.0.0.1:#{at}" : nil
+    end
+
+    # What it last started: { "commit", "pid", "port", "url", "started_at" }, or nil.
+    def running
+      JSON.parse(File.read(running_file))
+    rescue SystemCallError, JSON::ParserError
+      nil
+    end
+
+    # Starts bin/production of the pinned checkout in a process group of its own, with every
+    # piece of its state here, and waits until it answers. Returns its pid.
+    def start!(say)
+      stop_left_over(say)
+      chosen = port(say)
+      FileUtils.mkdir_p([ File.join(state, "storage"), File.join(state, "run_sessions"), File.dirname(log_file) ])
+      log = File.open(log_file, "a")
+      log.puts("--- #{Time.now.utc.iso8601} #{PROGRAM} #{VERSION}: starting Paneyard #{short} on port #{chosen}")
+      log.flush
+      pid = Process.spawn(environment(chosen), ruby, File.join(checkout, "bin", "production"), chdir: checkout, pgroup: true, unsetenv_others: true,
+        in: File::NULL, out: log, err: log)
+      log.close
+      File.write(pid_file, "#{pid}\n")
+      seconds = (Gembani.env("PANEYARD_START_SECONDS") || START_SECONDS).to_f
+      deadline = Time.now + seconds
+      until answers?(url(chosen))
+        if Process.waitpid(pid, Process::WNOHANG)
+          FileUtils.rm_f(pid_file)
+          raise Problem, "Paneyard #{short} ended as it started (#{$?.exitstatus ? "exit #{$?.exitstatus}" : 'killed'}); its log: #{log_file}"
+        end
+        if Time.now > deadline
+          stop_group(pid)
+          raise Problem, "Paneyard #{short} did not answer at #{url(chosen)} within #{seconds.round} seconds; its log: #{log_file}"
+        end
+        sleep 0.2
+      end
+      File.write(File.join(state, "url"), "#{url(chosen)}\n")
+      File.write(running_file, JSON.generate("commit" => commit, "pid" => pid, "port" => chosen, "url" => url(chosen), "started_at" => Time.now.utc.iso8601))
+      said = process_backend(url(chosen))
+      say.call("Paneyard #{short} answers at #{url(chosen)} (#{slots} job slots, process backend#{"; #{said}" if said}); its log: #{log_file}")
+      pid
+    end
+
+    # Ends it and what it runs (Puma, its jobs process), never the agent sessions it
+    # started: each has a process group of its own and goes on, as after Paneyard's own restart.
+    def stop_group(pid)
+      signal(pid, "TERM")
+      deadline = Time.now + STOP_SECONDS
+      sleep 0.1 until gone?(pid) || Time.now > deadline
+      signal(pid, "KILL") unless gone?(pid)
+      gone?(pid)
+      FileUtils.rm_f(pid_file)
+    end
+
+    def answers?(address = url, wait = 2)
+      return false unless address
+
+      uri = URI("#{address}/up")
+      Net::HTTP.start(uri.host, uri.port, open_timeout: wait, read_timeout: wait) { |http| http.get(uri.request_uri).is_a?(Net::HTTPSuccess) }
+    rescue StandardError
+      false
+    end
+
+    def slots
+      wanted = Gembani.env("PANEYARD_SLOTS").to_i
+      wanted.positive? ? wanted : SLOTS
+    end
+
+    # The whole environment it runs with: this one's, less what it must not inherit, then its own.
+    def environment(chosen)
+      clean_env.merge(
+        "RAILS_ENV" => "production",
+        "PORT" => chosen.to_s,
+        "BINDING" => "127.0.0.1",
+        "PANEYARD_RAILS_URL" => url(chosen),
+        "PANEYARD_STORAGE_DIR" => File.join(state, "storage"),
+        "PANEYARD_RUNTIME_DIR" => File.join(state, "run_sessions"),
+        "PANEYARD_MAX_CONCURRENT_RUNS" => slots.to_s,
+        "PIDFILE" => File.join(state, "puma.pid"),
+        # No herdr: a socket that is never there, so its sessions are processes and it never reaches the operator's herdr.
+        "HERDR_SOCKET_PATH" => File.join(state, "no-herdr.sock"),
+        "SECRET_KEY_BASE" => secret,
+        "PATH" => [ File.dirname(ruby), @env["PATH"] ].compact.join(File::PATH_SEPARATOR)
+      )
+    end
+
+    private
+
+    def port_file
+      File.join(state, "port")
+    end
+
+    def pid_file
+      File.join(state, "paneyard.pid")
+    end
+
+    def clean_env
+      @env.to_h.reject { |key, _| DROPPED.include?(key) || DROPPED_PREFIXES.any? { |prefix| key.start_with?(prefix) } }
+    end
+
+    def secret
+      file = File.join(state, "secret_key_base")
+      kept = File.file?(file) ? File.read(file).strip : ""
+      return kept unless kept.empty?
+
+      FileUtils.mkdir_p(state)
+      made = SecureRandom.hex(64)
+      File.open(file, File::WRONLY | File::CREAT | File::TRUNC, 0o600) { |out| out.puts(made) }
+      made
+    end
+
+    # A Paneyard left running by a gembani that ended without stopping it (killed) is stopped first.
+    def stop_left_over(say)
+      pid = File.file?(pid_file) ? File.read(pid_file).to_i : 0
+      return unless pid.positive? && group_alive?(pid)
+
+      say.call("Stopping the Paneyard a previous `#{PROGRAM} work` left running (process group #{pid}).")
+      stop_group(pid)
+    end
+
+    # Jobs that name no backend get the process backend. Says so when it could not be set.
+    def process_backend(address)
+      uri = URI("#{address}/mcp/admin")
+      body = JSON.generate("jsonrpc" => "2.0", "id" => 1, "method" => "tools/call",
+        "params" => { "name" => "update_settings", "arguments" => { "defaultBackend" => "process" } })
+      answer = Net::HTTP.start(uri.host, uri.port, open_timeout: 3, read_timeout: 15) do |http|
+        http.post(uri.request_uri, body, "Content-Type" => "application/json", "Accept" => "application/json, text/event-stream")
+      end
+      text = answer.body.to_s
+      text = text.lines.find { |line| line.start_with?("data:") }.to_s.sub("data:", "") if text.start_with?("event:", "data:")
+      parsed = JSON.parse(text)
+      parsed["error"] || parsed.dig("result", "isError") ? "its default backend could not be set to process" : nil
+    rescue StandardError => error
+      "its default backend could not be set to process (#{error.class})"
+    end
+
+    def run!(*command, chdir: nil, env: {})
+      options = chdir ? { chdir: chdir } : {}
+      options[:unsetenv_others] = true unless env.empty? # the environment given, whole
+      said, status = Open3.capture2e(env, *command, **options)
+      raise Problem, "installing Paneyard #{short} failed at `#{command.first(3).join(' ')}`: #{said.strip.lines.last(3).join.strip}" unless status.success?
+    rescue SystemCallError => error
+      raise Problem, "installing Paneyard #{short} needs #{command.first}: #{error.message}"
+    end
+
+    def signal(pid, name)
+      Process.kill(name, -pid)
+    rescue Errno::ESRCH, Errno::EPERM
+      nil
+    end
+
+    def group_alive?(pid)
+      Process.kill(0, -pid)
+      true
+    rescue Errno::ESRCH
+      false
+    rescue Errno::EPERM
+      true
+    end
+
+    # Reaps it when it is this process's child, then asks whether anything of its group is left.
+    def gone?(pid)
+      begin
+        Process.waitpid(pid, Process::WNOHANG)
+      rescue Errno::ECHILD
+        nil
+      end
+      !group_alive?(pid)
+    end
+
+    def free?(chosen)
+      TCPServer.new("127.0.0.1", chosen).close
+      true
+    rescue SystemCallError
+      false
+    end
+
+    def free_port
+      server = TCPServer.new("127.0.0.1", 0)
+      server.addr[1]
+    ensure
+      server&.close
+    end
+
+    def present(value)
+      value.nil? || value.strip.empty? ? nil : value
+    end
+  end
+
+  # `work` with gembani's own Paneyard: installs the pinned one when missing, starts it,
+  # then the machine agent (Lab's bin/machine) pointed at it, and starts again whichever of
+  # the two ends, waiting longer each time it ends soon after starting (BACKOFF; back to the
+  # first once it stayed up STAYED_UP seconds). TERM or INT stops both, the agent first;
+  # the agent sessions Paneyard started go on. The service (`work --install`) starts it
+  # again if it ends itself.
+  class Supervisor
+    BACKOFF = [ 2, 5, 15, 30, 60 ].freeze
+    STAYED_UP = 300
+
+    def initialize(paneyard:, machine:, environment:, before: nil, out: $stdout, backoff: BACKOFF)
+      @paneyard = paneyard
+      @machine = machine
+      @environment = environment
+      @before = before
+      @out = out
+      @backoff = backoff
+      @children = {}
+      @failures = Hash.new(0)
+      @started = {}
+      @again_at = {}
+    end
+
+    def run
+      @stopping = false
+      %w[TERM INT].each { |name| trap(name) { @stopping = true } }
+      @paneyard.install!(method(:say))
+      start(:paneyard)
+      start(:machine) if @children[:paneyard] # the agent starts once its Paneyard answers
+      until @stopping
+        sleep 0.2
+        %i[paneyard machine].each { |which| check(which) unless @stopping }
+      end
+      stop
+    end
+
+    private
+
+    def say(line)
+      @out.puts "#{Time.now.strftime('%H:%M:%S')} #{line}"
+      @out.flush
+    end
+
+    def name_of(which)
+      which == :paneyard ? "Paneyard #{@paneyard.short}" : "The machine agent"
+    end
+
+    def start(which)
+      @started[which] = Time.now
+      @children[which] = which == :paneyard ? @paneyard.start!(method(:say)) : start_machine
+      moved = which == :paneyard && @url && @url != @paneyard.url
+      @url = @paneyard.url if which == :paneyard
+      return unless moved && @children[:machine]
+
+      say("The machine agent is started again, for Paneyard's new address.")
+      Process.kill("TERM", @children[:machine]) # seen ending, and started again pointed at it
+    rescue Errno::ESRCH
+      nil
+    rescue Problem => error
+      say(error.message)
+      later(which)
+    end
+
+    def start_machine
+      env = @environment.merge("PANEYARD_URL" => @paneyard.url, "GEMBANI_PANEYARD_BUNDLED" => @paneyard.commit,
+        "GEMBANI_PANEYARD_WORKSPACES" => @paneyard.workspaces, "GEMBANI_PANEYARD_BEFORE" => @before)
+      Process.spawn(env, *@machine, in: File::NULL)
+    end
+
+    # Not running: started again after a wait that grows while it keeps ending soon.
+    def later(which)
+      @children[which] = nil
+      @failures[which] = 0 if @started[which] && Time.now - @started[which] > STAYED_UP
+      wait = @backoff[[ @failures[which], @backoff.size - 1 ].min]
+      @failures[which] += 1
+      @again_at[which] = Time.now + wait
+      wait
+    end
+
+    def check(which)
+      pid = @children[which]
+      if pid
+        return unless Process.waitpid(pid, Process::WNOHANG)
+
+        status = $?
+        @paneyard.stop_group(pid) if which == :paneyard # what it left running in its group
+        wait = later(which)
+        say("#{name_of(which)} ended (#{status.exitstatus ? "exit #{status.exitstatus}" : "signal #{status.termsig}"}): starting it again in #{wait} seconds.")
+        return
+      end
+      return if which == :machine && !@children[:paneyard]
+      return if @again_at[which] && Time.now < @again_at[which]
+
+      start(which)
+    end
+
+    def stop
+      say("Stopping: the machine agent, then Paneyard #{@paneyard.short} (its agent sessions go on).")
+      if (pid = @children[:machine])
+        begin
+          Process.kill("TERM", pid)
+          Process.wait(pid)
+        rescue Errno::ESRCH, Errno::ECHILD
+          nil
+        end
+      end
+      @paneyard.stop_group(@children[:paneyard]) if @children[:paneyard]
+    end
+  end
+
+  # The gembani skill (skills/gembani/SKILL.md beside this program, served at
+  # /client/skills/gembani): how an agent works with Factory through these tools. `setup`
+  # and `skill` put it where each agent on this machine reads its skills, and `update`
+  # refreshes it. A copy is replaced only when it is still what gembani wrote last (its
+  # digest is kept in RECORD); one somebody changed, or did not get from gembani, is left
+  # as it is and said to be. Nothing here ever removes one.
+  class Skill
+    NAME = PROGRAM
+    RECORD = "~/.local/share/gembani/skills.json"
+
+    def initialize(env: ENV, on_path: ->(_) { false })
+      @env = env
+      @on_path = on_path
+    end
+
+    # [ agent, the skill's directory ] for each agent here; Codex only where it is.
+    def places(claude: true)
+      found = []
+      found << [ "Claude Code", File.join(present(@env["CLAUDE_CONFIG_DIR"]) || File.join(home, ".claude"), "skills", NAME) ] if claude
+      found << [ "Codex", File.join(codex_home, "skills", NAME) ] if codex?
+      found
+    end
+
+    def codex?
+      @on_path.call("codex") || !present(@env["CODEX_HOME"]).nil? || File.directory?(File.join(home, ".codex"))
+    end
+
+    # Puts `text` in each place it may go; a line for each, saying what it did.
+    def install(text, claude: true)
+      record = recorded
+      said = places(claude: claude).map do |agent, directory|
+        file = File.join(directory, "SKILL.md")
+        have = File.file?(file) && !File.symlink?(file) ? File.read(file) : nil
+        if have == text
+          record[file] = digest(text)
+          "The #{NAME} skill for #{agent} is current: #{file}."
+        elsif File.exist?(file) || File.symlink?(file)
+          if have && record[file] == digest(have)
+            write(file, text)
+            record[file] = digest(text)
+            "Updated the #{NAME} skill for #{agent}: #{file}."
+          else
+            "#{file} was changed here, or did not come from #{PROGRAM}: it is left as it is. " \
+              "To take #{PROGRAM}'s, move it away and run `#{PROGRAM} skill`."
+          end
+        else
+          write(file, text)
+          record[file] = digest(text)
+          "Wrote the #{NAME} skill for #{agent}: #{file}."
+        end
+      end
+      save(record)
+      said << "Codex is not on this machine: no skill was written for it." unless codex?
+      said
+    end
+
+    private
+
+    def write(file, text)
+      FileUtils.mkdir_p(File.dirname(file))
+      fresh = "#{file}.#{Process.pid}"
+      File.write(fresh, text)
+      File.rename(fresh, file)
+    ensure
+      FileUtils.rm_f(fresh) if fresh
+    end
+
+    def recorded
+      held = JSON.parse(File.read(record_file))
+      held.is_a?(Hash) ? held : {}
+    rescue SystemCallError, JSON::ParserError
+      {}
+    end
+
+    def save(record)
+      FileUtils.mkdir_p(File.dirname(record_file))
+      File.write(record_file, JSON.pretty_generate(record))
+    end
+
+    def record_file = File.expand_path(RECORD.sub("~", home))
+    def digest(text) = Digest::SHA256.hexdigest(text)
+    def codex_home = present(@env["CODEX_HOME"]) || File.join(home, ".codex")
+    def home = present(@env["HOME"]) || Dir.home
+
+    def present(value)
+      value = value.to_s.strip
+      value.empty? ? nil : value
+    end
+  end
+
+  # `work --install`: a login service that runs `work` and starts it again whenever it
+  # ends (a crash, a full disk, a restart of the machine), as `paneyard service install`
+  # does for Paneyard.
+  #
+  #   Linux  a systemd user unit, ~/.config/systemd/user/gembani-work.service
+  #   macOS  a launchd agent, ~/Library/LaunchAgents/com.gembani.work.plist
+  #
+  # Neither holds a secret: `work` reads where Factory is and the token from the machine's
+  # file (Settings) as it starts. The unit records the PATH it was installed from (a login
+  # manager's own is minimal, and bin/machine needs ruby, git and the agent CLIs) and the
+  # places named in the environment (never URL or TOKEN). A check the machine started runs
+  # in its own process group and must outlive a restart: systemd's KillMode=process,
+  # launchd's AbandonProcessGroup. Reinstall after the PATH or those places change.
+  class Service
+    LABEL = "com.gembani.work"
+    SYSTEMD_NAME = "gembani-work.service"
+    RESTART_SECONDS = 5
+    # Places it passes on when set: paths and Paneyard's address, nothing secret.
+    PASSED = %w[GEMBANI_ENV GEMBANI_LAB GEMBANI_PANEYARD_HOME GEMBANI_PANEYARD_STATE GEMBANI_PANEYARD_SLOTS GEMBANI_PANEYARD_PORT PANEYARD_URL FACTORY_STATE FACTORY_REPOS FACTORY_COMMANDS FACTORY_CHECKS XDG_CONFIG_HOME XDG_STATE_HOME].freeze
+
+    attr_reader :platform
+
+    # `program`: this file; `settings`: the machine's file it reads.
+    def initialize(program:, settings:, env: ENV, platform: RUBY_PLATFORM, ruby: RbConfig.ruby)
+      @program = program
+      @settings = settings
+      @env = env
+      @ruby = ruby
+      @platform = platform.include?("darwin") ? :launchd : :systemd
+    end
+
+    def path
+      if platform == :launchd
+        File.join(home, "Library", "LaunchAgents", "#{LABEL}.plist")
+      else
+        File.join(present(@env["XDG_CONFIG_HOME"]) || File.join(home, ".config"), "systemd", "user", SYSTEMD_NAME)
+      end
+    end
+
+    def log = File.join(home, "Library", "Logs", "gembani-work.log")
+
+    def content = platform == :launchd ? launchd : systemd
+
+    # Loaded and (re)started (on macOS after disable_commands, for a reinstall); then stopped and unloaded.
+    def enable_commands
+      if platform == :launchd
+        [ [ "launchctl", "bootstrap", "gui/#{Process.uid}", path ] ]
+      else
+        [ %w[systemctl --user daemon-reload], [ "systemctl", "--user", "enable", SYSTEMD_NAME ], [ "systemctl", "--user", "restart", SYSTEMD_NAME ] ]
+      end
+    end
+
+    def restart_commands
+      if platform == :launchd
+        [ [ "launchctl", "kickstart", "-k", "gui/#{Process.uid}/#{LABEL}" ] ]
+      else
+        [ [ "systemctl", "--user", "restart", SYSTEMD_NAME ] ]
+      end
+    end
+
+    def disable_commands
+      if platform == :launchd
+        [ [ "launchctl", "bootout", "gui/#{Process.uid}/#{LABEL}" ] ]
+      else
+        [ [ "systemctl", "--user", "disable", "--now", SYSTEMD_NAME ], %w[systemctl --user daemon-reload] ]
+      end
+    end
+
+    # Where to read what it says.
+    def logs = platform == :launchd ? log : "journalctl --user -u #{SYSTEMD_NAME} -f"
+
+    def environment
+      passed = PASSED.to_h { |name| [ name, present(@env[name]) ] }
+      passed["GEMBANI_ENV"] = @settings
+      passed["GEMBANI_LAB"] ||= present(@env["FACTORY_LAB"])
+      { "PATH" => @env["PATH"].to_s }.merge(passed.compact)
+    end
+
+    private
+
+    def systemd
+      <<~UNIT
+        # Written by `#{PROGRAM} work --install`; `#{PROGRAM} work --uninstall` removes it.
+        [Unit]
+        Description=Gembani machine agent (#{PROGRAM} work: runs Factory's jobs and checks on this machine)
+        After=network-online.target
+        StartLimitIntervalSec=0
+
+        [Service]
+        Type=simple
+        #{environment.map { |key, value| "Environment=#{systemd_quote("#{key}=#{value}")}" }.join("\n")}
+        ExecStart=#{systemd_quote(@ruby)} #{systemd_quote(@program)} work
+        Restart=always
+        RestartSec=#{RESTART_SECONDS}
+        KillMode=process
+
+        [Install]
+        WantedBy=default.target
+      UNIT
+    end
+
+    def launchd
+      <<~PLIST
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <!-- Written by #{PROGRAM} work, install; its uninstall removes it. -->
+        <plist version="1.0">
+        <dict>
+          <key>Label</key><string>#{LABEL}</string>
+          <key>ProgramArguments</key>
+          <array>
+            <string>#{xml(@ruby)}</string>
+            <string>#{xml(@program)}</string>
+            <string>work</string>
+          </array>
+          <key>EnvironmentVariables</key>
+          <dict>
+        #{environment.map { |key, value| "    <key>#{xml(key)}</key><string>#{xml(value)}</string>" }.join("\n")}
+          </dict>
+          <key>RunAtLoad</key><true/>
+          <key>KeepAlive</key><true/>
+          <key>ThrottleInterval</key><integer>#{RESTART_SECONDS}</integer>
+          <key>AbandonProcessGroup</key><true/>
+          <key>StandardOutPath</key><string>#{xml(log)}</string>
+          <key>StandardErrorPath</key><string>#{xml(log)}</string>
+        </dict>
+        </plist>
+      PLIST
+    end
+
+    def systemd_quote(value)
+      %("#{value.to_s.gsub('\\', '\\\\\\\\').gsub('"', '\\"').gsub('%', '%%')}")
+    end
+
+    def xml(value) = value.to_s.gsub("&", "&amp;").gsub("<", "&lt;").gsub(">", "&gt;").gsub('"', "&quot;")
+
+    def home = present(@env["HOME"]) || Dir.home
+
+    def present(value)
+      value.nil? || value.strip.empty? ? nil : value
+    end
+  end
+
   # The commands a person types.
   class Cli
     # Where a machine's Paneyard says it is, when PANEYARD_URL does not.
@@ -866,8 +1540,9 @@ module Gembani
       when "login" then login(positional)
       when "logout" then logout
       when "update" then update
+      when "skill" then install_skill
       when "sync" then @arguments.include?("--watch") ? watch : report(true)
-      when "status" then status
+      when "status", "doctor" then status
       when "work" then work
       when "preview" then preview
       when "version", "--version" then @out.puts VERSION
@@ -916,6 +1591,7 @@ module Gembani
       end
       report(true)
       connect_claude unless @arguments.include?("--no-claude")
+      install_skill(claude: !@arguments.include?("--no-claude"))
       @out.puts "This machine can use Factory from Claude now. Running jobs here as well is optional: `#{PROGRAM} work` says what it needs."
     end
 
@@ -987,7 +1663,11 @@ module Gembani
       body = server.file("/client/#{PROGRAM}")
       newer = body[/^\s*VERSION = "([^"]+)"/, 1] or raise Problem, "What the server sent is not #{PROGRAM}."
       had = target == running ? VERSION : File.file?(target) && File.read(target)[/^\s*VERSION = "([^"]+)"/, 1]
-      return @out.puts("#{PROGRAM} #{had} is the server's current version: nothing to update.") if newer == had
+      if newer == had
+        @out.puts "#{PROGRAM} #{had} is the server's current version: nothing to update."
+        skill_follows(target)
+        return paneyard_follows(target, newer, replaced: false)
+      end
 
       fresh = File.join(File.dirname(target), ".#{File.basename(target)}.#{Process.pid}")
       begin
@@ -1002,10 +1682,66 @@ module Gembani
       ensure
         FileUtils.rm_f(fresh)
       end
-      return @out.puts("Updated #{PROGRAM} from #{VERSION} to #{newer} (#{target}).") if target == running
+      if target == running
+        @out.puts "Updated #{PROGRAM} from #{VERSION} to #{newer} (#{target})."
+      else
+        @out.puts "Installed #{PROGRAM} #{newer} as #{target}#{" (it was #{had})" if had}. #{running} is its old name and is left as it is: " \
+          "use `#{PROGRAM}` from now on, and run `#{PROGRAM} setup` to connect Claude Code to it as #{PROGRAM}."
+      end
+      skill_follows(target)
+      paneyard_follows(target, newer, replaced: true)
+    end
 
-      @out.puts "Installed #{PROGRAM} #{newer} as #{target}#{" (it was #{had})" if had}. #{running} is its old name and is left as it is: " \
-        "use `#{PROGRAM}` from now on, and run `#{PROGRAM} setup` to connect Claude Code to it as #{PROGRAM}."
+    # The skill moves with the program: the program now at `target` refreshes it, so a
+    # version that knows the skill does it even when the one updating did not. A failure
+    # is said, and the update stands.
+    def skill_follows(target)
+      said, status = Open3.capture2e(RbConfig.ruby, target, "skill")
+      @out.puts said.strip unless said.strip.empty?
+      @out.puts "The #{Skill::NAME} skill was not refreshed: `#{PROGRAM} skill` tries again." unless status.success?
+    end
+
+    # The skill as the server has it, put where each agent here reads skills (Skill). It
+    # needs only where Factory is; one that cannot be fetched is said, and setup goes on.
+    def install_skill(claude: true)
+      raise Problem, "Where is Factory? Run `#{PROGRAM} setup <server-url>` first." if @settings.url.empty?
+
+      text = begin
+        Server.new(@settings.url).file("/client/skills/#{Skill::NAME}")
+      rescue Problem => error
+        return @out.puts("The #{Skill::NAME} skill could not be fetched (#{error.message}): `#{PROGRAM} skill` tries again.")
+      end
+      skill = Skill.new(on_path: method(:on_path?))
+      skill.install(text, claude: claude).each { |line| @out.puts line }
+      @out.puts "Codex is not connected to Factory's tools by #{PROGRAM}: to use the skill there, `codex mcp add #{PROGRAM} -- #{RbConfig.ruby} #{installed_program} mcp`." if skill.codex? && !codex_connected?
+    end
+
+    def codex_connected?
+      file = File.join(ENV["CODEX_HOME"].to_s.empty? ? File.join(Dir.home, ".codex") : ENV["CODEX_HOME"], "config.toml")
+      File.file?(file) && File.read(file).match?(/^\[mcp_servers\.(#{PROGRAM}|"#{PROGRAM}")\]/)
+    end
+
+    # gembani and its Paneyard move together: on a machine that runs gembani's own Paneyard
+    # (one is installed here), the new program installs the Paneyard it pins, and the
+    # service is started again so both run; one run by hand is told to restart.
+    def paneyard_follows(target, newer, replaced:)
+      own = OwnPaneyard.new
+      return unless paneyard_mode == "bundled" && (own.installed? || own.others.any?)
+
+      said, status = Open3.capture2e(RbConfig.ruby, target, "work", "--prepare")
+      @out.puts said.strip unless said.strip.empty?
+      raise Problem, "#{PROGRAM} #{newer} could not install the Paneyard it works with: `#{PROGRAM} work` tries again as it starts." unless status.success?
+
+      running = own.running
+      return if !replaced && running && running["commit"] == File.read(target)[/^\s*PANEYARD_COMMIT = "(\h+)"/, 1]
+
+      unit = service
+      if File.exist?(unit.path)
+        run_service_commands(unit.restart_commands)
+        @out.puts "Started `#{PROGRAM} work` again (#{unit.path}): it runs #{PROGRAM} #{newer} and its Paneyard now. Agent sessions already running go on."
+      else
+        @out.puts "If `#{PROGRAM} work` is running by hand, stop it and start it again: it then runs #{PROGRAM} #{newer} and its Paneyard."
+      end
     end
 
     def status
@@ -1023,6 +1759,7 @@ module Gembani
       missing = needed_for_work
       @out.puts "This machine can: #{@settings.connected? ? 'use Factory from Claude' : 'nothing yet (not signed in)'}" \
         "#{missing.empty? ? ', and run jobs (`' + PROGRAM + ' work`)' : '. It cannot run jobs: ' + missing.map { |need| need.split(':').first }.join(', ') + ' missing (optional)'}."
+      paneyard_status.each { |line| @out.puts line }
       raise not_connected unless @settings.connected?
 
       report(false)
@@ -1183,15 +1920,73 @@ module Gembani
     # What running jobs here needs and this machine has not got, each said plainly.
     def needed_for_work
       missing = []
-      missing << "Paneyard: the job queue that runs each job as its own agent session; none was found here (no PANEYARD_URL, no #{PANEYARD_FILE})" unless paneyard_url
+      if paneyard_mode == "own"
+        missing << "Paneyard: this machine is set to use its own (GEMBANI_PANEYARD=own), and none was found here (no PANEYARD_URL, no #{PANEYARD_FILE}); `#{PROGRAM} work --bundled` uses #{PROGRAM}'s own" unless paneyard_url
+      else
+        %w[git curl tar].each { |tool| missing << "#{tool}: installing #{PROGRAM}'s own Paneyard needs it" unless on_path?(tool) }
+      end
       missing << "a checkout of Lab: running jobs still starts its bin/machine; set GEMBANI_LAB=/path/to/lab" unless File.file?(machine_role)
       missing
+    end
+
+    # Which Paneyard `work` sends jobs to: "bundled" (gembani's own, OwnPaneyard) or "own" (one
+    # this machine has: PANEYARD_URL or the herdr plugin's). Chosen with `work --bundled` or
+    # `--own-paneyard` (kept in the machine's file as GEMBANI_PANEYARD); unchosen, a machine
+    # that has a Paneyard of its own keeps it, and any other gets gembani's own.
+    def paneyard_mode
+      chosen = Gembani.env("PANEYARD") || @settings.read["GEMBANI_PANEYARD"]
+      return chosen if %w[bundled own].include?(chosen)
+
+      paneyard_url ? "own" : "bundled"
+    end
+
+    def paneyard_status
+      own = OwnPaneyard.new
+      if paneyard_mode == "own"
+        url = paneyard_url
+        return [ "Paneyard: this machine's own#{" at #{url}" if url}, not #{PROGRAM}'s: #{url && own.answers?(url) ? 'it answers' : 'it does not answer'}. " \
+          "`#{PROGRAM} work --bundled` moves new jobs to #{PROGRAM}'s own (README: run jobs on a machine)." ]
+      end
+
+      lines = [ "Paneyard: #{PROGRAM}'s own, version #{own.short} (#{PANEYARD_REPOSITORY}): #{own.installed? ? "installed in #{own.checkout}" : "not installed yet (`#{PROGRAM} work` installs it)"}." ]
+      running = own.running
+      if running
+        answers = own.answers?(running["url"])
+        lines << "  It runs #{running['commit'].to_s[0, 12]} at #{running['url']}, started #{running['started_at']}: #{answers ? 'it answers' : 'it does not answer (is `' + PROGRAM + ' work` running?)'}." \
+          "#{" That is not the version this #{PROGRAM} works with: start `#{PROGRAM} work` again." if running['commit'] != own.commit}"
+      else
+        lines << "  It has not been started here yet: `#{PROGRAM} work` starts it."
+      end
+      lines << "  Its state: #{own.state} (separate from any other Paneyard here); #{own.slots} job slots, process backend."
+      own.others.each { |at| lines << "  Also installed, no longer used: #{own.checkout(at)} (remove it once no job of it runs)." }
+      lines
+    end
+
+    # `work --prepare`: the pinned Paneyard installed, nothing started (what `update` runs with the new program).
+    def prepare_paneyard
+      own = OwnPaneyard.new
+      @out.puts("Paneyard #{own.short} is installed.") unless own.install!(->(line) { @out.puts(line) })
+    end
+
+    # Where a machine moving to gembani's own Paneyard used to queue its jobs, if it still answers:
+    # the agent follows the runs it queued there to the end.
+    def paneyard_before(own)
+      url = paneyard_url
+      url if url && url != own.url
     end
 
     # Running jobs is optional: a machine without what it needs is told so, and that it
     # can still use Factory from Claude, with its work running on another machine.
     def work
       raise not_connected unless @settings.connected?
+      return uninstall_service if @arguments.include?("--uninstall")
+
+      if @arguments.include?("--bundled") || @arguments.include?("--own-paneyard")
+        @settings.set("GEMBANI_PANEYARD", @arguments.include?("--bundled") ? "bundled" : "own")
+        @out.puts(@arguments.include?("--bundled") ? "From now on `#{PROGRAM} work` runs #{PROGRAM}'s own Paneyard and sends new jobs there; jobs already running in this machine's own Paneyard are followed there to the end." :
+          "From now on `#{PROGRAM} work` sends jobs to this machine's own Paneyard#{" (#{paneyard_url})" if paneyard_url}.")
+      end
+      return prepare_paneyard if @arguments.include?("--prepare")
 
       missing = needed_for_work
       unless missing.empty?
@@ -1200,7 +1995,62 @@ module Gembani
         @out.puts "Using Factory from Claude (`#{PROGRAM} setup`, then any Claude Code session) needs none of this: its jobs run on a machine that has them."
         exit 1
       end
-      exec({ "FACTORY_URL" => @settings.url, "FACTORY_TOKEN" => @settings.token }, machine_role)
+      bundled = paneyard_mode == "bundled"
+      if @arguments.include?("--install")
+        prepare_paneyard if bundled # downloaded now, not as the service first starts
+        return install_service
+      end
+
+      environment = { "FACTORY_URL" => @settings.url, "FACTORY_TOKEN" => @settings.token }
+      exec(environment, machine_role) unless bundled
+
+      $stdout.sync = true
+      own = OwnPaneyard.new
+      Supervisor.new(paneyard: own, machine: [ machine_role ], environment: environment, before: paneyard_before(own), out: @out).run
+    end
+
+    def service = Service.new(program: File.realpath(__FILE__), settings: @settings.file)
+
+    # Writes the service and starts it. It reads the token from the machine's file, so one
+    # given only in this shell's environment is refused rather than written into the unit.
+    def install_service
+      saved = @settings.read
+      unless (saved["GEMBANI_URL"] || saved["FACTORY_URL"]) && (saved["GEMBANI_TOKEN"] || saved["FACTORY_TOKEN"])
+        raise Problem, "The service reads where Factory is and this machine's token from #{@settings.file}, which does not hold them: " \
+          "run `#{PROGRAM} setup` (or `#{PROGRAM} login`) first. A token only in the environment is never written into a service."
+      end
+
+      unit = service
+      FileUtils.mkdir_p(File.dirname(unit.path))
+      File.write(unit.path, unit.content)
+      File.chmod(0o644, unit.path)
+      @out.puts "Wrote #{unit.path}: `#{PROGRAM} work` starts at login and again #{Service::RESTART_SECONDS} seconds after it ends."
+      run_service_commands(unit.disable_commands, check: false) if unit.platform == :launchd # one loaded before is replaced
+      run_service_commands(unit.enable_commands)
+      @out.puts "It is running. What it says: #{unit.logs}"
+      @out.puts "Stop a `#{PROGRAM} work` (or bin/machine) you started by hand: two would share this machine's state."
+      return unless unit.platform == :systemd
+
+      @out.puts "To keep it running while nobody is logged in: loginctl enable-linger #{ENV['USER'] || '$USER'}"
+    end
+
+    def uninstall_service
+      unit = service
+      return @out.puts("No #{PROGRAM} work service is installed (#{unit.path}).") unless File.exist?(unit.path)
+
+      run_service_commands(unit.disable_commands, check: false)
+      File.delete(unit.path)
+      @out.puts "Removed #{unit.path}: `#{PROGRAM} work` no longer starts by itself."
+    end
+
+    # `check`: a command that fails stops here and says so (stopping one that is not running fails, and is no matter).
+    def run_service_commands(commands, check: true)
+      commands.each do |command|
+        said, status = Open3.capture2e(*command)
+        raise Problem, "`#{command.join(' ')}` failed: #{said.strip}" if check && !status.success?
+      rescue SystemCallError => error
+        raise Problem, "#{command.first} could not be run (#{error.message}): start the service yourself" if check
+      end
     end
 
     def on_path?(program)

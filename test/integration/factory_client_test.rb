@@ -14,7 +14,7 @@ class FactoryClientTest < ClientTest
     @client = File.join(@sandbox, "bin", "gembani") # an installed copy, not this checkout
     FileUtils.mkdir_p([ File.dirname(@file), File.dirname(@client) ])
     FileUtils.cp(PROGRAM, @client)
-    @client_environment = { "GEMBANI_ENV" => @file, "GEMBANI_SOURCE" => File.join(@home, "source"), "GEMBANI_POLL_SECONDS" => "0.1" }
+    @client_environment = { "GEMBANI_ENV" => @file, "GEMBANI_SOURCE" => File.join(@home, "source"), "GEMBANI_POLL_SECONDS" => "0.1", "CODEX_HOME" => nil }
   end
 
   def teardown
@@ -93,19 +93,88 @@ class FactoryClientTest < ClientTest
     assert_match "gembani #{Gembani::VERSION} is the server's current version: nothing to update", Open3.capture2e(@client_environment, "ruby", old, "update").first
   end
 
-  test "running jobs is optional: without Paneyard or Lab here, work says what is missing and that Claude does not need it" do
+  test "running jobs is optional: without Lab here, work says what is missing and that Claude does not need it; Paneyard comes with it" do
     File.write(@file, "GEMBANI_URL=#{@server.url}\nGEMBANI_TOKEN=fm_unused\n")
     said = client("work", success: false)
     assert_match "This machine does not run jobs: it needs", said
-    assert_match "- Paneyard: the job queue that runs each job as its own agent session; none was found here", said
+    assert_no_match "Paneyard", said, "gembani brings its own (GembaniPaneyardTest)"
     assert_match "- a checkout of Lab", said
     assert_match "Using Factory from Claude (`gembani setup`, then any Claude Code session) needs none of this", said
     assert_no_match(/Error|\.rb:\d+/, said)
 
-    assert_match "This machine can: use Factory from Claude. It cannot run jobs: Paneyard, a checkout of Lab missing (optional).", client("status", success: false)
+    assert_match "This machine can: use Factory from Claude. It cannot run jobs: a checkout of Lab missing (optional).", client("status", success: false)
     said = client("work", success: false, "PANEYARD_URL" => "http://127.0.0.1:9")
     assert_no_match "Paneyard:", said
     assert_match "- a checkout of Lab", said
+
+    # Told to use a Paneyard of its own, and with none here: that is missing.
+    said = client("work", success: false, "GEMBANI_PANEYARD" => "own")
+    assert_match "- Paneyard: this machine is set to use its own (GEMBANI_PANEYARD=own), and none was found here", said
+    assert_match "`gembani work --bundled` uses gembani's own", said
+  end
+
+  test "work --install writes a systemd user unit that restarts the agent and holds no secret, starts it, and --uninstall removes it" do
+    File.write(@file, "FACTORY_URL=#{@server.url}\nFACTORY_TOKEN=fm_secret_never_in_the_unit\n")
+    tools = File.join(@sandbox, "tools")
+    FileUtils.mkdir_p(tools)
+    calls = File.join(@sandbox, "systemctl-calls")
+    File.write(File.join(tools, "systemctl"), "#!/bin/sh\necho \"$*\" >> #{calls}\n", perm: 0o755)
+    lab = File.join(@sandbox, "lab") # a checkout of Lab, as far as work looks: its bin/machine
+    FileUtils.mkdir_p(File.join(lab, "bin"))
+    File.write(File.join(lab, "bin", "machine"), "#!/bin/sh\n", perm: 0o755)
+    environment = { "PATH" => "#{tools}:#{ENV['PATH']}", "PANEYARD_URL" => "http://127.0.0.1:9", "GEMBANI_LAB" => lab, "XDG_CONFIG_HOME" => nil }
+
+    said = client("work", "--install", **environment)
+    unit_path = File.join(@home, ".config/systemd/user/gembani-work.service")
+    assert_match "Wrote #{unit_path}: `gembani work` starts at login and again 5 seconds after it ends.", said
+    assert_match "journalctl --user -u gembani-work.service -f", said
+    unit = File.read(unit_path)
+    assert_match %(ExecStart="#{RbConfig.ruby}" "#{File.realpath(@client)}" work\n), unit
+    assert_match "Restart=always\nRestartSec=5\nKillMode=process\n", unit
+    assert_match "StartLimitIntervalSec=0", unit
+    assert_match %(Environment="GEMBANI_ENV=#{@file}"), unit
+    assert_match %(Environment="GEMBANI_LAB=#{lab}"), unit
+    assert_match(/^Environment="PATH=[^"]*#{Regexp.escape(tools)}:/, unit, "the PATH it was installed from")
+    assert_match "WantedBy=default.target", unit
+    assert_no_match(/fm_secret|TOKEN|GEMBANI_URL|FACTORY_URL/, unit, "where Factory is and the token are read from machine.env as it starts")
+    assert_equal [ "--user daemon-reload", "--user enable gembani-work.service", "--user restart gembani-work.service" ], File.readlines(calls, chomp: true)
+
+    File.delete(calls)
+    assert_match "Removed #{unit_path}", client("work", "--uninstall", **environment)
+    assert_not File.exist?(unit_path)
+    assert_equal [ "--user disable --now gembani-work.service", "--user daemon-reload" ], File.readlines(calls, chomp: true)
+    assert_match "No gembani work service is installed", client("work", "--uninstall", **environment)
+
+    File.write(@file, "FACTORY_URL=#{@server.url}\n")
+    said = client("work", "--install", success: false, **environment, "GEMBANI_TOKEN" => "fm_only_in_the_shell")
+    assert_match "which does not hold them: run `gembani setup` (or `gembani login`) first. A token only in the environment is never written into a service.", said
+    assert_not File.exist?(unit_path)
+  end
+
+  test "on macOS work --install writes a launchd agent that keeps it alive" do
+    script = <<~RUBY
+      require "json"
+      load ARGV[0]
+      service = Gembani::Service.new(program: "/opt/gembani & co/gembani", settings: "/Users/bob/.config/gembani/machine.env",
+        env: { "HOME" => "/Users/bob", "PATH" => "/opt/homebrew/bin:/usr/bin", "GEMBANI_LAB" => "/Users/bob/lab", "GEMBANI_TOKEN" => "fm_x" },
+        platform: "arm64-darwin24", ruby: "/usr/bin/ruby")
+      puts JSON.generate(path: service.path, content: service.content, enable: service.enable_commands, disable: service.disable_commands, logs: service.logs)
+    RUBY
+    out, status = Open3.capture2("ruby", "-e", script, @client)
+    assert status.success?, out
+    service = JSON.parse(out)
+    assert_equal "/Users/bob/Library/LaunchAgents/com.gembani.work.plist", service["path"]
+    plist = service["content"] # no XML library without gems: the plist is read as text
+    assert_match %r{<key>Label</key>\s*<string>com.gembani.work</string>}, plist
+    assert_match %r{<string>/usr/bin/ruby</string>\s*<string>/opt/gembani &amp; co/gembani</string>\s*<string>work</string>}, plist
+    %w[RunAtLoad KeepAlive AbandonProcessGroup].each { |key| assert_match %r{<key>#{key}</key>\s*<true/>}, plist }
+    assert_match %r{<key>ThrottleInterval</key>\s*<integer>5</integer>}, plist
+    assert_match "<string>/Users/bob/Library/Logs/gembani-work.log</string>", plist
+    assert_match %r{<key>GEMBANI_ENV</key>\s*<string>/Users/bob/.config/gembani/machine.env</string>}, plist
+    assert_match %r{<key>GEMBANI_LAB</key>\s*<string>/Users/bob/lab</string>}, plist
+    assert_no_match(/fm_x|TOKEN/, plist)
+    assert_equal [ [ "launchctl", "bootstrap", "gui/#{Process.uid}", service["path"] ] ], service["enable"]
+    assert_equal [ [ "launchctl", "bootout", "gui/#{Process.uid}/com.gembani.work" ] ], service["disable"]
   end
 
   private
