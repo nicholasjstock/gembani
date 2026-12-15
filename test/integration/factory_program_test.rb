@@ -18,7 +18,7 @@ class FactoryProgramTest < ClientTest
     @source = File.join(@sandbox, "source")
     @home = File.join(@sandbox, "home") # never the real one: the program moves what an older version kept there
     FileUtils.mkdir_p(@home)
-    @client_env = { "HOME" => @home, "GEMBANI_ENV" => @file, "GEMBANI_SOURCE" => @source, "CLAUDE_CONFIG_DIR" => nil, "PATH" => ENV["PATH"] }
+    @client_env = { "HOME" => @home, "GEMBANI_ENV" => @file, "GEMBANI_SOURCE" => @source, "CLAUDE_CONFIG_DIR" => nil, "CODEX_HOME" => nil, "PATH" => ENV["PATH"] }
     %w[URL TOKEN ENV SOURCE PREVIEWS FOLLOW_SECONDS].each { |name| @client_env["GEMBANI_#{name}"] ||= nil; @client_env["FACTORY_#{name}"] = nil }
     File.write(@file, "GEMBANI_URL=#{@server.url}\nGEMBANI_TOKEN=fm_good\n")
   end
