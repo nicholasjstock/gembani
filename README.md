@@ -176,6 +176,9 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
 On a machine with [Paneyard](https://github.com/nicholasjstock/paneyard), `gembani status` and `gembani dashboard`
 show what it is doing:
 
+- first, **Needs you**: what waits on you, as Factory lists it (a merge or another ask, a run that stopped or waits
+  for a yes past the event budget, ...) and this machine's jobs whose agent waits for an answer, each with what it
+  waits for, its age where Factory gives one, and its page. The dashboard's tab title starts with their count
 - jobs running: workspace, title, driver and model, for how long, in one line what its agent is doing now (the
   command it runs, the file it edits or reads), and the end of its terminal (folded away on the dashboard)
 - jobs queued and held, each with why: another job first, no free slot, or Factory's execution budget

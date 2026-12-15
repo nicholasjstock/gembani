@@ -1554,7 +1554,7 @@ module Gembani
   end
 
   # What Lab knows about this machine's jobs, read with its MCP `get` tool and the
-  # machine's token: the budget pools and what waits for them, each job's Lab page, and the
+  # machine's token: what waits on the operator, the budget pools and what waits for them, each job's Lab page, and the
   # workflow run and piece it belongs to. Reads only. Lab being away or refusing is a
   # "problem" said beside whatever was read before, never an error.
   class Lab
@@ -1579,6 +1579,7 @@ module Gembani
       @deadline = Time.now + PATIENCE
       begin
         repositories = cached("repositories", 300) { @server.get("/machine/repositories") }
+        needs_you(view)
         budget(view)
         keys.uniq.each { |key| (found = launch(key)) && view["launches"][key] = found }
         held(view)
@@ -1588,6 +1589,24 @@ module Gembani
       end
       view["launches"].each { |key, found| found.merge!(@places[key] || {}) }
       view
+    end
+
+    # What one of lab_overview's waits_on_you waits for, in a few words.
+    def self.waits_for(item)
+      # "repository · why": the why alone, and its first line.
+      why = item["line"].to_s.split(" · ", 2).last.to_s.lines.first.to_s.strip
+      case item["badge"]
+      when "merge" then "merge waits for your yes"
+      when "asks" then "asks for your yes"
+      when "open on GitHub" then "waits to be opened on GitHub"
+      when "after merge" then "after-merge steps wait for you"
+      when "over budget" then "waits for a yes past the event budget"
+      when "PR moved" then "PR moved since it was checked"
+      when "needs you" then "its agent waits for an answer"
+      when "stopped", "stuck" then Doing.cut("#{item['badge']}: #{why.delete_prefix("#{item['badge']}: ")}")
+      when "waiting" then Doing.cut(why)
+      else item["badge"] || Doing.cut(why)
+      end
     end
 
     private
@@ -1602,7 +1621,11 @@ module Gembani
     end
 
     def get(kind, arguments = {})
-      line = JSON.generate("jsonrpc" => "2.0", "id" => 1, "method" => "tools/call", "params" => { "name" => "get", "arguments" => arguments.merge("kind" => kind) })
+      tool("get", arguments.merge("kind" => kind))
+    end
+
+    def tool(name, arguments = {})
+      line = JSON.generate("jsonrpc" => "2.0", "id" => 1, "method" => "tools/call", "params" => { "name" => name, "arguments" => arguments })
       answer = @server.mcp(line, WAIT)
       raise Server::Refused, Server::REFUSED if answer.code.to_i == 401
       raise Server::Unreachable, "Factory answered #{answer.code}." unless answer.code.to_i == 200
@@ -1623,6 +1646,28 @@ module Gembani
       view["blocked"] = Array(found["budget_blocked"])
     rescue Said => error
       view["notes"] << "Lab's budget was not read: #{error.message}"
+    end
+
+    # Lab says what each waits for but not since when: a workflow run's age is from its last
+    # change (get workflow_run); anything else has none. view["needs_you"] is set only when
+    # the list was read, so one that was not is never taken for an empty one.
+    def needs_you(view)
+      found = cached("overview", 15) { tool("lab_overview") }
+      view["needs_you"] = Array(found["waits_on_you"]).map do |item|
+        id = item["run_id"] || item["url"].to_s[%r{/workflows/runs/(\d+)}, 1]&.to_i
+        { "title" => item["title"], "what" => self.class.waits_for(item), "url" => item["url"], "since" => id && changed(id) }
+      end
+    rescue Problem => error
+      view["needs_you_problem"] = error.message
+    end
+
+    # nil when it could not be read: an item without its age is still listed.
+    def changed(run_id)
+      return @cache.dig("run #{run_id}", 1, "last_change_at") if Time.now > @deadline
+
+      cached("run #{run_id}", 30) { get("workflow_run", "run_id" => run_id) }["last_change_at"]
+    rescue Problem
+      nil
     end
 
     # A job that ended is read once; one still going, again after half a minute.
@@ -1791,7 +1836,26 @@ module Gembani
       end
       view["held"] = Array(lab["held"]).reject { |held| (view["running"] + view["queued"]).any? { |job| job["lab_key"] == held["key"] } }
       view["lab"] = lab.select { |key, _| %w[url problem pools notes].include?(key) }
+      needs_you(view, lab)
       view
+    end
+
+    # What waits on the operator: this machine's jobs whose agent waits for an answer, then
+    # Lab's list; and the page's title, which counts them.
+    def self.needs_you(view, lab)
+      read = lab["needs_you"]
+      mine = view["running"].select { |job| job["agent_status"] == "blocked" }.reject do |job|
+        Array(read).any? { |item| item["url"].to_s.include?(job["run_id"]) }
+      end
+      view["needs_you"] = mine.map do |job|
+        { "title" => job["title"], "what" => "its agent waits for an answer", "url" => job.dig("lab", "job_url") || job.dig("lab", "url"), "since" => job["since"] }
+      end + Array(read)
+      unless read
+        why = lab["needs_you_problem"] || lab["problem"]
+        view["needs_you_unread"] = why == "not read yet" ? "Lab is not read yet." : "Lab could not be read: #{Now.plain(why).split.join(' ')}"
+      end
+      count = view["needs_you"].size
+      view["title"] = "#{"(#{count}) " if count.positive?}gembani: this machine"
     end
 
     private
@@ -2019,7 +2083,7 @@ module Gembani
   # The same view, as `status` prints it.
   module NowText
     def self.lines(view, tail: 3)
-      said = []
+      said = needs_you(view)
       paneyard = view["paneyard"]
       said << "Paneyard: #{paneyard['problem']}" if paneyard["problem"]
       if paneyard["url"] && !paneyard["problem"]
@@ -2070,6 +2134,18 @@ module Gembani
       end
       said.concat(view["notes"])
       said.map { |line| Now.plain(line) }
+    end
+
+    def self.needs_you(view)
+      items = view["needs_you"]
+      said = [ "Needs you#{" (#{items.size})" unless items.empty?}:" ]
+      items.each do |item|
+        said << "  #{item['title']}"
+        said << "    #{item['what']}#{"  #{age(item['since'])}" if item['since']}#{"  #{item['url']}" if item['url']}"
+      end
+      said << "  #{view['needs_you_unread']}" if view["needs_you_unread"]
+      said << "  Nothing." if items.empty? && !view["needs_you_unread"]
+      said
     end
 
     def self.machine(found)
@@ -2421,7 +2497,12 @@ module Gembani
       }
       function draw(data) {
         const out = [];
-        const paneyard = data.paneyard, lab = data.lab, slots = data.slots;
+        const paneyard = data.paneyard, lab = data.lab, slots = data.slots, needs = data.needs_you;
+        document.title = data.title;
+        out.push(el("h2", null, "Needs you" + (needs.length ? " (" + needs.length + ")" : "")), ...needs.map((item) => el("div", {class: "job"},
+          el("strong", null, link(item.url, item.title)), el("div", null, item.what + (item.since ? "  \u00b7  " + ago(item.since) : "")))));
+        if (data.needs_you_unread) out.push(el("p", {class: "problem"}, data.needs_you_unread));
+        else if (!needs.length) out.push(el("div", {class: "dim"}, "Nothing."));
         if (paneyard.problem) out.push(el("p", {class: "problem"}, paneyard.problem));
         if (lab.problem) out.push(el("p", {class: "problem"}, "Lab: " + lab.problem + ". This is Paneyard's side alone."));
         if (slots) out.push(el("p", null, "Slots: " + slots.in_flight + " of " + slots.limit + " in use" +

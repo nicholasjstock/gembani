@@ -8,13 +8,14 @@ class FactoryNowTest < ClientTest
   # Paneyard's /mcp/admin tools, from a fixed picture of a machine.
   class FakePaneyard
     attr_reader :calls, :heads, :server
-    attr_accessor :limit, :queued_status, :lines, :usage
+    attr_accessor :limit, :queued_status, :lines, :usage, :agent_status
 
     def initialize(checkout, worktree)
       @checkout = checkout
       @worktree = worktree
       @limit = 1
       @queued_status = "queued"
+      @agent_status = "working"
       @lines = [ "older line", "\e[31mred\e[0m line\a", "newest <script>line" ]
       @calls = []
       @heads = []
@@ -49,7 +50,7 @@ class FactoryNowTest < ClientTest
       { "runId" => "run-20260101-000001-aaaa", "status" => "running", "driver" => "claude", "model" => "opus", "runner" => "local",
         "clientKey" => LAB_KEY, "task" => "Lab launch #{LAB_KEY}: build: Make the thing", "startedAt" => (Time.now - 600).utc.iso8601,
         "backend" => "process",
-        "session" => { "agentStatus" => "working", "attach" => { "command" => "paneyard attach run-20260101-000001-aaaa" }, "usage" => usage }.compact }
+        "session" => { "agentStatus" => agent_status, "attach" => { "command" => "paneyard attach run-20260101-000001-aaaa" }, "usage" => usage }.compact }
     end
 
     def queued
@@ -167,17 +168,23 @@ class FactoryNowTest < ClientTest
     said
   end
 
-  # A Lab whose `get` answers as LabTools does.
-  def fake_lab
+  # A Lab whose `get` and `lab_overview` answer as LabTools does.
+  def fake_lab(waits: [], overview_error: nil)
     @asked = []
+    @waits = waits
     @lab = FakeServer.new do |_, path, _, body|
       case path
       when "/client/version" then [ 200, { "version" => Gembani::VERSION, "oldest" => "1.0" } ]
       when "/machine/repositories" then [ 200, { "machine" => "box", "repositories" => [ { "name" => "sim", "base_branch" => "main", "origin" => "" } ] } ]
       when "/mcp"
-        arguments = JSON.parse(body).dig("params", "arguments")
-        @asked << arguments
-        [ 200, { "jsonrpc" => "2.0", "id" => 1, "result" => { "structuredContent" => lab_get(arguments), "isError" => false } } ]
+        params = JSON.parse(body)["params"]
+        arguments = params["arguments"]
+        overview = params["name"] == "lab_overview"
+        @asked << (overview ? { "kind" => "lab_overview" } : arguments)
+        next [ 200, { "jsonrpc" => "2.0", "id" => 1, "result" => { "content" => [ { "type" => "text", "text" => overview_error } ], "isError" => true } } ] if overview && overview_error
+
+        said = overview ? { "waits_on_you" => @waits } : lab_get(arguments)
+        [ 200, { "jsonrpc" => "2.0", "id" => 1, "result" => { "structuredContent" => said, "isError" => false } } ]
       else [ 404, {} ]
       end
     end
@@ -195,7 +202,7 @@ class FactoryNowTest < ClientTest
         "machine" => arguments["key"] == "lab-theirs" ? "other" : "box", "spent" => "0 turns",
         "then" => (arguments["key"] == LAB_KEY ? [ { "key" => "lab-after", "title" => "Then check it", "state" => "held" } ] : nil) }
     when "work_graph" then { "work" => [ { "run_id" => 7, "standing" => "running" } ] }
-    when "workflow_run" then { "run_id" => 7, "title" => "The thing", "url" => "https://lab.example/workflows/runs/7", "steps" => [ { "piece" => "make", "key" => LAB_KEY } ] }
+    when "workflow_run" then { "run_id" => arguments["run_id"], "last_change_at" => (Time.now - 7200).utc.iso8601, "title" => "The thing", "url" => "https://lab.example/workflows/runs/7", "steps" => [ { "piece" => "make", "key" => LAB_KEY } ] }
     end
   end
 
@@ -239,7 +246,73 @@ class FactoryNowTest < ClientTest
     assert_match(/Then check it\n.*held to start after #{LAB_KEY}/, said)
     assert_no_match(/Another machine's/, said)
     assert_match "Queued and held (4)", said
-    assert_equal %w[execution_budget launch work_graph workflow_run], @asked.map { |asked| asked["kind"] }.uniq.sort, "reads only"
+    assert_equal %w[execution_budget lab_overview launch work_graph workflow_run], @asked.map { |asked| asked["kind"] }.uniq.sort, "reads only"
+  end
+
+  WAITS = [
+    { "title" => "Add the thing", "run_id" => 21, "badge" => "merge", "line" => "sim · every piece passed", "url" => "https://lab.example/workflows/runs/21" },
+    { "title" => "Fix the other", "badge" => "stopped", "line" => "sim · stopped: tests failed\nremote: more of it", "url" => "https://lab.example/workflows/runs/22" },
+    { "title" => "A quiet machine is low", "badge" => "low on disk", "line" => "machine box", "url" => "https://lab.example/machines" }
+  ].freeze
+
+  test "status lists what needs the operator first, with what it waits for, its age and its page" do
+    fake_lab(waits: WAITS)
+    said = status
+    assert_match "Needs you (3):\n  Add the thing\n    merge waits for your yes  2h 0m  https://lab.example/workflows/runs/21\n" \
+      "  Fix the other\n    stopped: tests failed  2h 0m  https://lab.example/workflows/runs/22\n" \
+      "  A quiet machine is low\n    low on disk  https://lab.example/machines\n", said
+    assert_operator said.index("Needs you"), :<, said.index("Slots:")
+    assert_no_match(/more of it/, said)
+  end
+
+  test "a job of this machine whose agent waits for an answer needs the operator, once" do
+    fake_lab
+    @paneyard.agent_status = "blocked"
+    assert_match "Needs you (1):\n  build: Make the thing\n    its agent waits for an answer  10m  https://lab.example/launches/#{LAB_KEY}\n", status
+
+    @waits = [ { "title" => "Make the thing", "badge" => "needs you", "line" => "sim · its agent is waiting",
+      "url" => "https://lab.example/jobs/run-20260101-000001-aaaa/screen" } ]
+    assert_match "Needs you (1):\n  Make the thing\n    its agent waits for an answer  https://lab.example/jobs/", status
+  end
+
+  test "the dashboard's title counts what needs the operator, and has no count when nothing does" do
+    fake_lab(waits: WAITS)
+    start_dashboard
+    found = data
+    50.times { break unless found["needs_you_unread"]; sleep 0.1; found = data }
+    assert_equal "(3) gembani: this machine", found["title"]
+    assert_equal [ "Add the thing", "Fix the other", "A quiet machine is low" ], found["needs_you"].map { |item| item["title"] }
+    page = ask("/?key=#{@key}", headers: {}).body
+    assert_match "document.title = data.title", page
+    assert_operator page.index('"Needs you"'), :<, page.index('"Running ("')
+    assert_empty @paneyard.changes
+  end
+
+  test "nothing needing the operator says so, with no count" do
+    fake_lab
+    assert_match "Needs you:\n  Nothing.\n", status
+    start_dashboard
+    found = data
+    50.times { break unless found["needs_you_unread"]; sleep 0.1; found = data }
+    assert_equal "gembani: this machine", found["title"]
+    assert_empty found["needs_you"]
+  end
+
+  test "Lab unreadable is one line, and the rest is still drawn" do
+    lab_at(@nowhere)
+    @paneyard.agent_status = "blocked"
+    said = status
+    assert_match "Needs you (1):\n  build: Make the thing\n    its agent waits for an answer  10m\n  Lab could not be read: Factory could not be reached at #{@nowhere}", said
+    assert_no_match(/Nothing\./, said)
+    assert_match "Running (1):", said
+  end
+
+  test "a lab_overview that fails leaves the rest of Lab's side read" do
+    fake_lab(overview_error: "overview broke\nbadly")
+    said = status
+    assert_match "Needs you:\n  Lab could not be read: overview broke badly\n", said
+    assert_no_match(/Nothing\./, said)
+    assert_match "Lab run #7 The thing", said
   end
 
   test "status without Paneyard or a sign-in still asks to sign in" do
