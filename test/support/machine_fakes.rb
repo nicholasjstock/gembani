@@ -1,0 +1,301 @@
+# Stand-ins for what the machine agent (Gembani::MachineRole) talks to, over real HTTP on
+# 127.0.0.1: the Factory server's machine endpoints and a Paneyard's /mcp/admin. Plain
+# Ruby; nothing here is the real server or the real Paneyard, and no job is ever run.
+require "socket"
+require "json"
+require "digest"
+require "fileutils"
+require "securerandom"
+require "uri"
+
+# One request at a time. The block is given (method, path, headers, body) and returns
+# [ status, content type, body ], or nil to hang up without answering (an answer lost on
+# the way back).
+class TinyHttp
+  attr_reader :url
+
+  def initialize(&answer)
+    @answer = answer
+    @server = TCPServer.new("127.0.0.1", 0)
+    @url = "http://127.0.0.1:#{@server.addr[1]}"
+    @thread = Thread.new do
+      loop do
+        client = @server.accept
+        begin
+          serve(client)
+        rescue StandardError => error
+          warn "#{self.class}: #{error.class}: #{error.message}"
+        ensure
+          client.close unless client.closed?
+        end
+      end
+    rescue IOError, Errno::EBADF
+      nil
+    end
+  end
+
+  def stop
+    @server.close unless @server.closed?
+    @thread.kill
+  end
+
+  private
+
+  def serve(client)
+    request_line = client.gets or return
+    headers = {}
+    while (line = client.gets) && line != "\r\n"
+      name, value = line.split(":", 2)
+      headers[name.strip.downcase] = value.to_s.strip
+    end
+    body = client.read(headers["content-length"].to_i).to_s
+    method, path = request_line.split(" ")
+    status, type, said = @answer.call(method, path, headers, body)
+    return if status.nil?
+
+    said = said.to_s.b
+    client.write("HTTP/1.1 #{status}\r\nContent-Type: #{type}\r\nContent-Length: #{said.bytesize}\r\nConnection: close\r\n\r\n".b + said)
+  end
+end
+
+# The Factory server as a machine sees it: POST /machine/commands, /machine/events,
+# /machine/artifacts and /machine/check_artifacts, each with the machine's token. A
+# command is handed out until an event says how it went; each event is taken once, by its
+# number, as the server's MachineEvents takes them.
+class FakeFactory
+  TOKEN = "fm_test_machine"
+
+  attr_reader :requests, :events, :uploads, :claims
+  attr_accessor :commands, :budget_drivers, :repositories
+  # `down`: it answers 503 to everything. `deaf` (an event kind): events of that kind are
+  # taken, and the answer is lost on the way back.
+  attr_accessor :down, :deaf
+  # `hand_again`: commands are handed out even once answered (as to a machine whose answer the server never got).
+  attr_accessor :hand_again
+
+  def initialize
+    @requests = []
+    @events = []
+    @uploads = []
+    @claims = []
+    @commands = []
+    @budget_drivers = []
+    @repositories = []
+    @http = TinyHttp.new { |*request| answer(*request) }
+  end
+
+  def url
+    @http.url
+  end
+
+  def stop
+    @http.stop
+  end
+
+  def add_command(key, op, arguments)
+    @commands << { "key" => key, "op" => op, "arguments" => arguments }
+  end
+
+  def results
+    events.select { |event| event["kind"] == "command_result" }.map { |event| event["payload"] }
+  end
+
+  def kinds
+    events.map { |event| event["kind"] }
+  end
+
+  private
+
+  def answer(method, path, headers, body)
+    @requests << { "method" => method, "path" => path, "headers" => headers, "body" => body }
+    return [ "503 Service Unavailable", "text/plain", "away" ] if down
+    return [ "401 Unauthorized", "application/json", JSON.generate("error" => "unknown machine token") ] unless headers["authorization"] == "Bearer #{TOKEN}"
+
+    route, query = path.split("?", 2)
+    query = URI.decode_www_form(query.to_s).to_h
+    case [ method, route ]
+    when [ "POST", "/machine/commands" ]
+      @claims << JSON.parse(body)
+      answered = results.map { |result| result["key"] }
+      json(200, "machine" => "laptop", "commands" => commands.reject { |command| !hand_again && answered.include?(command["key"]) },
+                "repositories" => repositories, "budget_drivers" => budget_drivers)
+    when [ "POST", "/machine/events" ]
+      list = JSON.parse(body).fetch("events")
+      held = list.map do |event|
+        @events << event unless @events.any? { |kept| kept["seq"] == event["seq"] }
+        event["seq"]
+      end
+      return nil if deaf && list.any? { |event| event["kind"] == deaf }
+
+      json(200, "held" => held)
+    when [ "POST", "/machine/artifacts" ], [ "POST", "/machine/check_artifacts" ]
+      return json(422, "error" => "the file is not what its SHA-256 says") unless Digest::SHA256.hexdigest(body) == headers["x-sha256"]
+      return json(422, "error" => "#{query['path']} is not a path inside the job's output") if query["path"].to_s.split("/").include?("..")
+
+      @uploads << query.merge("bytes" => body, "route" => route)
+      [ "204 No Content", "text/plain", "" ]
+    else
+      json(404, "error" => "no such page")
+    end
+  end
+
+  def json(status, value)
+    [ "#{status} X", "application/json", JSON.generate(value) ]
+  end
+end
+
+# Enough of Paneyard's /mcp/admin for the machine agent: queue_run (with clientKey,
+# `files` where it takes them, and the process backend's refusals), get_run (a live
+# process session's transcript only when asked), list_runs, list_workspaces, register_workspace, cancel_run,
+# close_session, send_session_message, get_subscription_usage, get_settings and tools/list;
+# and finishing a run the way its handoff does, saving the artifacts it names.
+class FakeMachinePaneyard
+  attr_reader :calls, :runs, :workspaces, :root
+  # :json, :sse (one event), or :drop (reads the request and hangs up).
+  attr_accessor :style, :takes_files, :subscription_usage, :refuse_herdr
+
+  def initialize(root)
+    @root = root
+    @calls = []
+    @runs = {}
+    @workspaces = [ { "name" => "sim", "repositoryPath" => nil, "defaultBaseBranch" => "main", "activeRuns" => 0 } ]
+    @style = :json
+    @takes_files = true
+    Gembani::MachineRole::Paneyard.forget_schemas
+    @http = TinyHttp.new { |*request| answer(*request) }
+  end
+
+  def url
+    @http.url
+  end
+
+  def stop
+    @http.stop
+  end
+
+  def queued
+    calls.select { |name, _| name == "queue_run" }.map(&:last)
+  end
+
+  def names
+    calls.map(&:first)
+  end
+
+  def update(run_id, attributes)
+    runs.fetch(run_id).merge!(attributes)
+  end
+
+  # job_finished and the shutdown after it: `files` are saved as its artifacts, where
+  # Paneyard keeps them (<root>/runtime/<run>/artifacts).
+  def finish(run_id, files:, outcome: "done")
+    target = File.join(@root, "runtime", run_id, "artifacts")
+    artifacts = files.map do |path, content|
+      saved = File.join(target, path)
+      FileUtils.mkdir_p(File.dirname(saved))
+      File.binwrite(saved, content)
+      { "path" => path, "savedTo" => saved, "bytes" => content.bytesize, "sha256" => Digest::SHA256.hexdigest(content) }
+    end
+    update(run_id, "status" => { "done" => "completed", "failed" => "failed", "blocked" => "stopped" }.fetch(outcome),
+                   "session" => { "status" => outcome, "live" => false, "outcome" => outcome, "result" => "exit status: 0" },
+                   "handoff" => { "commit" => "c" * 40, "commitsAhead" => 1, "artifacts" => artifacts, "artifactsDir" => target })
+  end
+
+  private
+
+  def answer(method, path, _headers, body)
+    return [ "404 Not Found", "text/plain", "" ] unless method == "POST" && path == "/mcp/admin"
+
+    message = JSON.parse(body.force_encoding(Encoding::UTF_8))
+    return reply(message["id"], tools) if message["method"] == "tools/list"
+
+    name = message.dig("params", "name")
+    arguments = message.dig("params", "arguments")
+    calls << [ name, arguments ]
+    return nil if style == :drop
+
+    payload, error = tool(name, arguments)
+    result = { "content" => [ { "type" => "text", "text" => JSON.generate(payload) } ], "structuredContent" => payload }
+    result["isError"] = true if error
+    reply(message["id"], result)
+  end
+
+  def reply(id, result)
+    text = JSON.generate("jsonrpc" => "2.0", "id" => id, "result" => result)
+    return [ "200 OK", "text/event-stream", "event: message\ndata: #{text}\n\n" ] if style == :sse
+
+    [ "200 OK", "application/json", text ]
+  end
+
+  # Of the tools' schemas only what the agent reads: queue_run's `files`.
+  def tools
+    properties = { "task" => { "type" => "string" }, "instructions" => { "type" => "string" } }
+    properties["files"] = { "type" => "object" } if takes_files
+    { "tools" => [ { "name" => "queue_run", "inputSchema" => { "type" => "object", "properties" => properties } } ] }
+  end
+
+  def live?(run)
+    run["session"].is_a?(Hash) && run["session"]["live"]
+  end
+
+  def tool(name, arguments)
+    case name
+    when "get_settings"
+      [ { "effectiveDefaultBackend" => "process", "herdr" => { "available" => false } }, false ]
+    when "get_subscription_usage"
+      subscription_usage ? [ subscription_usage, false ] : [ { "message" => "Subscription usage unavailable" }, true ]
+    when "queue_run"
+      return [ { "error" => "validation_error", "message" => "no such workspace" }, true ] unless workspaces.any? { |each| each["name"] == arguments["workspace"] }
+      return [ { "error" => "job_config_invalid", "message" => "files not taken" }, true ] if arguments["files"] && !takes_files
+      if arguments["backend"] == "process" && (arguments["mode"] == "headless" || arguments["herdrSession"])
+        return [ { "error" => "job_config_invalid", "message" => "mode headless and herdrSession need herdr, and a process-backend job has none" }, true ]
+      end
+      return [ { "error" => "herdr_unavailable", "message" => refuse_herdr }, true ] if refuse_herdr && arguments["backend"] != "process"
+
+      # A second queue_run with a clientKey answers with the run the first made.
+      if arguments["clientKey"] && (same = runs.values.find { |run| run["arguments"]["clientKey"] == arguments["clientKey"] })
+        return [ { "runId" => same["runId"], "status" => same["status"], "duplicate" => true }, false ]
+      end
+
+      run_id = "run-20261215-000000-#{SecureRandom.hex(2)}"
+      runs[run_id] = { "runId" => run_id, "status" => "queued", "task" => arguments["task"], "driver" => arguments["driver"],
+                       "backend" => arguments["backend"] || "herdr", "arguments" => arguments }
+      [ { "runId" => run_id, "status" => "queued" }, false ]
+    when "get_run"
+      run = runs[arguments["runId"]]
+      return [ { "message" => "run not found" }, true ] unless run
+
+      said = run["transcript"] if arguments["transcriptFrom"] && run["backend"] == "process" && live?(run)
+      [ run.reject { |key, _| %w[arguments transcript].include?(key) }.merge(said ? { "transcript" => { "from" => 0, "lines" => said } } : {}), false ]
+    when "list_runs"
+      mine = runs.values.select { |run| run["arguments"]["workspace"] == arguments["workspace"] }
+      [ { "workspace" => arguments["workspace"], "runs" => mine.map { |run| run.reject { |key, _| key == "arguments" } } }, false ]
+    when "list_workspaces"
+      [ { "workspaces" => workspaces }, false ]
+    when "register_workspace"
+      return [ { "message" => "a workspace named #{arguments['name']} is already registered" }, true ] if workspaces.any? { |each| each["name"] == arguments["name"] }
+
+      workspace = { "name" => arguments["name"], "repositoryPath" => arguments["path"], "defaultBaseBranch" => arguments["defaultBaseBranch"], "activeRuns" => 0 }
+      workspaces << workspace
+      [ workspace, false ]
+    when "cancel_run"
+      run = runs[arguments["runId"]] or return [ { "message" => "run not found" }, true ]
+      return [ { "message" => "Run #{run['runId']} is #{run['status']}, not queued" }, true ] unless run["status"] == "queued" && !live?(run)
+
+      run.merge!("status" => "stopped", "stopReason" => "Cancelled by the operator before it started.")
+      [ run.slice("runId", "status", "stopReason"), false ]
+    when "close_session"
+      run = runs[arguments["runId"]] or return [ { "message" => "run not found" }, true ]
+      return [ { "message" => "Run #{run['runId']} has no live session." }, true ] unless live?(run)
+
+      run.merge!("status" => "failed", "session" => run["session"].merge("live" => false, "outcome" => "failed", "status" => "failed"))
+      [ { "runId" => run["runId"], "status" => "failed", "outcome" => "failed", "worktree" => "kept" }, false ]
+    when "send_session_message"
+      run = runs[arguments["runId"]] or return [ { "message" => "no run #{arguments['runId']}" }, true ]
+      return [ { "message" => "Run #{run['runId']} has no live session" }, true ] unless live?(run)
+
+      [ { "submitted" => true, "runId" => run["runId"], "agentStatus" => run["session"]["agentStatus"] || "working" }, false ]
+    else
+      [ { "message" => "unknown tool" }, true ]
+    end
+  end
+end
