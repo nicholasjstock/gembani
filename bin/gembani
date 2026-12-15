@@ -2358,6 +2358,940 @@ module Gembani
     HTML
   end
 
+  # ==========================================================================================
+  # The machine agent (MachineRole): what runs Factory's jobs on this machine, beside its
+  # Paneyard. It was Lab's bin/machine, which loaded all of Lab to do this; here it is plain
+  # Ruby, with the same wire, state file and directories, so a machine that ran bin/machine
+  # goes on where it stopped: the same runs are followed to their end and no event is sent
+  # twice or lost.
+  #
+  # It always calls out: it asks the server (ServerClient) for the commands waiting for this
+  # machine, does each once (Worker, a fixed set of operations given plain data: the server
+  # names one, never sends a command of its own), and says what happened as numbered events,
+  # kept (State) until the server says it holds them. A server that is away changes nothing
+  # but when it hears: the machine goes on with the jobs it has.
+  #
+  # What a session shows or was told (Worker::PRIVATE) never leaves the machine.
+  #
+  # Settings, GEMBANI_* before FACTORY_*: STATE (~/.local/state/factory/machine.json), and
+  # PANEYARD_URL (else the herdr plugin's url file); `gembani work` also sets
+  # GEMBANI_PANEYARD_BUNDLED (its own Paneyard's commit) and GEMBANI_PANEYARD_BEFORE (the
+  # Paneyard this machine used before it, whose runs are followed there to the end).
+  #
+  # Not here yet, so refused as a machine with no clones refuses them: the machine's own
+  # clones (run_check, stop_check, push_branch, add_to_branch, a job's input checkouts and
+  # its repository's refs) and the workspaces of gembani's own Paneyard. Until they are,
+  # `work` still runs Lab's bin/machine; this one runs only as `gembani machine`, which is
+  # not in USAGE.
+  # ==========================================================================================
+  module MachineRole
+    STATE_FILE = "~/.local/state/factory/machine.json"
+
+    # Nothing of Rails here: what it would have said, said plainly.
+    def self.blank?(value)
+      value.nil? || (value.respond_to?(:empty?) && value.empty?) || (value.is_a?(String) && value.strip.empty?)
+    end
+
+    def self.presence(value)
+      blank?(value) ? nil : value
+    end
+
+    # At most `limit` characters, ending in "..." when cut (as Lab's log lines said them).
+    def self.cut(text, limit)
+      text = text.to_s
+      text.length > limit ? "#{text[0, limit - 3]}..." : text
+    end
+
+    # Text read from a file, a pipe or the network is UTF-8, whatever the locale says: a
+    # brief with "é" in it, under LANG=C, is still read and sent as it is.
+    def self.utf8(text)
+      text.to_s.dup.force_encoding(Encoding::UTF_8)
+    end
+
+    def self.without(hash, *keys)
+      hash.reject { |key, _| keys.include?(key) }
+    end
+
+    # The server, as the agent reaches it: four calls, each with the machine's token and
+    # nothing else (no version header: bin/machine sent none, and the server answers a
+    # request without one). The machine always dials out; the server never calls it.
+    class ServerClient
+      class Unreachable < StandardError; end
+      # The server answered, refusing.
+      class Refused < StandardError; end
+
+      def initialize(url:, token:, timeout: 30)
+        @url = url.to_s.chomp("/")
+        @token = token
+        @timeout = timeout
+      end
+
+      # What the server asks of this machine: { "commands", "repositories", "budget_drivers" }.
+      # `looked`: when each of its clones was last in step with origin. `disk`: how much room
+      # it has ({ "free", "size" } in bytes), when it knows.
+      def claim(looked: {}, disk: nil)
+        post("/machine/commands", JSON.generate({ "looked" => looked, "disk" => disk }.reject { |_, value| value.nil? }), "application/json")
+      end
+
+      # Returns the event numbers the server now holds.
+      def events(list)
+        post("/machine/events", JSON.generate("events" => list), "application/json").fetch("held")
+      end
+
+      # One file of a finished job's artifacts.
+      def upload(launch, path, bytes, sha256)
+        post("/machine/artifacts?#{URI.encode_www_form(launch: launch, path: path)}", bytes, "application/octet-stream", "X-Sha256" => sha256)
+      end
+
+      # One file a check's command left behind, kept with its step.
+      def upload_check(key, path, bytes, sha256)
+        post("/machine/check_artifacts?#{URI.encode_www_form(key: key, path: path)}", bytes, "application/octet-stream", "X-Sha256" => sha256)
+      end
+
+      private
+
+      def post(path, body, type, headers = {})
+        uri = URI("#{@url}#{path}")
+        request = Net::HTTP::Post.new(uri, { "Content-Type" => type, "Authorization" => "Bearer #{@token}" }.merge(headers))
+        request.body = body
+        response = Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", open_timeout: 5, read_timeout: @timeout) { |http| http.request(request) }
+        answer(response)
+      rescue SystemCallError, SocketError, Timeout::Error, EOFError, IOError, OpenSSL::SSL::SSLError => error
+        raise Unreachable, "#{@url} did not answer: #{error.message}"
+      end
+
+      # A 5xx is the server away (try again later); a 4xx is a refusal, in its own words.
+      def answer(response)
+        code = response.code.to_i
+        body = MachineRole.utf8(response.body)
+        if (200..299).cover?(code)
+          return MachineRole.blank?(body) ? {} : JSON.parse(body)
+        end
+        raise Unreachable, "#{@url} answered HTTP #{code}" if code >= 500
+
+        message = begin
+          JSON.parse(body)["error"]
+        rescue JSON::ParserError, TypeError, NoMethodError
+          nil
+        end
+        raise Refused, MachineRole.presence(message) || "the server answered HTTP #{code}"
+      rescue JSON::ParserError
+        raise Unreachable, "#{@url} answered HTTP #{code} with something that is not JSON"
+      end
+    end
+
+    # What the agent must not forget across a restart, in one JSON file written whole each
+    # time: the number of its last event, the events the server has not yet said it holds,
+    # how each command it ran went (so one handed out again is answered, not run again), and
+    # the runs it is watching. The file bin/machine kept, read and written the same way.
+    #
+    # A write that fails (a full disk, a read-only one, any IOError) is said once and not
+    # raised: what it holds stays in memory, the loop carries on with it, and every later
+    # save writes it whole again, so the first one that works catches up. Only a restart
+    # before then loses what was not written.
+    class State
+      KEPT_RESULTS = 500
+
+      def initialize(path, log: ->(line) { warn line })
+        @path = path
+        @log = log
+        @data = File.file?(path) ? JSON.parse(MachineRole.utf8(File.binread(path))) : {}
+        @data = { "seq" => 0, "outbox" => [], "done" => {}, "watching" => {} }.merge(@data)
+      end
+
+      def outbox
+        @data["outbox"]
+      end
+
+      def done
+        @data["done"]
+      end
+
+      def watching
+        @data["watching"]
+      end
+
+      def [](name)
+        @data[name]
+      end
+
+      def []=(name, value)
+        @data[name] = value
+      end
+
+      def next_seq
+        @data["seq"] += 1
+      end
+
+      # Whether what it holds is not on disk yet (a save failed since the last that worked).
+      def unsaved?
+        !@failing.nil?
+      end
+
+      # True when written. False when it could not be: said the first time, and once more when a save works again.
+      def save
+        done.shift while done.size > KEPT_RESULTS
+        write(JSON.generate(@data))
+        @log.call("#{@path} is written again (#{@failing}: kept in memory until now)") if @failing
+        @failing = nil
+        true
+      rescue SystemCallError, IOError => error
+        begin
+          File.delete("#{@path}.partial")
+        rescue SystemCallError
+          nil
+        end
+        @log.call("#{@path} could not be written (#{error.message}): carrying on with what is in memory, and trying again on each save") unless @failing
+        @failing = error.message
+        false
+      end
+
+      private
+
+      # Bytes as they are (UTF-8), whatever the locale; readable by its owner only.
+      def write(json)
+        FileUtils.mkdir_p(File.dirname(@path))
+        File.open("#{@path}.partial", File::WRONLY | File::CREAT | File::TRUNC | File::BINARY, 0o600) { |file| file.write(json) }
+        File.rename("#{@path}.partial", @path)
+      end
+    end
+
+    # This machine's Paneyard, over its stateless /mcp/admin endpoint: the slice of Lab's
+    # Paneyard client the agent uses. No retries: a repeated queue_run would queue a second
+    # paid job (the launch's clientKey makes asking again safe, and Worker does that itself).
+    class Paneyard
+      class Error < StandardError; end
+      # The request never reached the daemon: nothing happened there.
+      class Unreachable < Error; end
+      # The daemon answered, refusing the call.
+      class ToolError < Error; end
+      # The request may have been received, but no usable answer came back.
+      class NoAnswer < Error; end
+
+      URL_FILE = "~/.local/state/herdr/plugins/paneyard/url"
+      # Paneyard's error code for what needs herdr where herdr does not answer.
+      HERDR_UNAVAILABLE = "herdr_unavailable"
+      # What queue_run takes as `instructions` (a herdr job has them typed into its pane, which takes less).
+      MAX_INSTRUCTIONS = 20_000
+      HERDR_MAX_INSTRUCTIONS = 19_000
+      # How long what queue_run's input schema said is remembered, in seconds.
+      SCHEMA_FOR = 600
+      # The line a claude process session's transcript opens with: "[claude-sonnet-5 session <uuid>]".
+      SESSION_LINE = %r{\A\[([A-Za-z0-9][\w.:/\[\]@-]*) session \h{8}-\h{4}-\h{4}-\h{4}-\h{12}\]\z}.freeze
+
+      # { url => [ takes files?, when read ] }
+      @files_taken = {}
+
+      class << self
+        attr_reader :files_taken
+
+        def forget_schemas
+          @files_taken.clear
+        end
+
+        # PANEYARD_URL, else where the herdr plugin's Paneyard says it is.
+        def url
+          MachineRole.presence(ENV["PANEYARD_URL"]) || begin
+            file = File.expand_path(URL_FILE)
+            MachineRole.utf8(File.binread(file)).strip if File.file?(file)
+          end
+        end
+
+        # Why queue_run's `instructions` cannot be sent as they are, or nil.
+        def instructions_problem(arguments)
+          length = arguments.to_h["instructions"].to_s.strip.length
+          herdr = arguments.to_h["backend"] != "process"
+          limit = herdr ? HERDR_MAX_INSTRUCTIONS : MAX_INSTRUCTIONS
+          return if length <= limit
+
+          "Its brief is #{length} characters; #{herdr ? "a job on herdr is typed into its pane, which takes at most #{limit}" : "Paneyard takes at most #{limit} in a job's instructions"}. " \
+            "Nothing was queued and nothing was cut: shorten what it is told, or give long material as files (start_workflow's or add_work's files)."
+        end
+      end
+
+      attr_reader :url
+
+      def initialize(url: self.class.url, timeout: 10)
+        @url = url
+        @timeout = timeout
+      end
+
+      def list_runs(workspace:, limit: 30)
+        call("list_runs", workspace: workspace, includeFinished: true, limit: limit).fetch("runs")
+      end
+
+      # Every registered workspace, as list_workspaces answers.
+      def list_workspaces
+        call("list_workspaces").fetch("workspaces")
+      end
+
+      def get_run(run_id, workspace:)
+        call("get_run", runId: run_id, workspace: workspace)
+      end
+
+      # The model `run` (get_run's answer) says it started on, or nil. Paneyard says it only
+      # in the transcript of a live claude job on its process backend; the transcript itself
+      # is not kept.
+      def session_model(run, workspace:)
+        return unless run["backend"] == "process" && run["driver"] == "claude" && run["session"].is_a?(Hash) && run["session"]["live"]
+
+        lines = call("get_run", runId: run["runId"], workspace: workspace, transcriptFrom: 0).dig("transcript", "lines")
+        Array(lines).each do |line|
+          found = line.to_s[SESSION_LINE, 1]
+          return found if found
+        end
+        nil
+      rescue Error
+        nil # asked again at the next look
+      end
+
+      def subscription_usage(driver)
+        call("get_subscription_usage", driver: driver)
+      end
+
+      # Refused here, before it is sent, when its instructions are past the limit.
+      def queue_run(arguments)
+        arguments = arguments.to_h.transform_keys(&:to_s)
+        too_long = self.class.instructions_problem(arguments)
+        raise ToolError, too_long if too_long
+
+        call("queue_run", arguments)
+      end
+
+      # Whether this Paneyard's queue_run takes `files`, as its input schema in tools/list
+      # says; read once and remembered for SCHEMA_FOR. false when it cannot be asked, which is
+      # not remembered.
+      def takes_files?
+        value, read_at = self.class.files_taken[@url]
+        return value if read_at && read_at > Time.now - SCHEMA_FOR
+
+        tools = result_of("tools/list", request("tools/list", {})).fetch("tools")
+        value = tools.any? { |tool| tool["name"] == "queue_run" && !MachineRole.blank?(tool.dig("inputSchema", "properties", "files")) }
+        self.class.files_taken[@url] = [ value, Time.now ]
+        value
+      rescue Error, KeyError, NoMethodError, TypeError
+        false
+      end
+
+      # queue_run's arguments for a job that has brief files (`brief`: the short
+      # `instructions` and the `files` they name): those, where this Paneyard takes files;
+      # else `arguments` as they are, which tell it all they can without.
+      def with_brief(arguments, brief)
+        brief = brief.to_h.transform_keys(&:to_s)
+        return arguments if MachineRole.blank?(brief["files"]) || MachineRole.blank?(brief["instructions"]) || !takes_files?
+
+        arguments.merge(brief.slice("instructions", "files"))
+      end
+
+      # A run still in Paneyard's queue is taken out of it.
+      def cancel_run(run_id, workspace:)
+        call("cancel_run", runId: run_id, workspace: workspace)
+      end
+
+      def close_session(run_id, workspace:)
+        call("close_session", runId: run_id, workspace: workspace)
+      end
+
+      # Types a message into a running job's session, as its agent's own input.
+      def send_session_message(run_id, message, workspace:)
+        call("send_session_message", runId: run_id, message: message, workspace: workspace)
+      end
+
+      def call(tool, arguments = {})
+        parse(tool, request("tools/call", { name: tool, arguments: arguments }))
+      end
+
+      private
+
+      def request(method, params)
+        raise Unreachable, "Paneyard URL not found; set PANEYARD_URL" if MachineRole.blank?(@url)
+
+        post(jsonrpc: "2.0", id: 1, method: method, params: params)
+      end
+
+      def post(body)
+        uri = URI("#{@url.chomp('/')}/mcp/admin")
+        request = Net::HTTP::Post.new(uri, "Content-Type" => "application/json", "Accept" => "application/json, text/event-stream")
+        request.body = JSON.generate(body)
+        http = Net::HTTP.new(uri.host, uri.port, nil)
+        http.use_ssl = uri.scheme == "https"
+        http.open_timeout = 3
+        http.read_timeout = @timeout
+        http.max_retries = 0
+        begin
+          http.start
+        rescue StandardError => error
+          raise Unreachable, "Paneyard is not reachable at #{@url}: #{error.message}"
+        end
+        begin
+          http.request(request)
+        rescue StandardError => error
+          raise NoAnswer, "no answer from Paneyard: #{error.message}"
+        ensure
+          http.finish if http.started?
+        end
+      end
+
+      # The JSON-RPC result of an answer.
+      def result_of(what, response)
+        raise NoAnswer, "Paneyard returned HTTP #{response.code}" unless response.is_a?(Net::HTTPSuccess)
+
+        body = MachineRole.utf8(response.body)
+        if response["content-type"].to_s.include?("text/event-stream")
+          body = body.lines.map { |line| line.sub(/\Adata:/, "").strip if line.start_with?("data:") }.compact.last.to_s
+        end
+        message = JSON.parse(body)
+        raise ToolError, "#{what}: #{message.dig('error', 'message')}" if message["error"]
+
+        message.fetch("result")
+      rescue JSON::ParserError, KeyError => error
+        raise NoAnswer, "unreadable answer from Paneyard: #{error.message}"
+      end
+
+      def parse(tool, response)
+        result = result_of(tool, response)
+        text = Array(result["content"]).map { |part| part["text"] }.compact.join("\n")
+        if result["isError"]
+          said = result.dig("structuredContent", "message") || text
+          # A job that asked for herdr where herdr does not answer: nothing was queued.
+          if result.dig("structuredContent", "error") == HERDR_UNAVAILABLE
+            said = "refused because herdr is not there: the job asked for herdr (a herdr session or interactive). " \
+              "Start it without naming a herdr session to run it on the process backend. Paneyard said: #{said}"
+          end
+          raise ToolError, "#{tool}: #{said}"
+        end
+
+        result["structuredContent"] || JSON.parse(text)
+      rescue JSON::ParserError, KeyError => error
+        raise NoAnswer, "unreadable answer from Paneyard: #{error.message}"
+      end
+    end
+
+    # What is installed and signed in on this machine. Only looks: a version, an exit
+    # status, one read of Paneyard's settings. Said to the server as it is, so its shape is
+    # the server's: { tool => { "version" } , "gh" also "signed_in", "paneyard" => { ... } }.
+    module Capabilities
+      TOOLS = { "git" => %w[git --version], "gh" => %w[gh --version], "claude" => %w[claude --version], "codex" => %w[codex --version] }.freeze
+
+      module_function
+
+      # `bundled`: the commit of gembani's own Paneyard when that is the one `paneyard`
+      # reaches (`gembani work`, GEMBANI_PANEYARD_BUNDLED), else nil: the server then knows
+      # its jobs go to that Paneyard, process backend only.
+      def discover(paneyard: Paneyard.new(timeout: 5), bundled: MachineRole.presence(ENV["GEMBANI_PANEYARD_BUNDLED"]))
+        found = TOOLS.map { |name, command| [ name, { "version" => first_line(*command) } ] }.to_h
+        found["gh"]["signed_in"] = succeeds?("gh", "auth", "status") if found["gh"]["version"]
+        found["paneyard"] = paneyard_state(paneyard)
+        found["paneyard"].merge!("bundled" => true, "version" => bundled) if bundled
+        found
+      end
+
+      def paneyard_state(paneyard)
+        settings = paneyard.call("get_settings")
+        { "answers" => true, "default_backend" => settings["effectiveDefaultBackend"], "herdr" => settings.dig("herdr", "available") }.reject { |_, value| value.nil? }
+      rescue Paneyard::Error => error
+        { "answers" => false, "why" => MachineRole.cut(error.message, 200) }
+      end
+
+      def first_line(*command)
+        output, status = Timeout.timeout(10) { Open3.capture2e(*command) }
+        MachineRole.presence(MachineRole.utf8(output).lines.first.to_s.strip) if status.success?
+      rescue SystemCallError, Timeout::Error
+        nil
+      end
+
+      def succeeds?(*command)
+        Timeout.timeout(10) { Open3.capture2e(*command).last.success? }
+      rescue SystemCallError, Timeout::Error
+        false
+      end
+    end
+
+    # How much room the disk holding the agent's state has, as `df` says (on Linux and macOS
+    # alike). Low is under a gigabyte free, or under 2%: the agent says so to the server
+    # with each call in (Agent), and the server shows it.
+    module Disk
+      LOW_BYTES = 1024**3
+      LOW_SHARE = 0.02
+      UNITS = %w[Bytes KB MB GB TB PB].freeze
+
+      # { "free" => bytes, "size" => bytes, "path" => the place asked about }, or nil when df cannot say.
+      def self.measure(path)
+        path = File.expand_path(path)
+        path = File.dirname(path) until File.exist?(path) || path == File.dirname(path)
+        out, status = Open3.capture2("df", "-Pk", path, err: File::NULL)
+        return unless status.success?
+
+        fields = out.lines.last.to_s.split
+        size = Integer(fields[1].to_s, exception: false)
+        free = Integer(fields[3].to_s, exception: false)
+        return unless size && size.positive? && free
+
+        { "free" => free * 1024, "size" => size * 1024, "path" => path }
+      rescue SystemCallError
+        nil
+      end
+
+      def self.low?(free, size)
+        return false unless free && size && size.positive?
+
+        free < LOW_BYTES || free < size * LOW_SHARE
+      end
+
+      # "231 MB free of 127 GB"
+      def self.words(free, size)
+        "#{human(free)} free of #{human(size)}"
+      end
+
+      # Bytes as a person reads them, in powers of 1024 to three figures: "231 MB", "1.5 GB".
+      def self.human(bytes)
+        bytes = bytes.to_i
+        return "#{bytes} Bytes" if bytes < 1024
+
+        power = [ (Math.log(bytes) / Math.log(1024)).floor, UNITS.size - 1 ].min
+        value = bytes.to_f / (1024**power)
+        value = value.round(2 - Math.log10(value).floor)
+        "#{value == value.floor ? value.to_i : value} #{UNITS[power]}"
+      end
+    end
+
+    # Does what the server asks, with this machine's own Paneyard. The set is fixed and each
+    # takes plain data: the server can name one of these, and never a command of its own.
+    # The names are the server's (MachineCommand#op): none is added or renamed here.
+    class Worker
+      OPS = %w[queue_job cancel_job run_check stop_check push_branch add_to_branch].freeze
+
+      # Nothing happened here.
+      class Refused < StandardError; end
+      # It may have happened: Paneyard was sent it and did not answer.
+      class NoAnswer < StandardError; end
+
+      # Asking again is safe (the launch's key goes as queue_run's clientKey, and Paneyard
+      # answers a second one with the run it already queued), so a lost answer is asked for
+      # again before giving up.
+      ATTEMPTS = 3
+
+      # Never leaves the machine: what the agent's session shows and was told. A
+      # conversation is its developer's own, whoever else can see the repository.
+      PRIVATE = %w[transcriptTail lastScreen promptPath transcripts].freeze
+
+      # `bundled`: `paneyard` is gembani's own (`gembani work`), which runs the process
+      # backend only and whose workspaces are gembani's own checkouts (`workspaces`, which
+      # makes one as a job needs it). `before`: the Paneyard this machine used before that
+      # one, if it still answers: its runs are followed (and called off) there to the end,
+      # and nothing new is sent to it.
+      def initialize(paneyard: Paneyard.new(timeout: 30), workspaces: nil, bundled: !workspaces.nil?, before: nil)
+        @paneyard = paneyard
+        @workspaces = workspaces
+        @bundled = bundled
+        @before = before
+      end
+
+      def bundled?
+        @bundled
+      end
+
+      def execute(op, arguments)
+        raise Refused, "this machine does not know how to #{op.to_s.inspect}; it knows #{OPS.join(', ')}" unless OPS.include?(op)
+
+        send(op, arguments.to_h)
+      rescue Paneyard::Unreachable, Paneyard::ToolError => error
+        raise Refused, error.message
+      rescue Paneyard::NoAnswer => error
+        raise NoAnswer, error.message
+      end
+
+      # What Paneyard says of a run now, without what is private to this machine and what
+      # the server already has or has no use for (the task and its configuration, every
+      # checkpoint but the last). `via`: "bundled" for a run queued in gembani's own
+      # Paneyard; a run queued before it is in the Paneyard used before. The model the job
+      # started on is read here, from the transcript, which does not leave; `model` is what
+      # an earlier look found.
+      def observe(run_id, workspace, via: nil, model: nil)
+        paneyard = paneyard_of(via)
+        run = paneyard.get_run(run_id, workspace: workspace)
+        model ||= paneyard.session_model(run, workspace: workspace)
+        run = run.merge("actualModel" => model) if model
+        MachineRole.without(run, "task", "jobConfig", *PRIVATE).merge("checkpoints" => Array(run["checkpoints"]).last(1))
+      end
+
+      def subscription_usage(driver)
+        @paneyard.subscription_usage(driver)
+      end
+
+      private
+
+      def queue_job(arguments)
+        key = arguments.fetch("launch").to_s
+        # Other projects' work to build against comes from this machine's own clones.
+        raise Refused, "this machine keeps no clones, so it has none of the other project's work to give the job" if arguments["inputs"]
+
+        # With the brief files where this machine's Paneyard takes them.
+        queue_arguments = @paneyard.with_brief(arguments.fetch("queue_arguments").to_h, arguments["brief"]).merge("clientKey" => key)
+        prepare_workspace(arguments, queue_arguments) if bundled?
+        attempt = 0
+        begin
+          attempt += 1
+          answer = @paneyard.queue_run(queue_arguments)
+        rescue Paneyard::NoAnswer
+          retry if attempt < ATTEMPTS
+          raise
+        end
+        { "run_id" => answer["runId"], "status" => answer["status"], "workspace" => queue_arguments["workspace"],
+          "files" => (queue_arguments["files"].keys if queue_arguments["files"]), "via" => ("bundled" if bundled?) }.reject { |_, value| value.nil? }
+      end
+
+      # gembani's own Paneyard runs the process backend only (it has no herdr), and its
+      # workspace for the repository is gembani's own checkout.
+      def prepare_workspace(arguments, queue_arguments)
+        if queue_arguments["backend"] != "process"
+          raise Refused, "this machine runs gembani's own Paneyard, which has no herdr: it runs jobs on the process backend only, and this one asks for herdr"
+        end
+        raise Refused, "gembani's own Paneyard could not take it: this gembani does not make its workspaces yet" unless @workspaces
+
+        @workspaces.prepare!(@paneyard, repository: arguments["repository"].to_s, workspace: queue_arguments["workspace"].to_s,
+          base_branch: queue_arguments["baseBranch"].to_s, base_commit: arguments["base_commit"].to_s)
+      end
+
+      def paneyard_of(via)
+        bundled? && via != "bundled" && @before ? @before : @paneyard
+      end
+
+      # A run still in Paneyard's queue is taken out of it; a running one has its session closed.
+      def cancel_job(arguments)
+        run_id = arguments["run_id"]
+        workspace = arguments["workspace"]
+        paneyard = @paneyard
+        run = begin
+          paneyard.get_run(run_id, workspace: workspace)
+        rescue Paneyard::ToolError
+          raise unless bundled? && @before # queued before gembani's own Paneyard: it is called off where it runs
+
+          (paneyard = @before).get_run(run_id, workspace: workspace)
+        end
+        if run["status"] == "queued" && !(run["session"].is_a?(Hash) && run["session"]["live"])
+          paneyard.cancel_run(run_id, workspace: workspace)
+          { "said" => "Taken out of Paneyard's queue before it started." }
+        else
+          closed = paneyard.close_session(run_id, workspace: workspace)
+          { "said" => "Its session was closed: the agent quit and its worktree was #{closed['worktree'] || 'kept'}." }
+        end
+      end
+
+      # The operations that work in this machine's own clones, refused in the words of a
+      # machine that keeps none: nothing happened, and the server says why.
+      def run_check(_arguments)
+        raise Refused, "this machine keeps no clones, so it runs no checks"
+      end
+
+      def stop_check(_arguments)
+        raise Refused, "this machine runs no checks"
+      end
+
+      def push_branch(_arguments)
+        raise Refused, "this machine keeps no clones, so it pushes nothing"
+      end
+
+      def add_to_branch(_arguments)
+        raise Refused, "this machine keeps no clones, so it changes no branch"
+      end
+    end
+
+    # One machine's loop. Each turn: send the server the events it does not hold yet, take
+    # the commands waiting and say how each went, read the budget the server asks for, bring
+    # its clones into step with origin, look at the runs it is watching and report what
+    # changed, and send again.
+    #
+    # Everything is kept before it is sent (State), and everything the server may get twice
+    # it takes once, so the loop may stop anywhere, and the server may be away for any length
+    # of time: the machine goes on with the jobs it has, and the server catches up when it is
+    # back.
+    class Agent
+      TERMINAL = %w[completed failed stopped].freeze
+      # What changes on every look without anything having happened.
+      VOLATILE = %w[lastSeenAt].freeze
+      BATCH = 50
+      CAPABILITIES_EVERY = 300
+      DISK_EVERY = 60
+      BUDGET_EVERY = 60
+
+      # `disk`: how much room there is ({ "free", "size" } in bytes, or nil), told to the
+      # server with each call in. `repositories` and `checks`: the machine's clones and its
+      # checks, when it keeps them (nil: it keeps none, and says it looked at none).
+      def initialize(server:, state:, worker: Worker.new, repositories: nil, checks: nil, capabilities: -> { Capabilities.discover },
+                     disk: -> { nil }, log: ->(line) { puts line })
+        @disk = disk
+        @repositories = repositories
+        @checks = checks
+        @capabilities = capabilities
+        @server = server
+        @state = state
+        @worker = worker
+        @log = log
+      end
+
+      # Nothing that goes wrong in a turn ends the loop: it is said (once, while it keeps
+      # happening) and the next turn tries again.
+      def run(interval: 2)
+        loop do
+          begin
+            turn
+            @failed = nil
+          rescue StandardError => error
+            said = MachineRole.cut("#{error.class}: #{error.message}", 300)
+            say("this turn failed (#{said}); trying again") unless said == @failed
+            @failed = said
+          end
+          sleep interval
+        end
+      end
+
+      def turn
+        @state.save if @state.unsaved? # a write that failed is tried again every turn
+        report_capabilities
+        flush
+        asked = @server.claim(looked: (@repositories && @repositories.looked) || {}, disk: disk)
+        take_commands(asked.fetch("commands"))
+        report_budget(asked["budget_drivers"])
+        sync_repositories(asked["repositories"])
+        watch
+        watch_checks
+        flush
+        say("server is back") if @away
+        @away = false
+      rescue ServerClient::Unreachable => error
+        say("server away: #{error.message}") unless @away
+        @away = true
+      rescue ServerClient::Refused => error
+        say("server refused: #{error.message}")
+      end
+
+      private
+
+      # Looked at once a minute; said here when it becomes low and when it is not any more.
+      def disk
+        return @disk_seen if @disk_at && @disk_at > Time.now - DISK_EVERY
+
+        @disk_at = Time.now
+        seen = @disk.call
+        @disk_seen = seen && seen.slice("free", "size")
+        low = @disk_seen && Disk.low?(@disk_seen["free"], @disk_seen["size"])
+        say(low ? "the disk is low: #{Disk.words(@disk_seen['free'], @disk_seen['size'])} (Lab is told)" : "the disk has room again") if !!low != !!@low
+        @low = low
+        @disk_seen
+      end
+
+      # What the subscription each driver named has left, as this machine's Paneyard reads
+      # it: only its public counters, at most once a minute.
+      def report_budget(drivers)
+        return if MachineRole.blank?(drivers) || (@budget_checked && @budget_checked > Time.now - BUDGET_EVERY)
+
+        @budget_checked = Time.now
+        drivers.each do |driver|
+          begin
+            usage = @worker.subscription_usage(driver)
+          rescue Paneyard::Error
+            next
+          end
+          next unless usage.is_a?(Hash) && usage["windows"].is_a?(Array)
+
+          windows = usage["windows"].first(32).grep(Hash).map { |window| window.slice("id", "usedFraction", "resetAt", "durationSeconds") }
+          emit("subscription_usage", { "driver" => driver, "usage" => { "observedAt" => usage["observedAt"], "windows" => windows } })
+        end
+      end
+
+      def say(line)
+        @log.call("#{Time.now.strftime('%H:%M:%S')} #{line}")
+      end
+
+      def emit(kind, payload)
+        @state.outbox << { "seq" => @state.next_seq, "kind" => kind, "payload" => payload }
+        @state.save
+      end
+
+      def flush
+        until @state.outbox.empty?
+          held = @server.events(@state.outbox.first(BATCH))
+          before = @state.outbox.size
+          @state.outbox.reject! { |event| held.include?(event["seq"]) }
+          @state.save
+          break if @state.outbox.size == before # it held none of them: try again next turn
+        end
+      end
+
+      # Brings the clones the server asks for into step with origin, and says where its
+      # branches stand when that changed.
+      def sync_repositories(wanted)
+        return unless @repositories
+
+        @repositories.sync(wanted).each do |payload|
+          emit("refs", payload)
+          say("#{payload['repository']}: #{payload['problem'] || payload['refs'].map { |branch, sha| "#{branch} #{sha[0, 12]}" }.join(', ')}")
+        end
+        @state.save
+      end
+
+      def take_commands(commands)
+        commands.each do |command|
+          key = command.fetch("key")
+          # Handed out again: the server never got the answer. Say it again; do not do it again.
+          payload = @state.done[key] || perform(command)
+          emit("command_result", payload)
+        end
+      end
+
+      def perform(command)
+        key, op, arguments = command.values_at("key", "op", "arguments")
+        arguments = arguments.to_h
+        payload = begin
+          result = @worker.execute(op, arguments)
+          { "key" => key, "ok" => true, "result" => result }
+        rescue Worker::Refused => error
+          { "key" => key, "ok" => false, "class" => "refused", "error" => error.message }
+        rescue Worker::NoAnswer => error
+          { "key" => key, "ok" => false, "class" => "no_answer", "error" => error.message }
+        end
+        say("#{op} #{key}: #{payload['ok'] ? MachineRole.cut(JSON.generate(payload['result']), 120) : "#{payload['class']}: #{MachineRole.cut(payload['error'], 160)}"}")
+        run_id = payload["ok"] && payload["result"].is_a?(Hash) ? payload["result"]["run_id"] : nil
+        if op == "queue_job" && !MachineRole.blank?(run_id)
+          @state.watching[run_id] = { "workspace" => payload["result"]["workspace"], "launch" => arguments["launch"], "via" => payload["result"]["via"] }.reject { |_, value| value.nil? }
+        end
+        (@state["checks"] ||= {})[arguments["key"]] = {} if op == "run_check" && payload["ok"]
+        @state.done[key] = payload
+        @state.save
+        payload
+      end
+
+      # Says how each check it started ended, once it has.
+      def watch_checks
+        return unless @checks
+
+        (@state["checks"] ||= {}).keys.each do |key|
+          state = @checks.state(key)
+          next if state == "running"
+
+          # Its files go up first, so the server never hears of a result it cannot read.
+          files = @checks.files(key)
+          files.each do |relative, absolute|
+            begin
+              @server.upload_check(key, relative, File.binread(absolute), Digest::SHA256.file(absolute).hexdigest)
+            rescue ServerClient::Refused, SystemCallError => error
+              say("#{key}: #{relative} was not kept: #{MachineRole.cut(error.message, 160)}") # the check's ending is still said
+            end
+          end
+          emit("check", { "key" => key, "state" => state, "log" => @checks.log(key), "files" => files.size })
+          say("#{key}: #{state}#{" (#{files.size} files kept)" unless files.empty?}")
+          @state["checks"].delete(key)
+          @state.save
+        end
+      end
+
+      # Reports each watched run when what Paneyard says of it has changed. A finished run's
+      # artifacts go up before the event that says it finished, so the server never hears of
+      # a handoff whose files it cannot have.
+      def watch
+        @state.watching.to_a.each do |run_id, entry|
+          run = begin
+            @worker.observe(run_id, entry["workspace"], via: entry["via"], model: entry["model"])
+          rescue Paneyard::Error => error
+            say("#{run_id}: Paneyard could not be asked: #{MachineRole.cut(error.message, 160)}") unless entry["unread"]
+            entry["unread"] = true
+            next
+          end
+          entry.delete("unread")
+          entry["model"] = run["actualModel"] if run["actualModel"]
+          over = TERMINAL.include?(run["status"])
+          upload(entry, run) if over && !entry["uploaded"]
+          digest = Digest::SHA256.hexdigest(JSON.generate(stable(run)))
+          if digest != entry["digest"]
+            entry["digest"] = digest
+            emit("job", { "run" => run })
+            outcome = run["session"].is_a?(Hash) ? run["session"]["outcome"] : nil
+            say("#{run_id}: #{run['status']}#{" (#{outcome})" if outcome}")
+          end
+          @state.watching.delete(run_id) if over
+          @state.save
+        end
+      end
+
+      # The same digest bin/machine kept for the same run: what changes without anything
+      # having happened left out, the keys in the order Paneyard said them.
+      def stable(run)
+        session = run["session"].is_a?(Hash) ? run["session"] : {}
+        run.merge("session" => MachineRole.without(session, *VOLATILE))
+      end
+
+      # Only files Paneyard saved inside this run's own artifacts directory. One that cannot
+      # be read is left out: the server then says which is missing.
+      def upload(entry, run)
+        handoff = run["handoff"].is_a?(Hash) ? run["handoff"] : {}
+        directory = handoff["artifactsDir"].to_s
+        Array(handoff["artifacts"]).each do |artifact|
+          begin
+            source = begin
+              File.realpath(artifact["savedTo"].to_s)
+            rescue SystemCallError
+              nil
+            end
+            inside = begin
+              source && directory.end_with?("/#{run['runId']}/artifacts") && source.start_with?("#{File.realpath(directory)}/")
+            rescue SystemCallError
+              false
+            end
+            unless inside
+              say("#{run['runId']}: #{artifact['path']} is not in its artifacts directory; not uploaded")
+              next
+            end
+            bytes = File.binread(source)
+            @server.upload(entry["launch"], artifact["path"].to_s, bytes, Digest::SHA256.hexdigest(bytes))
+          rescue ServerClient::Refused => error
+            say("#{run['runId']}: #{artifact['path']}: #{error.message}")
+          end
+        end
+        entry["uploaded"] = true
+      end
+
+      # What this machine has, said at the start and when it changes: each tool's version
+      # (nil when it is not installed), whether gh is signed in, and whether its Paneyard
+      # answers.
+      def report_capabilities
+        return if @capabilities_at && @capabilities_at > Time.now - CAPABILITIES_EVERY
+
+        @capabilities_at = Time.now
+        found = @capabilities.call
+        digest = Digest::SHA256.hexdigest(JSON.generate(found))
+        return if digest == @state["capabilities"]
+
+        @state["capabilities"] = digest
+        emit("machine", { "capabilities" => found })
+      end
+    end
+
+    # `gembani machine`: the agent as bin/machine ran it, from this machine's settings. Runs
+    # until it is stopped.
+    def self.run(settings, out: $stdout)
+      raise Problem, "This machine is not signed in to Factory: run `#{PROGRAM} setup` (or `#{PROGRAM} login`)." unless settings.connected?
+
+      out.sync = true
+      say = ->(line) { out.puts "#{Time.now.strftime('%H:%M:%S')} #{line}" }
+      state_file = File.expand_path(Gembani.env("STATE") || STATE_FILE)
+      state = State.new(state_file, log: say)
+      paneyard_url = Paneyard.url
+      out.puts "machine: serving #{settings.url}; Paneyard at #{paneyard_url || 'not found'}"
+      %w[TERM INT].each { |name| trap(name) { exit } }
+      bundled = presence(ENV["GEMBANI_PANEYARD_BUNDLED"])
+      before_url = presence(ENV["GEMBANI_PANEYARD_BEFORE"])
+      before = (Paneyard.new(url: before_url, timeout: 30) if bundled && before_url)
+      if bundled
+        out.puts "machine: jobs go to gembani's own Paneyard #{bundled[0, 12]} (process backend)#{"; runs queued before it are followed in #{before_url}" if before}"
+      end
+      worker = Worker.new(paneyard: Paneyard.new(url: paneyard_url, timeout: 30), bundled: !bundled.nil?, before: before)
+      Agent.new(server: ServerClient.new(url: settings.url, token: settings.token), state: state, worker: worker,
+                capabilities: -> { Capabilities.discover(paneyard: Paneyard.new(url: paneyard_url, timeout: 5), bundled: bundled) },
+                disk: -> { Disk.measure(state_file) }, log: ->(line) { out.puts line }).run
+    end
+  end
+
   # The commands a person types.
   class Cli
     # Where a machine's Paneyard says it is, when PANEYARD_URL does not.
@@ -2406,6 +3340,7 @@ module Gembani
       when "dashboard" then dashboard
       when "work" then work
       when "preview" then preview
+      when "machine" then MachineRole.run(@settings, out: @out) # not in USAGE: `work` runs Lab's bin/machine until this one does all it does
       when "version", "--version" then @out.puts VERSION
       else
         @out.puts USAGE
@@ -2825,7 +3760,8 @@ module Gembani
       File.read(file).strip if File.file?(file)
     end
 
-    # bin/machine, from a checkout of Lab: running jobs is not yet part of this one file.
+    # bin/machine, from a checkout of Lab: what `work` runs until this file's own agent (MachineRole,
+    # `gembani machine`) does all it does; it has no clones or checks yet.
     def machine_role
       File.expand_path("machine", Gembani.env("LAB") ? File.join(Gembani.env("LAB"), "bin") : __dir__)
     end
