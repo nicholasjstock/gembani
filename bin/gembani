@@ -1554,13 +1554,14 @@ module Gembani
   end
 
   # What Lab knows about this machine's jobs, read with its MCP `get` tool and the
-  # machine's token: the budget pools and what waits for them, each job's Lab page, and the
+  # machine's token: what waits on the operator, the budget pools and what waits for them, each job's Lab page, and the
   # workflow run and piece it belongs to. Reads only. Lab being away or refusing is a
   # "problem" said beside whatever was read before, never an error.
   class Lab
     WAIT = 5
     PATIENCE = 20 # seconds one look may take; the rest is read by the next one
-    OPEN_STANDINGS = [ "running", "queued", "waiting on you", "blocked" ].freeze
+    OPEN_STANDINGS = [ "waiting for results", "blocked", "queued", "running", "waiting on you" ].freeze
+    HELD_STANDINGS = [ "waiting for results", "blocked" ].freeze
 
     class Said < Problem; end # a tool that answered with an error
 
@@ -1579,15 +1580,35 @@ module Gembani
       @deadline = Time.now + PATIENCE
       begin
         repositories = cached("repositories", 300) { @server.get("/machine/repositories") }
+        needs_you(view)
         budget(view)
         keys.uniq.each { |key| (found = launch(key)) && view["launches"][key] = found }
         held(view)
+        held_runs(view, repositories)
         places(view, repositories)
       rescue Problem => error
         view["problem"] = error.message
       end
       view["launches"].each { |key, found| found.merge!(@places[key] || {}) }
       view
+    end
+
+    # What one of lab_overview's waits_on_you waits for, in a few words.
+    def self.waits_for(item)
+      # "repository · why": the why alone, and its first line.
+      why = item["line"].to_s.split(" · ", 2).last.to_s.lines.first.to_s.strip
+      case item["badge"]
+      when "merge" then "merge waits for your yes"
+      when "asks" then "asks for your yes"
+      when "open on GitHub" then "waits to be opened on GitHub"
+      when "after merge" then "after-merge steps wait for you"
+      when "over budget" then "waits for a yes past the event budget"
+      when "PR moved" then "PR moved since it was checked"
+      when "needs you" then "its agent waits for an answer"
+      when "stopped", "stuck" then Doing.cut("#{item['badge']}: #{why.delete_prefix("#{item['badge']}: ")}")
+      when "waiting" then Doing.cut(why)
+      else item["badge"] || Doing.cut(why)
+      end
     end
 
     private
@@ -1602,7 +1623,11 @@ module Gembani
     end
 
     def get(kind, arguments = {})
-      line = JSON.generate("jsonrpc" => "2.0", "id" => 1, "method" => "tools/call", "params" => { "name" => "get", "arguments" => arguments.merge("kind" => kind) })
+      tool("get", arguments.merge("kind" => kind))
+    end
+
+    def tool(name, arguments = {})
+      line = JSON.generate("jsonrpc" => "2.0", "id" => 1, "method" => "tools/call", "params" => { "name" => name, "arguments" => arguments })
       answer = @server.mcp(line, WAIT)
       raise Server::Refused, Server::REFUSED if answer.code.to_i == 401
       raise Server::Unreachable, "Factory answered #{answer.code}." unless answer.code.to_i == 200
@@ -1623,6 +1648,28 @@ module Gembani
       view["blocked"] = Array(found["budget_blocked"])
     rescue Said => error
       view["notes"] << "Lab's budget was not read: #{error.message}"
+    end
+
+    # Lab says what each waits for but not since when: a workflow run's age is from its last
+    # change (get workflow_run); anything else has none. view["needs_you"] is set only when
+    # the list was read, so one that was not is never taken for an empty one.
+    def needs_you(view)
+      found = cached("overview", 15) { tool("lab_overview") }
+      view["needs_you"] = Array(found["waits_on_you"]).map do |item|
+        id = item["run_id"] || item["url"].to_s[%r{/workflows/runs/(\d+)}, 1]&.to_i
+        { "title" => item["title"], "what" => self.class.waits_for(item), "url" => item["url"], "since" => id && changed(id) }
+      end
+    rescue Problem => error
+      view["needs_you_problem"] = error.message
+    end
+
+    # nil when it could not be read: an item without its age is still listed.
+    def changed(run_id)
+      return @cache.dig("run #{run_id}", 1, "last_change_at") if Time.now > @deadline
+
+      cached("run #{run_id}", 30) { get("workflow_run", "run_id" => run_id) }["last_change_at"]
+    rescue Problem
+      nil
     end
 
     # A job that ended is read once; one still going, again after half a minute.
@@ -1647,12 +1694,13 @@ module Gembani
     # server's own, and said to be.
     def held(view)
       mine = @cache["repositories"] && @cache["repositories"][1]["machine"]
+      pools = view["pools"].to_h { |pool| [ pool["pool"], pool ] }
       Array(view.delete("blocked")).first(30).each do |job|
         found = launch(job["key"]) || {}
         next if found["machine"] && found["machine"] != mine
 
-        view["held"] << { "key" => job["key"], "title" => job["title"], "url" => found["job_url"], "lab_run" => job["run_id"],
-          "reason" => "waiting for the execution budget (pool #{job['pool']})#{found['machine'] ? '' : ', for the Lab server\'s own Paneyard'}" }
+        view["held"] << { "key" => job["key"], "title" => job["title"], "url" => found["job_url"] || "#{@settings.url}/launches/#{job['key']}",
+          "lab_run" => job["run_id"], "reason" => "#{Waits.budget(job, pools[job['pool']])}#{for_server(found)}" }
       end
       view["launches"].values.each do |first|
         Array(first["then"]).each do |job|
@@ -1664,6 +1712,51 @@ module Gembani
       end
     end
 
+    def for_server(found) = found["machine"] ? "" : ", for the Lab server's own Paneyard"
+
+    # Runs held for another run's result or an upstream step have no job yet: the work
+    # graph lists them, and each run says whose machine it is.
+    def held_runs(view, repositories)
+      nodes = graphs(view, repositories).select { |node| !node["project"] && HELD_STANDINGS.include?(node["standing"]) }
+      nodes.uniq { |node| node["run_id"] }.first(20).each do |node|
+        id = node["run_id"]
+        if Time.now > @deadline && !@cache["run #{id}"]
+          view["notes"] << "Not every held run is read yet."
+          break
+        end
+        begin
+          found = cached("run #{id}", 30) { get("workflow_run", "run_id" => id) }
+        rescue Said => error
+          view["notes"] << "Lab's run ##{id} was not read: #{error.message}"
+          next
+        end
+        next if found["machine"] && found["machine"] != repositories["machine"]
+
+        url = found["url"] || "#{@settings.url}/workflows/runs/#{id}"
+        next if Array(view["needs_you"]).any? { |item| item["url"] == url }
+
+        view["held"] << { "title" => node["title"], "url" => url, "lab_run" => id, "reason" => "#{Waits.run(node)}#{for_server(found)}" }
+      end
+    end
+
+    # The work of every project this machine keeps, each graph read once in half a minute.
+    def graphs(view, repositories)
+      Array(repositories["repositories"]).flat_map do |repository|
+        name = repository["name"]
+        if Time.now > @deadline && !@cache["graph #{name}"]
+          view["notes"] << "Not every project's work is read yet."
+          break []
+        end
+
+        begin
+          Array(cached("graph #{name}", 30) { get("work_graph", "repository" => name) }["work"])
+        rescue Said => error
+          view["notes"] << "Lab's work of #{name} was not read: #{error.message}"
+          []
+        end
+      end
+    end
+
     # Which workflow run and piece each job is: Lab says it on the run (its steps name
     # their jobs), so runs are read, the open ones first and then the newest, until each
     # job is found. A run that ended is read once.
@@ -1671,16 +1764,8 @@ module Gembani
       wanted = view["launches"].keys - @places.keys
       return if wanted.empty?
 
-      names = Array(repositories["repositories"]).map { |each| each["name"] }
-      runs = names.flat_map do |name|
-        break [] if Time.now > @deadline
-
-        begin
-          Array(cached("graph #{name}", 30) { get("work_graph", "repository" => name) }["work"])
-        rescue Said
-          []
-        end
-      end
+      runs = graphs(view, repositories)
+      view["notes"].uniq!
       runs.sort_by { |run| [ OPEN_STANDINGS.include?(run["standing"]) ? 0 : 1, -run["run_id"].to_i ] }.first(40).each do |run|
         break if wanted.empty? || Time.now > @deadline
 
@@ -1696,6 +1781,77 @@ module Gembani
         end
         wanted -= @places.keys
       end
+    end
+  end
+
+  # Why something of Lab's waits, in plain words: a job in its execution queue, from its
+  # pool as Lab reports it (get execution_budget), with Lab's own words where only it
+  # knows; a held run, from its place in the work graph.
+  module Waits
+    def self.budget(job, pool)
+      name = "pool #{job['pool']}"
+      said = job["waiting_because"].to_s
+      return "Lab cannot start it: #{said}" if said.match?(/\Amachine |is not configured\z/)
+      return "waiting for the execution budget#{said.empty? ? " (#{name})" : ": #{said}"}" unless pool
+
+      spent = Array(pool["spending_windows"]).select { |window| window["available_slots"] == 0 }
+      return spending(name, spent) unless spent.empty?
+      return "waiting for a fresh usage reading for #{name}: #{pool['target_reason']}" if pool["target_reason"]
+
+      admitted = (pool["admitted_concurrency"] || pool["active_concurrency"]).to_i
+      target = pool["target_concurrency"]
+      return "waiting for the execution budget (#{name})" unless target
+
+      if admitted < target
+        return "#{name} has a slot: it starts at Lab's next look" if said.empty? || said.include?("has a slot")
+
+        return "behind jobs ahead of it in the queue for #{name}"
+      end
+      full(name, pool, admitted, target)
+    end
+
+    # The windows that hold the pool at its target say when more can start.
+    def self.full(name, pool, admitted, target)
+      windows = Array(pool["windows"]).select { |window| window["concurrency"] == target }
+      used_up = target.zero? ? windows.reject { |window| window["next_start_at"] } : []
+      unless used_up.empty?
+        window = used_up.max_by { |each| each["resets_at"].to_s }
+        reserve = pool["reserved_fraction"].to_f.positive? ? ", #{NowText.percent(pool['reserved_fraction'])} kept in reserve" : ""
+        return "the #{window['id']} window of #{name} is used up (#{NowText.percent(window['used_fraction'])} used#{reserve})" \
+          "#{"; it resets #{time(window['resets_at'])}" if window['resets_at']}"
+      end
+
+      words = target.zero? ? "#{name} is pacing its usage window: nothing can start yet" : "#{name} is full: #{admitted} of #{target} places taken"
+      start = windows.filter_map { |window| window["next_start_at"] }.max
+      return "#{words}; the next job can start #{time(start)}" if start
+
+      window = windows.first
+      window ? "#{words} (the #{window['id']} window allows #{target} at #{NowText.percent(window['used_fraction'])} used)" : words
+    end
+
+    def self.spending(name, windows)
+      window = windows.max_by { |each| each["resets_at"].to_s }
+      format("the %s spending limit of %s is reached ($%.2f left of $%.2f, too little for another job)", window["id"], name,
+        window["remaining_usd"].to_f, window["limit_usd"].to_f) + (window["resets_at"] ? "; it resets #{time(window['resets_at'])}" : "")
+    end
+
+    # "in 2h 5m (16:30)", in this machine's time, with the day when it is not today.
+    def self.time(said)
+      at = Time.parse(said.to_s).localtime
+      clock = at.strftime(at.strftime("%F") == Time.now.strftime("%F") ? "%H:%M" : "%a %-d %b %H:%M")
+      at <= Time.now ? "now (#{clock})" : "in #{NowText.duration(at - Time.now)} (#{clock})"
+    rescue ArgumentError
+      "at #{said}"
+    end
+
+    def self.run(node)
+      where = node["where"].to_s.delete_prefix("held: ")
+      return Doing.cut(where) if where.start_with?("blocked:")
+
+      waits = Array(node["takes"]).reject { |take| %w[consumed available].include?(take["state"]) || !take["run_id"] }.map do |take|
+        [ nil, "complete" ].include?(take["result"]) ? "run ##{take['run_id']} finishes" : "run ##{take['run_id']}'s #{take['result']} passes"
+      end
+      waits.empty? ? "held: #{Doing.cut(where)}" : "held until #{waits.uniq.join(' and ')}"
     end
   end
 
@@ -1756,6 +1912,8 @@ module Gembani
     ENDED = %w[completed failed stopped].freeze
     FINISHED = 10
     TAIL = 40
+    SLOW_FINISH = 60 # Paneyard closes a finished job about 5 seconds after job_finished
+    READ = 500 # as much as Paneyard gives at once: the call still running may be above the tail shown
 
     def initialize(paneyard)
       @paneyard = paneyard
@@ -1785,11 +1943,42 @@ module Gembani
         next unless (found = launches[job["lab_key"]])
 
         job["lab"] = found.select { |key, _| %w[run_id run_title piece url job_url].include?(key) }
-        job["cost"] ||= found["spent"] if job.key?("cost")
+        # Lab's "0 turns" is a first turn that has not ended: the job's "live" says that.
+        job["cost"] ||= found["spent"] if job.key?("cost") && !(job.key?("doing") && found["spent"].to_s.match?(/(\A|· )0 turns\z/))
       end
-      view["held"] = Array(lab["held"]).reject { |held| (view["running"] + view["queued"]).any? { |job| job["lab_key"] == held["key"] } }
+      view["held"] = Array(lab["held"]).reject { |held| held["key"] && (view["running"] + view["queued"]).any? { |job| job["lab_key"] == held["key"] } }
       view["lab"] = lab.select { |key, _| %w[url problem pools notes].include?(key) }
+      needs_you(view, lab)
+      idle(view, lab)
       view
+    end
+
+    # Said only of what was read: a Lab not (wholly) read may hold something.
+    def self.idle(view, lab)
+      return unless view.dig("paneyard", "url") && !view.dig("paneyard", "problem")
+      return unless (view["running"] + view["queued"] + view["held"]).empty?
+
+      view["idle"] = lab["problem"] || !Array(lab["notes"]).empty? ? "Nothing running, and nothing waiting in Paneyard. What waits in Lab is not all known." : "Nothing running and nothing waiting."
+    end
+
+    # What waits on the operator: this machine's jobs whose agent waits for an answer or
+    # that wait to be ended, then Lab's list; and the page's title, which counts them.
+    def self.needs_you(view, lab)
+      read = lab["needs_you"]
+      mine = view["running"].select { |job| job["agent_status"] == "blocked" || job["waits"] }.reject do |job|
+        Array(read).any? { |item| item["url"].to_s.include?(job["run_id"]) }
+      end
+      view["needs_you"] = mine.map do |job|
+        answer = job["agent_status"] == "blocked"
+        { "title" => job["title"], "what" => answer ? "its agent waits for an answer" : job["state"],
+          "url" => job.dig("lab", "job_url") || job.dig("lab", "url"), "since" => answer ? job["since"] : job["waits_since"] }
+      end + Array(read)
+      unless read
+        why = lab["needs_you_problem"] || lab["problem"]
+        view["needs_you_unread"] = why == "not read yet" ? "Lab is not read yet." : "Lab could not be read: #{Now.plain(why).split.join(' ')}"
+      end
+      count = view["needs_you"].size
+      view["title"] = "#{"(#{count}) " if count.positive?}gembani: this machine"
     end
 
     private
@@ -1848,15 +2037,43 @@ module Gembani
     def running_job(workspace, run)
       session = run["session"] || {}
       entry = job(workspace, run).merge("agent_status" => session["agentStatus"], "since" => run["startedAt"],
-        "cost" => cost(session), "attach" => session.dig("attach", "command"), "tail" => [], "cancel" => true)
-      detail = @paneyard.call("get_run", "runId" => run["runId"], "workspace" => workspace, "transcriptFrom" => -TAIL)
+        "cost" => cost(session), "attach" => session.dig("attach", "command"), "tail" => [], "cancel" => true,
+        "doing" => "what it is doing is not known", "live" => live(run, session))
+      detail = @paneyard.call("get_run", "runId" => run["runId"], "workspace" => workspace, "transcriptFrom" => -READ)
       entry["worktree"] = detail["worktree"]
       lines = detail.dig("transcript", "lines") || detail["transcriptTail"].to_s.lines
-      entry["tail"] = lines.last(TAIL).map { |line| Now.plain(line)[0, 300] }
+      entry["doing"] = run["kind"] == "command" ? "running its command" : Doing.line(lines, entry["worktree"]) || entry["doing"]
+      entry["tail"] = lines.last(TAIL).map { |line| Now.plain(Doing.decoded(line))[0, 300] }
       entry["tail_note"] = "Paneyard gives no log for a #{run['backend'] || 'herdr'} job: see it in herdr." if entry["tail"].empty? && run["backend"] != "process"
-      entry
+      reported(entry, run, detail)
     rescue Problem => error
-      entry.merge("tail_note" => error.message)
+      reported(entry.merge("tail_note" => error.message), run, {})
+    end
+
+    # What Paneyard's "awaiting_review" means for a job that has not ended. Once job_finished
+    # was accepted (finalization requested, or a handoff) Paneyard closes it by itself.
+    # Otherwise an operator_review job waits for its person, and a local_handoff one only
+    # reported progress (report_idle, which leaves an outcome too) and goes on.
+    def reported(entry, run, detail)
+      return entry unless (detail["status"] || run["status"]) == "awaiting_review" && run["kind"] != "command"
+
+      session = detail["session"] || run["session"] || {}
+      handoff = detail["handoff"] || {}
+      requested = session["finalizationRequestedAt"]
+      if requested || handoff["commit"]
+        commit = handoff["commit"].to_s[0, 7]
+        said = "finishing: handing over its #{commit.empty? ? 'work' : "commit #{commit}"}"
+        said += " (outcome: #{session['outcome']})" if session["outcome"]
+        if requested && Time.now - Time.parse(requested) > SLOW_FINISH
+          said += "; finishing for #{NowText.age(requested)}: Paneyard has not closed it yet"
+        end
+        entry.merge("state" => "finishing", "doing" => said, "agent_status" => nil)
+      elsif (detail["finishPolicy"] || run["finishPolicy"]) != "local_handoff"
+        entry.merge("state" => "waits for you to end it", "doing" => "waits for you to end it", "waits" => true,
+          "waits_since" => Array(detail["checkpoints"]).last&.fetch("at", nil))
+      else
+        entry
+      end
     end
 
     # Terminal text without its escape sequences and control characters.
@@ -1877,6 +2094,16 @@ module Gembani
     def queued_at(id)
       parts = id.to_s.match(/\Arun-(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)-/)
       parts && Time.utc(*parts.captures.map(&:to_i)).iso8601
+    end
+
+    # What is known of a first turn still running, which has no cost yet; else nil.
+    def live(run, session)
+      usage = session["usage"] || {}
+      return if run["kind"] == "command" || usage["costUsd"] || usage["turns"].to_i.positive?
+      return "turns and cost not known" unless run["backend"] == "process"
+
+      tokens = usage["inputTokens"].to_i + usage["outputTokens"].to_i
+      "first turn, #{NowText.age(run['startedAt'])} so far, #{tokens.positive? ? "#{tokens} tokens so far" : 'tokens and cost not known until it ends'}"
     end
 
     def cost(session)
@@ -1921,19 +2148,102 @@ module Gembani
     end
   end
 
+  # What a running job's agent is doing now, in one line, from Paneyard's rendering of its
+  # transcript: "* Name {input as JSON, maybe clipped}" (codex: "$ command"), "  -> result",
+  # the agent's text and "[...]" notes. No line says when, and a result's later lines look
+  # like text: only what follows a clipped result, or the turn's start, is taken for text.
+  module Doing
+    CALL = /\A\* ([A-Za-z_][\w.-]*) (\{.*)\z/
+    SHOWN = 100
+
+    def self.line(lines, worktree = nil)
+      doing = nil
+      result = false
+      lines.each do |raw|
+        line = raw.to_s.scrub.chomp
+        if (call = CALL.match(line))
+          doing, result = describe(call[1], call[2], worktree), false
+        elsif line.start_with?("$ ")
+          doing, result = "running `#{cut(line[2..])}`", false
+        elsif line.start_with?("* changed ")
+          doing, result = "editing #{cut(short(line.delete_prefix('* changed '), worktree))}", false
+        elsif line.start_with?("  -> ")
+          result = true
+          result = :closed if line.end_with?(" [...]")
+        elsif line.start_with?("> ") || line.match?(MachineRole::Paneyard::SESSION_LINE) || line.start_with?("[codex thread ")
+          doing, result = "thinking", :closed
+        elsif line.match?(/\A\[(turn |session process exited)/)
+          doing, result = "its turn has ended", false
+        elsif result == :closed && !line.strip.empty?
+          doing = "writing its answer"
+        elsif result && line.end_with?(" [...]")
+          result = :closed
+        end
+      end
+      doing || ("writing its answer" if lines.any? { |line| !line.to_s.strip.empty? })
+    end
+
+    def self.describe(name, input, worktree)
+      path = field(input, "file_path") || field(input, "notebook_path") || field(input, "path")
+      case name
+      when "Bash" then (command = field(input, "command")) && "running `#{cut(command)}`"
+      when "Read" then path && "reading #{cut(short(path, worktree))}"
+      when "Edit", "MultiEdit", "NotebookEdit" then path && "editing #{cut(short(path, worktree))}"
+      when "Write" then path && "writing #{cut(short(path, worktree))}"
+      when "Grep", "Glob" then (pattern = field(input, "pattern")) && "searching for #{cut(pattern)}"
+      end || "using #{name.split('__').last}"
+    end
+
+    # One string field of a call's input, which Paneyard may have clipped part way.
+    def self.field(input, name)
+      found = input.match(/"#{name}":"((?:\\.|[^"\\])*)("?)/)
+      return unless found
+
+      closed = !found[2].empty?
+      text = closed ? found[1] : found[1].delete_suffix(" [...]").sub(/\\(u\h{0,3})?\z/, "")
+      value = unescape(text) { |letter| " " if "nrtbf".include?(letter) }
+      closed ? value : "#{value}…"
+    end
+
+    # A call's line with its JSON escapes read (\n and \t stay, so it stays one line).
+    def self.decoded(line)
+      line.to_s.scrub.match?(CALL) ? unescape(line.scrub) : line
+    end
+
+    def self.unescape(text)
+      text.gsub(/\\u(\h{4})|\\(.)/) do
+        code, letter = Regexp.last_match(1), Regexp.last_match(2)
+        next [ code.hex ].pack("U").scrub if code
+
+        (block_given? && yield(letter)) || ('"\\/'.include?(letter) ? letter : "\\#{letter}")
+      end
+    end
+
+    def self.short(path, worktree)
+      worktree ? path.gsub("#{worktree}/", "") : path
+    end
+
+    def self.cut(text)
+      text = Now.plain(text).split.join(" ")
+      text.length > SHOWN ? "#{text[0, SHOWN - 1]}…" : text
+    end
+  end
+
   # The same view, as `status` prints it.
   module NowText
     def self.lines(view, tail: 3)
-      said = []
+      said = needs_you(view)
       paneyard = view["paneyard"]
       said << "Paneyard: #{paneyard['problem']}" if paneyard["problem"]
       if paneyard["url"] && !paneyard["problem"]
         slots = view["slots"]
         said << "Slots: #{slots['in_flight']} of #{slots['limit']} in use#{" (#{slots['elsewhere']} on other machines)" if slots['elsewhere'].to_i.positive?}"
-        said << "Running (#{view['running'].size}):"
+        said << "Running (#{view['running'].size}):" unless view["running"].empty?
         view["running"].each do |job|
           said << "  #{job['workspace']}  #{job['title']}"
-          said << "    #{job['run_id']}  #{model(job)}  #{job['agent_status'] || job['status']}  for #{age(job['since'])}#{"  #{job['cost']}" if job['cost']}"
+          time = job["state"] ? "started #{age(job['since'])} ago" : "for #{age(job['since'])}"
+          said << "    #{job['run_id']}  #{model(job)}  #{state(job)}  #{time}#{"  #{job['cost']}" if job['cost']}"
+          said << "    now: #{job['doing']}#{"  (#{job['live']})" if job['live']}"
           said << "    #{lab_line(job)}" if job["lab"]
           job["tail"].last(tail).each { |line| said << "    | #{line[0, 160]}" }
           said << "    #{job['tail_note']}" if job["tail_note"]
@@ -1941,7 +2251,7 @@ module Gembani
         end
       end
       unless view["queued"].empty? && view["held"].empty?
-        said << "Queued and held (#{view['queued'].size + view['held'].size}):"
+        said << "Waiting (#{view['queued'].size + view['held'].size}):"
         view["queued"].each do |job|
           said << "  #{job['workspace']}  #{job['title']}"
           said << "    #{job['run_id']}  #{model(job)}  #{job['reason']}"
@@ -1952,6 +2262,7 @@ module Gembani
           said << "    #{job['reason']}  #{job['url']}"
         end
       end
+      said << view["idle"] if view["idle"]
       view["subscription"].each do |usage|
         windows = usage["windows"].map { |window| "#{window['id']} #{percent(window['used'])}#{" (resets in #{age(window['resets_at'], until_then: true)})" if window['resets_at']}" }
         said << "Subscription, #{usage['driver']}: #{windows.join(', ')}"
@@ -1976,6 +2287,18 @@ module Gembani
       said.map { |line| Now.plain(line) }
     end
 
+    def self.needs_you(view)
+      items = view["needs_you"]
+      said = [ "Needs you#{" (#{items.size})" unless items.empty?}:" ]
+      items.each do |item|
+        said << "  #{item['title']}"
+        said << "    #{item['what']}#{"  #{age(item['since'])}" if item['since']}#{"  #{item['url']}" if item['url']}"
+      end
+      said << "  #{view['needs_you_unread']}" if view["needs_you_unread"]
+      said << "  Nothing." if items.empty? && !view["needs_you_unread"]
+      said
+    end
+
     def self.machine(found)
       said = []
       parts = []
@@ -1995,6 +2318,11 @@ module Gembani
       return "Lab run ##{lab['run_id']} #{lab['run_title']}, piece #{lab['piece']}: #{lab['url']}" if lab["run_id"]
 
       "Lab job: #{lab['job_url']}"
+    end
+
+    # A job's state in plain words; Paneyard's own status word stays in the data.
+    def self.state(job)
+      job["state"] || job["agent_status"] || (job["status"] == "launching" ? "starting" : "running")
     end
 
     def self.model(job)
@@ -2180,7 +2508,7 @@ module Gembani
     def cancel(asked)
       found, now = job(asked)
       queued = now["status"] == "queued"
-      raise Problem, "#{found['run_id']} is #{now['status']} now, not what the page showed: look again." unless queued == (asked["queued"] == true)
+      raise Problem, "#{found['run_id']} is #{queued ? 'queued' : 'no longer queued'} now, not what the page showed: look again." unless queued == (asked["queued"] == true)
 
       tool = queued || now["kind"] == "command" ? "cancel_run" : "close_session"
       @paneyard.call(tool, "runId" => found["run_id"], "workspace" => found["workspace"])
@@ -2255,7 +2583,20 @@ module Gembani
       <script nonce="NONCE">
       "use strict";
       const key = new URLSearchParams(location.search).get("key");
-      const scrolled = {};
+      const scrolled = {}, opened = new Set();
+      const follow = (pre) => { pre.scrollTop = scrolled[pre.dataset.run] ?? pre.scrollHeight; };
+      function log(job) {
+        const pre = el("pre", {"data-run": job.run_id}, job.tail.join("\n"));
+        const node = el("details", null, el("summary", {class: "dim"}, "log"),
+          el("div", {class: "dim"}, "Paneyard status: " + job.status), job.tail.length ? pre : null);
+        node.open = opened.has(job.run_id);
+        node.addEventListener("toggle", () => {
+          if (!node.isConnected) return;
+          if (!node.open) opened.delete(job.run_id);
+          else if (!opened.has(job.run_id)) { opened.add(job.run_id); follow(pre); }
+        });
+        return node;
+      }
       function el(tag, attrs, ...children) {
         const node = document.createElement(tag);
         for (const [name, value] of Object.entries(attrs || {})) node.setAttribute(name, value);
@@ -2301,10 +2642,12 @@ module Gembani
       function jobBox(job, queued) {
         const head = el("div", null, el("strong", null, job.title || job.run_id), " " + job.workspace);
         const facts = [job.run_id, [job.driver, job.model].filter(Boolean).join("/"),
-          queued ? job.reason + " (" + ago(job.since) + ")" : (job.agent_status || job.status) + " for " + ago(job.since), job.cost];
-        const box = el("div", {class: "job"}, head, el("div", {class: "dim"}, facts.filter(Boolean).join("  \u00b7  ")), labLine(job));
+          queued ? "queued " + ago(job.since) : job.state ? "started " + ago(job.since) + " ago" :
+            (job.agent_status || (job.status === "launching" ? "starting" : "running")) + " for " + ago(job.since), job.cost, job.live];
+        const box = el("div", {class: "job"}, head, el("div", null, queued ? job.reason : job.doing),
+          el("div", {class: "dim"}, facts.filter(Boolean).join("  \u00b7  ")), labLine(job));
         if (!queued) {
-          if (job.tail.length) box.append(el("pre", {"data-run": job.run_id}, job.tail.join("\n")));
+          box.append(log(job));
           if (job.tail_note) box.append(el("div", {class: "dim"}, job.tail_note));
         }
         box.append(el("div", null, !queued && job.attach ? button("attach", job, false) : null, job.cancel ? button("cancel", job, queued) : null));
@@ -2312,14 +2655,21 @@ module Gembani
       }
       function draw(data) {
         const out = [];
-        const paneyard = data.paneyard, lab = data.lab, slots = data.slots;
+        const paneyard = data.paneyard, lab = data.lab, slots = data.slots, needs = data.needs_you;
+        document.title = data.title;
+        out.push(el("h2", null, "Needs you" + (needs.length ? " (" + needs.length + ")" : "")), ...needs.map((item) => el("div", {class: "job"},
+          el("strong", null, link(item.url, item.title)), el("div", null, item.what + (item.since ? "  \u00b7  " + ago(item.since) : "")))));
+        if (data.needs_you_unread) out.push(el("p", {class: "problem"}, data.needs_you_unread));
+        else if (!needs.length) out.push(el("div", {class: "dim"}, "Nothing."));
         if (paneyard.problem) out.push(el("p", {class: "problem"}, paneyard.problem));
         if (lab.problem) out.push(el("p", {class: "problem"}, "Lab: " + lab.problem + ". This is Paneyard's side alone."));
         if (slots) out.push(el("p", null, "Slots: " + slots.in_flight + " of " + slots.limit + " in use" +
           (slots.elsewhere ? " (" + slots.elsewhere + " on other machines)" : "")));
-        out.push(el("h2", null, "Running (" + data.running.length + ")"), ...data.running.map((job) => jobBox(job, false)));
-        out.push(el("h2", null, "Queued and held (" + (data.queued.length + data.held.length) + ")"), ...data.queued.map((job) => jobBox(job, true)),
-          ...data.held.map((job) => el("div", {class: "job"}, el("strong", null, job.title), el("div", {class: "dim"}, job.reason), link(job.url, "In Lab"))));
+        if (data.running.length) out.push(el("h2", null, "Running (" + data.running.length + ")"), ...data.running.map((job) => jobBox(job, false)));
+        const waiting = data.queued.length + data.held.length;
+        if (waiting) out.push(el("h2", null, "Waiting (" + waiting + ")"), ...data.queued.map((job) => jobBox(job, true)),
+          ...data.held.map((job) => el("div", {class: "job"}, el("strong", null, job.title), el("div", null, job.reason), link(job.url, "In Lab"))));
+        if (data.idle) out.push(el("p", null, data.idle));
         out.push(el("h2", null, "Subscription and budget"));
         for (const usage of data.subscription) for (const window of usage.windows)
           out.push(meter(usage.driver + " " + window.id, window.used, window.resets_at ? "resets in " + ago(window.resets_at, true) : ""));
@@ -2341,11 +2691,10 @@ module Gembani
           el("td", null, job.lab ? link(job.lab.url || job.lab.job_url, "Lab") : "")))));
         for (const note of data.notes.concat(lab.notes || [])) out.push(el("p", {class: "dim"}, note));
         // A log being read keeps its place; one left at the end follows it.
-        for (const pre of document.querySelectorAll("pre[data-run]"))
+        for (const pre of document.querySelectorAll("details[open] > pre[data-run]"))
           scrolled[pre.dataset.run] = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 8 ? null : pre.scrollTop;
         document.getElementById("view").replaceChildren(...out);
-        for (const pre of document.querySelectorAll("pre[data-run]"))
-          pre.scrollTop = scrolled[pre.dataset.run] ?? pre.scrollHeight;
+        for (const pre of document.querySelectorAll("details[open] > pre[data-run]")) follow(pre);
       }
       let timer;
       async function refresh() {
