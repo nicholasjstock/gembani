@@ -1,0 +1,45 @@
+#!/bin/sh
+# A fresh Ubuntu machine in Docker, to try gembani's install and setup on (README).
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+# The image and the kept container are both called this.
+name=${GEMBANI_SANDBOX:-gembani-sandbox}
+url=${GEMBANI_URL:-https://factory.gembani.com}
+tty=
+[ -t 0 ] && tty=-t
+
+usage() {
+  echo "usage: sandbox/sandbox build | fresh [command...] | shell | reset" >&2
+  exit 2
+}
+
+hint() {
+  echo "To try setup: curl -fsSL $url/client/install.sh | sh && gembani setup $url"
+}
+
+action=${1:-}
+[ $# -gt 0 ] && shift
+case $action in
+  build) # WITH_CLAUDE=0: without the Claude CLI
+    docker build --build-arg "WITH_CLAUDE=${WITH_CLAUDE:-1}" -t "$name" "$here" ;;
+  fresh) # a throwaway machine
+    hint
+    exec docker run --rm -i $tty -e "GEMBANI_URL=$url" "$name" "$@" ;;
+  shell) # the same kept machine each time, with the GEMBANI_URL it was made with
+    if ! docker container inspect "$name" >/dev/null 2>&1; then
+      hint
+      exec docker run -i $tty --name "$name" -e "GEMBANI_URL=$url" "$name"
+    elif [ "$(docker container inspect -f '{{.State.Running}}' "$name")" = true ]; then
+      exec docker exec -i $tty "$name" bash -l
+    else
+      exec docker start -a -i "$name"
+    fi ;;
+  reset) # throw the kept machine away
+    if docker container inspect "$name" >/dev/null 2>&1; then
+      docker rm -f "$name" >/dev/null
+      echo "Removed the container $name. If it was signed in to Factory, revoke it on the Machines page."
+    else
+      echo "There is no container $name."
+    fi ;;
+  *) usage ;;
+esac

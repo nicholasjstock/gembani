@@ -152,6 +152,34 @@ class GembaniPaneyardTest < ClientTest
     wait_for_agent
   end
 
+  test "a machine with no timezone data is told so by work, status and doctor, and no Paneyard is installed or started" do
+    bare = { "GEMBANI_ZONEINFO" => File.join(@sandbox, "no-zoneinfo") }
+    how = "this machine has no timezone data (/usr/share/zoneinfo): `sudo apt install tzdata`"
+    said = client("work", success: false, **bare.transform_keys(&:to_sym))
+    assert_match "This machine does not run jobs: it needs", said
+    assert_match "tzdata: gembani's own Paneyard does not start without it, and #{how}", said
+    assert_not File.exist?(@versions)
+    %w[status doctor].each do |command|
+      said = client(command, **bare.transform_keys(&:to_sym))
+      assert_match "It cannot run jobs: tzdata missing", said
+      assert_match "It cannot start here: #{how}", said
+    end
+    assert_no_match "tzdata", client("status")
+  end
+
+  test "a Paneyard that ends as it starts is told with the line of its log that says why" do
+    FileUtils.mkdir_p(File.join(@state, "storage"))
+    File.write(File.join(@state, "storage", "crash"), <<~LOG)
+      bin/rails aborted!
+      TZInfo::DataSourceNotFound: tzinfo-data is not present. (TZInfo::DataSourceNotFound)
+      /gems/tzinfo/data_source.rb:159:in `create_default_data_source'
+      Tasks: TOP => db:prepare
+      (See full trace by running task with --trace)
+    LOG
+    start_work
+    wait_for(/ended as it started \(exit 3\); its log: \S+\n\s+The last error there: TZInfo::DataSourceNotFound: tzinfo-data is not present\. \(TZInfo::DataSourceNotFound\)/)
+  end
+
   test "a failed install leaves nothing that counts as installed; the pin is the commit, checked" do
     File.write(@file, "GEMBANI_PANEYARD=bundled\n", mode: "a")
     pin(@client, "c" * 40)

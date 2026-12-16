@@ -34,7 +34,11 @@ module FakePaneyardOrigin
         require "json"
         storage = ENV.fetch("PANEYARD_STORAGE_DIR")
         File.write(File.join(storage, "env.json"), JSON.generate(ENV.to_h))
-        exit 3 if File.exist?(File.join(storage, "crash"))
+        crash = File.join(storage, "crash")
+        if File.exist?(crash)
+          warn File.read(crash)
+          exit 3
+        end
         server = TCPServer.new(ENV.fetch("BINDING"), Integer(ENV.fetch("PORT")))
         trap("TERM") do
           agent = File.join(storage, "agent_pid")

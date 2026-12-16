@@ -11,6 +11,8 @@ class FactoryNowTest < ClientTest
     attr_accessor :limit, :queued_status, :lines, :usage, :agent_status, :idle
     # Laid over the running job: what list_runs and get_run say, and what only get_run does.
     attr_accessor :reported, :detail
+    # A fresh Paneyard has no workspace; list_runners says the capacity then (or, older, nothing).
+    attr_accessor :fresh, :capacity
 
     def initialize(checkout, worktree)
       @checkout = checkout
@@ -39,8 +41,8 @@ class FactoryNowTest < ClientTest
 
     private
 
-    def list_workspaces(_) = { "workspaces" => [ { "name" => "sim", "repositoryPath" => @checkout } ] }
-    def list_runners(_) = { "runners" => [ { "name" => "local", "kind" => "local" }, { "name" => "laptop", "kind" => "remote" } ] }
+    def list_workspaces(_) = { "workspaces" => fresh ? [] : [ { "name" => "sim", "repositoryPath" => @checkout } ] }
+    def list_runners(_) = { "runners" => [ { "name" => "local", "kind" => "local" }, { "name" => "laptop", "kind" => "remote" } ], "capacity" => capacity }.compact
     def cancel_run(_) = {}
     def close_session(_) = {}
 
@@ -234,6 +236,15 @@ class FactoryNowTest < ClientTest
     assert_match "Factory's projects are not known", said
     assert_empty @paneyard.changes, "status only reads"
     assert_no_match(/secret-token|Authorization/i, @paneyard.heads.join, "the Lab token never goes to Paneyard")
+  end
+
+  test "status says the slots of a Paneyard with no workspace yet, or that it does not know them" do
+    lab_at(@nowhere)
+    @paneyard.fresh = true
+    @paneyard.capacity = { "limit" => 2, "inFlight" => 0 }
+    assert_match "Slots: 0 of 2 in use\n", status
+    @paneyard.capacity = nil
+    assert_match "Slots: not known (Paneyard did not say).", status
   end
 
   test "status says which log lines it was asked for, and why a job is queued when slots are free" do

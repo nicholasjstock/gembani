@@ -30,7 +30,7 @@ class FactoryProgramTest < ClientTest
   test "the local MCP server adds a source tool, answered on the machine from its own clone at origin's base" do
     listed, called = mcp({ jsonrpc: "2.0", id: 1, method: "tools/list" },
       { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "source", arguments: { project: "sim" } } })
-    assert_equal %w[get source preview preview_list preview_stop preview_log], listed.dig("result", "tools").map { |tool| tool["name"] }
+    assert_equal %w[get source preview preview_list preview_stop preview_log checkout checkout_list checkout_remove], listed.dig("result", "tools").map { |tool| tool["name"] }
     project = only(called.dig("result", "structuredContent", "projects"))
     assert_equal [ "sim", File.join(@source, "sim"), @first ], project.values_at("project", "path", "commit")
     assert_equal "one", File.read(File.join(@source, "sim", "README.md"))
@@ -69,7 +69,8 @@ class FactoryProgramTest < ClientTest
     File.write(File.join(fake, "git"), "#!/bin/sh\necho \"$*\" >> #{@sandbox}/git.log\necho 'fatal: no' >&2\nexit 128\n")
     File.chmod(0o755, File.join(fake, "git"))
     said, = Open3.capture2e(@client_env.merge("PATH" => "#{fake}:#{ENV['PATH']}"), "ruby", program, "sync")
-    assert_match "PROBLEM: git clone failed: fatal: no This machine's git cannot read https://github.com/nobody-at-all/no-such-repository.git: sign it in", said
+    assert_match "sim: #{File.join(@source, 'sim')} (not cloned: this machine's git cannot read it)", said
+    assert_match "gh auth setup-git", said
     tried = File.readlines(File.join(@sandbox, "git.log")).grep(/clone/).map { |line| line.split[-2] }
     assert_equal [ "https://github.com/nobody-at-all/no-such-repository.git", "git@github.com:nobody-at-all/no-such-repository.git" ], tried
   end
@@ -84,6 +85,38 @@ class FactoryProgramTest < ClientTest
     end
     assert_equal "two", File.read(File.join(@source, "sim", "README.md")), "nobody asked: it had fetched a moment before, and followed anyway"
     assert_not_includes @seen.map(&:first), "POST /mcp"
+  end
+
+  test "setup finds out once that git cannot read a private repository, says how to sign git in, and does not say all is ready" do
+    private_origin = File.join(@sandbox, "private.git")
+    @projects += %w[secret hidden].map { |name| { name: name, origin: private_origin, base_branch: "main", branches: [] } }
+    tools = tools_without_gh
+    environment = @client_env.merge("GEMBANI_TOKEN" => "fm_good", "PATH" => tools)
+    said, status = Open3.capture2e(environment, "ruby", program, "setup", "--url", @server.url, "--no-claude")
+    assert status.success?, said
+    assert_equal 1, said.scan("GitHub: this machine's git cannot read 2 repositories of your projects, so secret, hidden are not cloned.").size, said
+    assert_equal 1, said.scan("gh auth login\n").size, "the how is said once, not once per repository"
+    assert_operator said.index("gh auth setup-git"), :<, said.index("  sim: "), "a step of its own, before cloning"
+    assert_match "gh (GitHub's command line) is not installed: `sudo apt install gh`, `brew install gh`, or https://cli.github.com.", said
+    assert_match "main at #{@first[0, 12]}", said, "what it can read is cloned"
+    assert_match(/Setup is not finished: 2 of 3 projects were not cloned \(secret, hidden\)\. To get them: install gh .*`gh auth login` and `gh auth setup-git` \(or add an SSH key\), then `gembani sync`\.\n\z/, said)
+    assert_no_match "can use Factory from Claude now", said
+
+    status_said, = Open3.capture2e(environment, "ruby", program, "status")
+    assert_match "so secret, hidden are not cloned.", status_said
+    assert_match "Then: gembani sync", status_said
+
+    File.write(File.join(tools, "gh"), "#!/bin/sh\necho called >> #{@sandbox}/gh.log\n", perm: 0o755)
+    said, = Open3.capture2e(environment, "ruby", program, "sync")
+    assert_match "Sign git in with gh", said
+    assert_no_match "not installed", said
+    assert_not File.exist?(File.join(@sandbox, "gh.log")), "gembani neither runs gh nor signs anything in"
+
+    system("git", "clone", "--quiet", "--bare", @origin, private_origin, exception: true) # signed in now
+    said, = Open3.capture2e(environment, "ruby", program, "setup", "--url", @server.url, "--no-claude")
+    assert_match "GitHub: this machine's git can read the projects' repositories.", said
+    assert_match "This machine can use Factory from Claude now.", said
+    assert_no_match "not cloned", said
   end
 
   test "setup saves where the server is and the token for the owner alone, fetches the source, and never shows the token" do
@@ -206,6 +239,16 @@ class FactoryProgramTest < ClientTest
   private
 
   def program = PROGRAM
+
+  # A PATH with git and ruby and no gh, whatever this machine has.
+  def tools_without_gh
+    tools = File.join(@sandbox, "tools")
+    FileUtils.mkdir_p(tools)
+    git = ENV["PATH"].split(":").map { |directory| File.join(directory, "git") }.find { |file| File.executable?(file) }
+    File.symlink(git, File.join(tools, "git"))
+    File.symlink(RbConfig.ruby, File.join(tools, "ruby"))
+    tools
+  end
 
   def commit(files)
     files.each { |name, text| File.write(File.join(@work, name), text) }

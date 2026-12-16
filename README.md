@@ -2,7 +2,7 @@
 
 gembani is the one program a person installs to use Factory from their machine. It signs the machine in, keeps a
 read-only copy of each of your projects' source there, connects Claude Code to Factory, and serves a pull request
-or branch on localhost for you to look at.
+or branch on localhost for you to look at, or copies any change for your agent to run.
 
 It is one file of plain Ruby (`bin/gembani`), standard library only, with no secret in it. You need Ruby 3.0 or
 newer (no gems, no Bundler), git that can read your repositories on GitHub, and the address of a Factory server.
@@ -43,7 +43,7 @@ numbered events; if the server is away the machine carries on and reports later.
 `gembani login` (or `setup`) shows a one-time code; you approve the machine in the browser, signed in with GitHub,
 and the machine gets a token, kept in `~/.config/gembani/machine.env`. The server keeps only a digest of it. The
 machine is yours: only your work runs on it. `gembani mcp` is a local stdio MCP server for Claude Code: it adds
-the machine's token and relays to the server's MCP, and answers a few tools itself (source, previews). The token is
+the machine's token and relays to the server's MCP, and answers a few tools itself (source, previews, checkouts). The token is
 never put in the agent's own configuration.
 
 The machine does only a fixed set of operations the server may name: queue a job in its Paneyard, cancel it, run a
@@ -80,6 +80,36 @@ gembani setup https://<factory>                       # sign in, fetch the sourc
 `setup` signs the machine in as described above; `machine.env` is readable by you only. `--no-claude` leaves
 Claude Code alone.
 
+Before cloning, `setup` checks that this machine's git can read your projects' repositories (only private ones
+show it). When it cannot, it says so once, clones what it can, and ends by saying which projects are missing.
+Sign git in and fetch them (gembani installs nothing here and never handles a GitHub token):
+
+```sh
+sudo apt install gh        # or: brew install gh, https://cli.github.com
+gh auth login
+gh auth setup-git          # so git itself uses that sign-in; an SSH key on your GitHub account works too
+gembani sync
+```
+
+`gembani status` says the same while clones are missing.
+
+## Try it on a fresh machine
+
+`sandbox/` is a fresh Ubuntu 24.04 machine in Docker (Ruby, git, curl, tar and the Claude CLI; no `gh`, no
+`tzdata`), to see what a new person sees:
+
+```sh
+sandbox/sandbox build      # WITH_CLAUDE=0 sandbox/sandbox build leaves the Claude CLI out
+sandbox/sandbox fresh      # a throwaway machine, gone when you leave it
+sandbox/sandbox shell      # a kept one, the container gembani-sandbox
+sandbox/sandbox reset      # remove the kept one
+```
+
+Inside, install and set up as above, with `$GEMBANI_URL` (default https://factory.gembani.com; set it before
+`fresh`, or before the first `shell`). Signing in there registers a real machine on that server: revoke it with
+`gembani logout` before you throw it away, or on the Machines page. `gembani work --install` does not work there
+(no systemd).
+
 Or run it from a clone of this repository (`bin/gembani setup https://<factory>`), and update that with `git pull`.
 
 ## Update
@@ -108,12 +138,18 @@ repository) is updated with `git pull` instead.
 | `gembani preview list` | What is being previewed, and whether its head has moved |
 | `gembani preview stop [id\|all]` | Stop one: its processes and its copy (the log stays) |
 | `gembani preview log <id>` | The end of its log (`--lines N`) |
+| `gembani checkout <project> <pr-number\|branch\|commit>` | A throwaway copy of that change to run with whatever is here; prints its path |
+| `gembani checkout run <number> [step]` | The same of a run's result, or one step's, published or not: exactly the recorded commit |
+| `gembani checkout result <id>` | The same of one result, by its id |
+| `gembani checkout list` | The copies on this machine, with their sizes when quick to know |
+| `gembani checkout remove [id\|all]` | Remove one, with everything installed in it |
 | `gembani work` | Also run jobs on this machine (optional, see below) |
 | `gembani work --install` / `--uninstall` | Run `work` as a login service that starts again when it ends |
 | `gembani skill` | Install (or refresh) the gembani skill for Claude Code and Codex |
 | `gembani version` | Print the version |
 
-The tools `gembani mcp` answers on your machine are `source`, `preview`, `preview_list`, `preview_stop` and `preview_log`.
+The tools `gembani mcp` answers on your machine are `source`, `preview`, `preview_list`, `preview_stop`, `preview_log`, `checkout`,
+`checkout_list` and `checkout_remove`.
 
 The source copies are under `~/.local/share/gembani/source`, at each project's base branch. A copy you have
 changed is left as it is.
@@ -130,9 +166,55 @@ services:
 
 It runs the PR's code on your machine, as you: preview only changes you would run yourself.
 
+### Source, preview or checkout
+
+- To **read** code: `source`, a read-only copy at the base branch.
+- To **look at a web service** the project declares in `factory.yml`: `preview`, which sets it up and serves it.
+- To **run** anything else (a CLI, a mobile or desktop app, a migration, a repository with no `factory.yml`), reproduce
+  a bug at an exact commit, or compare two attempts: `checkout`.
+
+`checkout` takes a PR number, a branch on origin or a commit, and makes a new copy each time under
+`~/.local/share/gembani/checkouts`, detached at that commit, with no remote (nothing can be pushed from it) and the base
+branch as a local branch to diff against. It runs nothing: your agent reads the repository's guide files and runs it
+with what is installed here. That is unmerged code running as you, so look before you let it reach outside the copy (a
+shared database, containers, ports). The copy is throwaway: a fix goes back through a workflow run, and what you see
+there is not a check's result. Copies stay until you remove them.
+
+#### A run or a result
+
+Most work here is not a PR. `checkout` (command and tool, `target`) also takes what Factory calls it, on any machine
+signed in to the server, with or without `work`:
+
+```sh
+gembani checkout run 310          # the run's result as a whole
+gembani checkout run 310 make     # one step's result
+gembani checkout result 512       # that result, always at the same commit
+```
+
+The server is asked (as you, with this machine's token) which commit that is; the code comes from GitHub with your own
+git access. Exactly the recorded commit is checked out, never a branch head or a newer result. The answer and the
+copy's record say the run, the result id and the commit; for `run N`, that is the result it was at that moment, so ask
+again by result id. A result across several repositories gets a copy of each. No copy is made, and the reason is
+said, when the run has no such result, its result is not complete yet, a commit cannot be fetched from GitHub, or the
+server does not show you the run.
+
+A commit that is not on GitHub yet (work is often unpublished) is asked for: the client posts to the Factory server
+(`POST /machine/results/:id/push`), which has the machine that holds it push it to a `lab/pr-*` branch (`work` on that
+machine does this, as for any push the server asks for: never forced, never the base). Nothing is pushed from the
+machine you check out on. It waits 45 seconds (`GEMBANI_PUSH_WAIT`), then fetches the branch and checks out exactly
+the recorded commit, not the branch's head. Not there in time, it says whom it waits on and stops; run it again to ask
+again. No copy is made, and why is said, when the server says it cannot be pushed, or is an older one that cannot yet
+be asked.
+
+The server has no look up by result id: `result <id>` searches the runs it lists to you (what is open, the last two
+weeks, and a year of finished work), and it lists only the newest result of each name in a run. A result that a newer
+one replaced (a `make` that passed again after a fix) therefore cannot be asked for by id, and is refused. A list the server
+fails to give for a project is left out of the search, and the refusal names it.
+
 Using Factory from Claude does not need `work`. To run jobs, `work` needs the same Ruby (3.0 or newer, standard
 library only: nothing of the Factory server's source, gems or Rails), git (the agent's own clones and checks; it
-pushes with your git credentials), curl and tar (to install gembani's own Paneyard the first time), and the coding
+pushes with your git credentials), curl and tar (to install gembani's own Paneyard the first time), timezone data for that Paneyard
+(`/usr/share/zoneinfo`; on a minimal server or container, `sudo apt install tzdata`), and the coding
 agents the jobs run (`claude`, `codex`) on the PATH; `gh` signed in is reported to the server where it is.
 
 ### Running jobs: 2.8, the machine agent is gembani's own
@@ -220,10 +302,34 @@ Not shown: a terminal for a herdr job (Paneyard gives a log for process jobs onl
 machine's (every pool Factory shows you is listed), and the Factory run of an older job or one acting on a PR (its job
 page is linked instead).
 
+### Smoke test of checkout, with a real agent (spends tokens)
+
+```sh
+script/smoke_checkout                  # --model NAME (haiku), --budget USD (0.50), --timeout SECONDS (300)
+```
+
+Only a person runs it: `tests` and nothing else automatic does, and it says first that it spends tokens. It needs
+Claude Code on the PATH, signed in (your own sign-in, or `ANTHROPIC_API_KEY`), Ruby and git, and no Factory server.
+It makes a throwaway project with a change on a branch, and starts a headless agent with `gembani mcp` to take a
+checkout and run it. It passes only if the agent called `checkout`, a copy was made at the branch's commit, the changed
+program ran in that copy, and the agent's answer has the code the program prints (100,000 rounds of SHA-256 over a
+random salt, so reading does not give it). The agent's word that it worked counts for nothing.
+
+**Cost:** an estimate, not yet measured: a few US cents with the default `haiku`, more with a larger `--model`. Claude
+Code stops at `--budget` (50 cents unless you say). Each run ends by saying what it spent, as Claude Code counts it;
+on a subscription that is the equivalent price, taken from your usage limits.
+
+The agent gets gembani's `checkout` and `checkout_list`, reading inside its throwaway folders, and `cd` and `ruby` in
+the shell (which is still code running as you); your settings, hooks, `CLAUDE.md` and other MCP servers are not loaded.
+A sign-in that comes from your settings file (`apiKeyHelper`) is therefore not seen. Afterwards it removes the
+checkouts, temporary files, processes and what Claude Code kept for that folder, also when it fails or you press
+ctrl-c. Claude Code's own general bookkeeping under `~/.claude` (and backups of `~/.claude.json`) stays.
+
 ## Settings
 
-`GEMBANI_URL` and `GEMBANI_TOKEN` override the machine's file; `GEMBANI_ENV`, `GEMBANI_SOURCE` and
-`GEMBANI_PREVIEWS` name other places for the file, the source copies and the previews.
+`GEMBANI_URL` and `GEMBANI_TOKEN` override the machine's file; `GEMBANI_ENV`, `GEMBANI_SOURCE`,
+`GEMBANI_PREVIEWS` and `GEMBANI_CHECKOUTS` name other places for the file, the source copies, the previews and the
+checkouts.
 
 ## The old name
 
