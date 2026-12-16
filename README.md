@@ -95,8 +95,8 @@ gembani sync
 
 ## Try it on a fresh machine
 
-`sandbox/` is a fresh Ubuntu 24.04 machine in Docker (Ruby, git, curl, tar and the Claude CLI; no `gh`, no
-`tzdata`), to see what a new person sees:
+`sandbox/` is a fresh Ubuntu 24.04 machine in Docker (Ruby, git, curl, CA certificates, timezone data, tar and
+the Claude CLI; no `gh`), pinned so it builds the same each time, to see what a new person sees:
 
 ```sh
 sandbox/sandbox build      # WITH_CLAUDE=0 sandbox/sandbox build leaves the Claude CLI out
@@ -109,6 +109,22 @@ Inside, install and set up as above, with `$GEMBANI_URL` (default https://factor
 `fresh`, or before the first `shell`). Signing in there registers a real machine on that server: revoke it with
 `gembani logout` before you throw it away, or on the Machines page. `gembani work --install` does not work there
 (no systemd).
+
+### Record it
+
+```sh
+script/record-setup            # --factory URL, --out DIR (default ./recording), --dry-run
+```
+
+This writes `recording/gembani-setup.mp4` and `.gif`: a new machine installs gembani, runs `gembani setup` and
+`gembani status`. It needs only Docker (on a Mac, `brew install colima docker && colima start`); vhs runs in its
+own image. When it prints **WAITING FOR YOUR APPROVAL**, open the address it gives and approve the code within 10
+minutes. The wait is left out of the video. It exits non-zero unless the machine ended up signed in, and then signs
+it out and removes it itself.
+
+The machine has no Claude CLI (`WITH_CLAUDE=1` adds it) and no GitHub access, so setup says which private projects
+it could not clone, and the video shows that. It also shows your project names and, in `status`, the load, memory
+and disk of the computer Docker runs on: watch it before you publish it. `--dry-run` stops once the code is shown.
 
 Or run it from a clone of this repository (`bin/gembani setup https://<factory>`), and update that with `git pull`.
 
