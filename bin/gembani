@@ -248,6 +248,13 @@ module Gembani
       read(send_request(request, @wait))
     end
 
+    # Asks for a result's commits to be pushed to GitHub, by the machine that has them;
+    # asking again only asks how it stands. nil from a server without the endpoint.
+    def push_result(id)
+      answer = send_request(Net::HTTP::Post.new(URI("#{@url}/machine/results/#{Integer(id)}/push"), headers), @wait)
+      answer.code.to_i == 404 ? nil : read(answer)
+    end
+
     def delete(path)
       read(send_request(Net::HTTP::Delete.new(URI("#{@url}#{path}"), headers), @wait))
     end
@@ -852,11 +859,18 @@ module Gembani
       "package.json", "Gemfile", "pyproject.toml", "requirements*.txt", "Cargo.toml", "go.mod", "Package.swift", "Podfile",
       "*.lock", "*-lock.{json,yaml}", "bun.lockb", "go.sum", "Package.resolved" ].freeze
 
+    # How long an asked-for push is waited for, in seconds (GEMBANI_PUSH_WAIT), and how
+    # often the server is asked again meanwhile. Short enough for a tool call's own limit.
+    PUSH_WAIT = 45
+    PUSH_EVERY = 3
+
     attr_reader :root
 
-    def initialize(source, factory = nil)
+    # said: told what is being waited for, while it is.
+    def initialize(source, factory = nil, said: ->(_) {})
       @source = source
       @factory = factory
+      @said = said
       @root = File.expand_path(Gembani.env("CHECKOUTS") || "~/.local/share/gembani/checkouts")
     end
 
@@ -876,7 +890,8 @@ module Gembani
     private
 
     # Exactly the recorded commit of each repository the result spans, each a copy of its
-    # own; every one is seen to be on GitHub before the first is made, and all or none are.
+    # own; every one is seen to be on GitHub (asked to be pushed there when it is not)
+    # before the first is made, and all or none are.
     def make_work(asked)
       work = Work.new(@factory, @source, list(sizes: false)).find(asked)
       spans = work["revisions"].keys
@@ -886,11 +901,26 @@ module Gembani
         raise Problem, "#{what} is not of #{asked[:project]}: it is of #{spans.join(', ')}."
       end
 
+      missing = {}
       clones = work["revisions"].map do |repository, commit|
         clone = clone_of(repository)
         origin = git(clone["path"], "remote", "get-url", "origin").strip
-        on_github!(origin, commit, "#{what} of #{repository}")
-        [ clone, origin, commit ]
+        begin
+          on_github!(origin, commit, "#{what} of #{repository}")
+        rescue Problem => error
+          missing[repository] = error
+        end
+        [ clone, origin, commit, commit ] # the last: what the copy fetches from origin
+      end
+      unless missing.empty?
+        branches = pushed!(work["result_id"], missing)
+        clones.each do |each|
+          clone, origin, commit = each
+          repository = clone["project"]
+          next unless missing[repository]
+
+          each[3] = on_branch!(origin, branches[repository], commit, "#{what} of #{repository}")
+        end
       end
       FileUtils.mkdir_p(root)
       facts = work.slice("run_id", "result_id", "result_name", "result_at", "note")
@@ -898,13 +928,73 @@ module Gembani
         "resolved_from" => what, "repositories" => spans)
       made = []
       begin
-        clones.each { |clone, origin, commit| made << copy(clone, origin, commit, commit, facts, label: "result-#{work['result_id']}") }
+        clones.each { |clone, origin, commit, ref| made << copy(clone, origin, ref, commit, facts, label: "result-#{work['result_id']}") }
       ensure
         made.each { |entry| discard(entry["id"]) } if made.size < clones.size
       end
       return made.first if made.size == 1
 
       facts.merge("checkouts" => made)
+    end
+
+    # Has the server get a result's missing commits pushed, by whichever machine has them
+    # (this one pushes nothing), and waits a while. { repository => the branch } once the
+    # server says they are on origin; `missing`: { repository => why it could not be had }.
+    def pushed!(id, missing)
+      refusal = missing.values.first.message
+      wait = (Gembani.env("PUSH_WAIT") || PUSH_WAIT).to_f
+      deadline = Time.now + wait
+      told = nil
+      loop do
+        answer = begin
+          @factory.push_result(id)
+        rescue Problem => error
+          raise Problem, "#{refusal} Factory was asked to have it pushed, and that failed: #{error.message}"
+        end
+        raise Problem, "#{refusal} This Factory server cannot yet be asked to have it pushed." unless answer
+
+        why = answer["why"].to_s.strip.delete_suffix(".")
+        case answer["state"]
+        when "on_origin"
+          return answer["repositories"].to_h.transform_values { |each| each.to_h["branch"].to_s }
+        when "unavailable"
+          raise Problem, "#{refusal} Factory cannot have it pushed: #{why.empty? ? 'it did not say why' : why}"
+        when "asked"
+          waiting = "Asked Factory to have result #{id} pushed#{": #{why}" unless why.empty?}"
+          @said.call(waiting) unless waiting == told
+          told = waiting
+        else
+          raise Problem, "#{refusal} Factory answered the request to push it with a state this #{PROGRAM} does not know " \
+            "(#{answer['state'].inspect[0, 40]}): try `#{PROGRAM} update`."
+        end
+        left = deadline - Time.now
+        break unless left.positive?
+
+        sleep([ PUSH_EVERY, wait / 4, left ].min)
+      end
+      raise Problem, "#{refusal} #{told}. Not pushed after #{wait.round} seconds, so no copy was made. It can be asked for again: " \
+        "`#{PROGRAM} checkout result #{id}`."
+    end
+
+    # The ref to fetch for `commit`: the branch the server named, once GitHub's is seen to
+    # hold it. The copy is of that commit, wherever the branch's head is.
+    def on_branch!(origin, branch, commit, what)
+      unless branch.to_s.match?(MachineRole::Repositories::OWN_BRANCH)
+        raise Problem, "#{what}: Factory says it is on GitHub but names no lab/pr-* branch for it, so no copy was made."
+      end
+
+      ref = "refs/heads/#{branch}"
+      begin
+        Dir.mktmpdir("gembani-look") do |directory|
+          git(directory, "init", "--quiet", "--bare")
+          git(directory, "fetch", "--quiet", "--no-tags", "--filter=tree:0", origin, ref)
+          git(directory, "merge-base", "--is-ancestor", commit, "FETCH_HEAD")
+        end
+      rescue Problem => error
+        raise Problem, "#{what}: Factory says its commit #{commit} is on GitHub's #{branch}, but that branch could not be fetched " \
+          "holding it, so no copy was made (#{error.message.strip.delete_suffix(':')})."
+      end
+      ref
     end
 
     # Fetched by its name into an empty repository: a clone here may still hold a commit
@@ -1109,7 +1199,9 @@ module Gembani
           "number, a branch on origin, or a commit hash; or Factory's work, published or not: target `run 310` (that run's result as a " \
           "whole), `run 310 make` (one step's) or `result 512` (by id, from get kind workflow_run), project not needed. For a run or a result " \
           "use this form, not its branch: exactly the recorded commit is checked out, and the answer says run_id, result_id and commit (ask " \
-          "again as `result <id>`); a result across several repositories gives `checkouts`, one each. " \
+          "again as `result <id>`); a result across several repositories gives `checkouts`, one each. When its commit is not on GitHub yet, " \
+          "Factory is asked to have the machine that has it push it (nothing is pushed from here) and the call waits up to about a " \
+          "minute; if it is still not there, the error says whom it waits on: tell the person, and call again later to ask again. " \
           "Each call makes a new copy, detached there, with no remote; returns its path, commit, base_commit to diff against, what " \
           "factory.yml declares there if it has one, and which guide files it has. Nothing has been run or installed. Before running " \
           "it, read the guide files and any setup script, find out what is installed here, and ask the person before running anything " \
@@ -2016,6 +2108,10 @@ module Gembani
       when "waiting" then Doing.cut(why)
       else item["badge"] || Doing.cut(why)
       end
+    end
+
+    def push_result(id)
+      @server.push_result(id)
     end
 
     # One `get`, as this machine's person: Said when the server refuses it.
@@ -5161,7 +5257,7 @@ module Gembani
     end
 
     def checkout
-      checkouts = Checkout.new(Source.new(server), Lab.new(@settings, wait: 30))
+      checkouts = Checkout.new(Source.new(server), Lab.new(@settings, wait: 30), said: ->(text) { @out.puts(text); @out.flush })
       words = @arguments.drop(1)
       case words.first
       when "list"

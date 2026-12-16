@@ -168,6 +168,14 @@ again by result id. A result across several repositories gets a copy of each. No
 said, when the run has no such result, its result is not complete yet, a commit cannot be fetched from GitHub, or the
 server does not show you the run.
 
+A commit that is not on GitHub yet (work is often unpublished) is asked for: the client posts to the Factory server
+(`POST /machine/results/:id/push`), which has the machine that holds it push it to a `lab/pr-*` branch (`work` on that
+machine does this, as for any push the server asks for: never forced, never the base). Nothing is pushed from the
+machine you check out on. It waits 45 seconds (`GEMBANI_PUSH_WAIT`), then fetches the branch and checks out exactly
+the recorded commit, not the branch's head. Not there in time, it says whom it waits on and stops; run it again to ask
+again. No copy is made, and why is said, when the server says it cannot be pushed, or is an older one that cannot yet
+be asked.
+
 The server has no look up by result id: `result <id>` searches the runs it lists to you (what is open, the last two
 weeks, and a year of finished work), and it lists only the newest result of each name in a run. A result that a newer
 one replaced (a `make` that passed again after a fix) therefore cannot be asked for by id, and is refused. A list the server

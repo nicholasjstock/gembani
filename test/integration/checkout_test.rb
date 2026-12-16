@@ -14,6 +14,7 @@ class CheckoutTest < ClientTest
     system("git", "-C", @work, "symbolic-ref", "HEAD", "refs/heads/main", exception: true)
     @base = commit("main", "version.txt" => "base")
     @projects = [ { name: "sim", origin: @origin, base_branch: "main", branches: [] } ]
+    @pushes = {} # the push endpoint's answers, by result id; none is a server without it
     @runs = {} # what `get workflow_run` answers, by id; one not here is not this person's to see
     @server = FakeServer.new { |*request| answer(*request) }
     file = File.join(@sandbox, "machine.env")
@@ -217,7 +218,7 @@ class CheckoutTest < ClientTest
 
     assert_match "run 5's result is not complete yet (running, at its tests). It has: make (`run 5 make`).", refused("run", "5")
     assert_match "run 5 has no result review", refused("run", "5", "review")
-    assert_match "its commit #{unpushed} could not be fetched from GitHub", refused("run", "6")
+    assert_match(/its commit #{unpushed} could not be fetched from GitHub.*cannot yet be asked/, refused("run", "6"))
     assert_match "Factory does not show you run 99: Couldn't find WorkflowRun", refused("run", "99")
 
     # GitHub drops the commit: this machine's clone still holds it, and that does not do.
@@ -230,7 +231,105 @@ class CheckoutTest < ClientTest
     assert_equal [], Dir.children(@checkouts)
   end
 
+  test "a commit not on GitHub is asked to be pushed, waited for, and checked out exactly, not the branch's head" do
+    sha, later = unpushed("as made"), nil
+    run_has(20, result(80, "complete", sim: sha))
+    asked = push_answers(80, sim: sha) do |count|
+      next "asked" if count < 3
+
+      publish(sha, "lab/pr-x")
+      later = commit("lab/pr-x", "version.txt" => "later work")
+      "on_origin"
+    end
+
+    said = run!("checkout", "run", "20")
+    assert_match "Asked Factory to have result 80 pushed: waiting for laptop", said
+    assert_equal 1, said.scan("Asked Factory").size, "said once, not at every look"
+    path = said.lines.last.strip
+    assert_equal [ sha, "as made" ], [ git(path, "rev-parse", "HEAD"), File.read(File.join(path, "version.txt")) ]
+    assert_not_equal later, sha
+    assert_equal 3, asked.call
+    assert_equal "", git(path, "remote")
+
+    # Now that it is there, nothing is asked.
+    assert_equal sha, git(checkout_work("run", "20"), "rev-parse", "HEAD")
+    assert_equal 3, asked.call
+  end
+
+  test "a push not made in time is given up on, saying whom it waits on and that it can be asked again" do
+    run_has(21, result(81, "complete", sim: unpushed("never")))
+    asked = push_answers(81) { "asked" }
+    @client_env["GEMBANI_PUSH_WAIT"] = "1"
+
+    said = refused("run", "21")
+    assert_match "could not be fetched from GitHub", said
+    assert_match "waiting for laptop. Not pushed after 1 seconds, so no copy was made. It can be asked for again: `gembani checkout result 81`", said
+    assert_operator asked.call, :>, 1
+    answer = mcp(call("checkout", target: "run 21")).first
+    assert_equal true, answer.dig("result", "isError")
+    assert_match "waiting for laptop", answer.dig("result", "content", 0, "text")
+    assert_equal [], Dir.glob("*", base: @checkouts)
+  end
+
+  test "unavailable, a server without the endpoint, and an on_origin that is not so leave no copy and say why" do
+    sha = unpushed("lost")
+    run_has(22, result(82, "complete", sim: sha))
+
+    assert_match "This Factory server cannot yet be asked to have it pushed.", refused("run", "22")
+    push_answers(82) { "unavailable" }
+    assert_match "Factory cannot have it pushed: waiting for laptop", refused("run", "22")
+    push_answers(82) { "on_origin" }
+    assert_match "names no lab/pr-* branch", refused("run", "22")
+    push_answers(82, sim: sha, branch: "main") { "on_origin" }
+    assert_match "names no lab/pr-* branch", refused("run", "22")
+    commit("lab/pr-x", "version.txt" => "something else")
+    push_answers(82, sim: sha) { "on_origin" }
+    assert_match "that branch could not be fetched holding it", refused("run", "22")
+    assert_equal [], Dir.glob("*", base: @checkouts)
+  end
+
+  test "only the repositories missing from GitHub are fetched from the branch the server names" do
+    other = File.join(@sandbox, "other.git")
+    system("git", "clone", "--quiet", "--bare", @origin, other, exception: true)
+    @projects << { name: "app", origin: other, base_branch: "main", branches: [] }
+    there = commit("lab/pr-y", "version.txt" => "sim's")
+    app = unpushed("app's")
+    run_has(23, result(83, "complete", sim: there, app: app))
+    push_answers(83, app: app) do
+      git(@work, "push", "--quiet", other, "#{app}:refs/heads/lab/pr-x")
+      "on_origin"
+    end
+
+    said = mcp(call("checkout", target: "run 23")).first.dig("result", "structuredContent")
+    assert_equal [ there, app ], said["checkouts"].map { |each| git(each["path"], "rev-parse", "HEAD") }
+  end
+
   private
+
+  # A commit made on this "other machine" and not on GitHub.
+  def unpushed(text)
+    git(@work, "checkout", "--quiet", "--detach", "origin/main")
+    File.write(File.join(@work, "version.txt"), text)
+    git(@work, "add", "-A")
+    git(@work, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet", "-m", "unpushed")
+    git(@work, "rev-parse", "HEAD")
+  end
+
+  # What the machine that has it does when the server asks.
+  def publish(sha, branch)
+    git(@work, "push", "--quiet", "origin", "#{sha}:refs/heads/#{branch}")
+  end
+
+  # `POST /machine/results/:id/push`; the block says the state at the nth look. Returns the count.
+  def push_answers(id, branch: "lab/pr-x", **revisions, &state)
+    count = 0
+    repositories = revisions.to_h { |name, sha| [ name.to_s, { "commit" => sha, "branch" => branch } ] }
+    @pushes[id] = lambda do
+      count += 1
+      { result: id, run: 1, state: state.call(count), why: "waiting for laptop", repositories: repositories }
+    end
+    -> { count }
+  end
 
   def result(id, name, **revisions)
     { "id" => id, "name" => name, "revisions" => revisions.transform_keys(&:to_s), "at" => "2026-12-16T12:00:00Z" }
@@ -321,6 +420,9 @@ class CheckoutTest < ClientTest
       return [ 500, "" ] if arguments["repository"] == "broken"
 
       return [ 200, { jsonrpc: "2.0", id: 1, result: got(arguments) } ]
+    end
+    if (id = path[%r{\A/machine/results/(\d+)/push\z}, 1]) && method == "POST" && @pushes[id.to_i]
+      return [ 200, @pushes[id.to_i].call ]
     end
     return [ 200, { machine: "laptop", repositories: @projects } ] if "#{method} #{path}" == "GET /machine/repositories"
 
