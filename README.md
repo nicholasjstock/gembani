@@ -238,6 +238,29 @@ Not shown: a terminal for a herdr job (Paneyard gives a log for process jobs onl
 machine's (every pool Factory shows you is listed), and the Factory run of an older job or one acting on a PR (its job
 page is linked instead).
 
+### Smoke test of checkout, with a real agent (spends tokens)
+
+```sh
+script/smoke_checkout                  # --model NAME (haiku), --budget USD (0.50), --timeout SECONDS (300)
+```
+
+Only a person runs it: `tests` and nothing else automatic does, and it says first that it spends tokens. It needs
+Claude Code on the PATH, signed in (your own sign-in, or `ANTHROPIC_API_KEY`), Ruby and git, and no Factory server.
+It makes a throwaway project with a change on a branch, and starts a headless agent with `gembani mcp` to take a
+checkout and run it. It passes only if the agent called `checkout`, a copy was made at the branch's commit, the changed
+program ran in that copy, and the agent's answer has the code the program prints (100,000 rounds of SHA-256 over a
+random salt, so reading does not give it). The agent's word that it worked counts for nothing.
+
+**Cost:** an estimate, not yet measured: a few US cents with the default `haiku`, more with a larger `--model`. Claude
+Code stops at `--budget` (50 cents unless you say). Each run ends by saying what it spent, as Claude Code counts it;
+on a subscription that is the equivalent price, taken from your usage limits.
+
+The agent gets gembani's `checkout` and `checkout_list`, reading inside its throwaway folders, and `cd` and `ruby` in
+the shell (which is still code running as you); your settings, hooks, `CLAUDE.md` and other MCP servers are not loaded.
+A sign-in that comes from your settings file (`apiKeyHelper`) is therefore not seen. Afterwards it removes the
+checkouts, temporary files, processes and what Claude Code kept for that folder, also when it fails or you press
+ctrl-c. Claude Code's own general bookkeeping under `~/.claude` (and backups of `~/.claude.json`) stays.
+
 ## Settings
 
 `GEMBANI_URL` and `GEMBANI_TOKEN` override the machine's file; `GEMBANI_ENV`, `GEMBANI_SOURCE`,
