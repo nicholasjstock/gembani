@@ -93,6 +93,8 @@ gembani sync
 
 `gembani status` says the same while clones are missing.
 
+Or run it from a clone of this repository (`bin/gembani setup https://<factory>`), and update that with `git pull`.
+
 ## Try it on a fresh machine
 
 `sandbox/` is a fresh Ubuntu 24.04 machine in Docker (Ruby, git, curl, CA certificates, timezone data, tar and
@@ -125,8 +127,6 @@ it out and removes it itself.
 The machine has no Claude CLI (`WITH_CLAUDE=1` adds it) and no GitHub access, so setup says which private projects
 it could not clone, and the video shows that. It also shows your project names and, in `status`, the load, memory
 and disk of the computer Docker runs on: watch it before you publish it. `--dry-run` stops once the code is shown.
-
-Or run it from a clone of this repository (`bin/gembani setup https://<factory>`), and update that with `git pull`.
 
 ## Update
 
@@ -373,6 +373,146 @@ program and a random string) for a while after.
 **Cost:** an estimate, not yet measured: a few US cents with the default `haiku`, capped by `--budget` (50 cents). Each
 run ends by saying what it spent. The agent has the same tools and limits as in the test above; B's gembani has its own
 HOME, but the agent itself and its shell run as you.
+
+## Advanced: the worker on another server
+
+Skip this unless jobs should run on a different machine from the server: say, the Factory server on one and
+`gembani work` on another that stays on.
+
+### What runs where
+
+| Machine | What it runs | What it needs to reach |
+| --- | --- | --- |
+| Server | The Factory server (from its own repository, Lab; installing it is not covered here) | GitHub |
+| Worker | `gembani work`: the machine agent, gembani's own Paneyard, the coding agents and the checks | The server, and GitHub |
+| Where you sit | A browser; with gembani set up, also Claude Code. It need not run `work`, and may be the worker itself | The server, and GitHub for `checkout` |
+
+The worker always calls the server; the server never calls the worker. So the worker needs no open port, public
+address or inbound SSH, but the server's address must be reachable **from the worker** and from the browser you
+approve it in (`localhost` on the server is not). Use `https://`: every request carries the machine's token.
+
+### 1. Prepare the worker
+
+On Linux or macOS, as the ordinary user that will run the jobs (they run as that user, with its files and sign-ins):
+
+- **Programs on the PATH:** Ruby 3.0 or newer, git, curl and tar, plus whatever your projects' checks and jobs use.
+- **Timezone data** in `/usr/share/zoneinfo` (`sudo apt install tzdata`). Minimal servers and containers often lack it.
+- **GitHub access for git, without prompts.** The worker clones your repositories and pushes `lab/pr-*` branches, so
+  it needs read and write. Sign in with `gh auth login` then `gh auth setup-git`. gembani runs its own git with
+  prompts off, so a password or passphrase question is a failure. The machine agent's clones use the address the
+  server names and, unlike `sync`, do not fall back to SSH: with only an SSH key and `https://` addresses, clones of
+  private repositories fail.
+- **A git identity** (`git config --global user.name ...` and `user.email ...`): commits and merges are made here.
+- **A coding agent** (`claude` for Claude Code, `codex` for Codex) on the PATH and signed in as this user, whichever
+  your workflows' jobs use. Sign in the way that program documents, and start it once by hand to see that it answers.
+  gembani does not sign agents in.
+
+`setup` and `work` check only part of this. `setup` checks that git can **read** the projects' repositories and whether
+`claude` is there to connect. `work` refuses to start without git, curl, tar or timezone data. Neither checks push
+access, the git identity or an agent's sign-in; a gap there shows when a job first needs it.
+
+### 2. Install and sign in
+
+On the worker, for example over SSH:
+
+```sh
+curl -fsSL https://<factory>/client/install.sh | sh   # to ~/.local/bin: put that on your PATH
+gembani login https://<factory> --name <worker-name> --no-browser
+```
+
+`login` prints an address and a one-time code, and waits. Open the address in a browser on **any** machine, sign in
+with GitHub, check the code and name, and approve. The code expires (`login` says in how many minutes); run it again
+for a new one. The token is then in `~/.config/gembani/machine.env` on the worker, readable by that user only. Do not
+copy it to another machine: each signs in for itself. `--name` defaults to the hostname.
+
+Then `gembani sync`, which fetches the projects' source and says which repositories git cannot read.
+(`gembani setup https://<factory> --no-browser` does the sign-in and that check in one step, and also connects Claude
+Code to Factory on the worker; `--no-claude` leaves it alone.)
+
+### 3. Start it
+
+```sh
+gembani work      # in the foreground; ctrl-c stops it
+```
+
+The first start downloads gembani's own Paneyard. Run it by hand like this once, until it says Paneyard answers and
+no error follows.
+
+### 4. Keep it running after logout and reboot
+
+Stop the one you started by hand, then, from a shell where `claude` or `codex` are on the PATH:
+
+```sh
+gembani work --install     # gembani work --uninstall removes it
+```
+
+- **Linux** (systemd): writes `~/.config/systemd/user/gembani-work.service`, a user service that starts again whenever
+  it ends. A user service stops when you log out and starts only when you log in, until you also run the command
+  `--install` prints: `loginctl enable-linger <user>`. gembani does not run that for you. With it, `work` also starts
+  at boot. Read it with `journalctl --user -u gembani-work.service -f`.
+- **macOS** (launchd): writes `~/Library/LaunchAgents/com.gembani.work.plist`, which starts at that user's login and
+  starts again whenever it ends; its log is `~/Library/Logs/gembani-work.log`. **Nothing is provided to run it with
+  nobody logged in**, so after a reboot it waits for a login.
+- **Anything else** (no systemd, most containers): no service is provided. Run `gembani work` under your own
+  supervisor, as that user.
+
+The service keeps the PATH of the shell that installed it, so run `--install` again after moving an agent or a tool.
+It does not pass on that shell's other variables (an API key or `SSH_AUTH_SOCK` set there, for instance), so
+sign-ins must work without them.
+
+### 5. Check it is connected and can run work
+
+On the worker:
+
+```sh
+gembani status
+```
+
+Look for `This machine can: use Factory from Claude, and run jobs`, and under Paneyard, `it answers`. That line about
+jobs means only that git, curl, tar and timezone data are there. It does not prove the server is being reached: for
+that, read what `work` says (`server away: ...` or `server refused: ...` when it is not, `server is back` when it
+recovers), and see the worker on the server's Machines page. The only full test is a real one: ask for a small piece
+of work from Claude, then watch it in `gembani status` or `gembani dashboard` on the worker, through to its `lab/pr-*`
+branch on GitHub. That spends agent tokens. To see the dashboard from where you sit, see the SSH tunnel settings
+under [What this machine is running](#what-this-machine-is-running-26).
+
+### Where work lives
+
+A job stays on the machine it started on: nothing moves its session or worktree to another. The worker uses its own
+clones (`~/.local/share/factory/repos`) and its own Paneyard (`~/.local/share/gembani/paneyard`, state in
+`~/.local/state/gembani/paneyard`), not your checkouts and not any other Paneyard on that machine. Transcripts and
+screens stay there. Code leaves it only as `lab/pr-*` branches on GitHub.
+
+To run another machine's work, on any machine signed in to the server:
+
+```sh
+gembani checkout <project> <pr-number|branch>   # published: a PR, or a branch already on origin
+gembani checkout run <number> [step]            # a run's or a step's result, published or not
+gembani checkout result <id>
+```
+
+For a result not on GitHub yet, the server asks the worker to push it, so `work` must be running there. See
+[Source, preview or checkout](#source-preview-or-checkout). Work a job has not finished as a result cannot be fetched
+this way.
+
+### When something is wrong
+
+| What you see | What to do |
+| --- | --- |
+| `gembani: command not found` | Put `~/.local/bin` on the PATH. |
+| `Factory could not be reached at ...` or `server away: ...` | From the worker, check the address, DNS, firewall and certificate. A running `work` keeps trying and reports what happened once the server is back. |
+| `Nobody approved the code in time` | Run `gembani login` again and approve within the time it gives. |
+| `Factory refused this machine's token` or `server refused: ...` | If the machine was revoked, `gembani login` again, then restart `work`. |
+| The server no longer accepts this version | `gembani update` (it restarts the service; restart a hand-run `work` yourself). |
+| `This machine does not run jobs: it needs ...` | Install what it lists. |
+| `this machine's git cannot read ...`, or a clone or push fails | `gh auth login`, `gh auth setup-git`; check that account has write access. Then `gembani sync`. |
+| A commit fails for want of a name or email | Set the git identity (step 1). |
+| Jobs fail or sit waiting at an agent | On the worker, check the agent is on the service's PATH and signed in; `gembani status` shows what a job is waiting on. |
+| `Another gembani work (process ...) already runs` | One per machine. Stop the other (a service: `gembani work --uninstall`). |
+| `Paneyard ... ended as it started` or did not answer | Read the log it names, `~/.local/state/gembani/paneyard/log/paneyard.log`. |
+| It stops when you log out, or is gone after a reboot | Step 4: `loginctl enable-linger` on Linux; a login on macOS. |
+| `the disk is low` | Free space: clones, worktrees, installed dependencies and `gembani checkout remove` copies. |
+| `checkout` says the commit was not pushed in time | Check `work` runs on the machine that holds it, then ask again (`GEMBANI_PUSH_WAIT` waits longer). |
 
 ## Settings
 
