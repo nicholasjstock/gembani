@@ -11,7 +11,8 @@
 # to the server with this machine's token, which the session never holds, and adds one
 # tool of its own, `source`, answered here from those copies. `preview` serves a PR or branch
 # here, for this machine's person, from the project's factory.yml `services:` (Preview, below),
-# and its MCP tools are answered here too.
+# and its MCP tools are answered here too, as are checkout's (Checkout, below): a throwaway
+# copy of a change for the person's agent to run.
 #
 # Where the server is and the token: GEMBANI_URL, GEMBANI_TOKEN, else the machine's file,
 # ~/.config/gembani/machine.env (GEMBANI_ENV names another). `login` puts them there: the
@@ -83,6 +84,11 @@ module Gembani
       #{PROGRAM} preview list         what is being previewed here, and whether its head has moved since
       #{PROGRAM} preview stop [id|all]  stop one: everything it started, and its copy of the project
       #{PROGRAM} preview log <id>     the end of its log (--lines N)
+      #{PROGRAM} checkout <project> <pr-number|branch|commit>
+                                   a throwaway copy of that change to run with whatever is installed
+                                   here, and print its path (nothing from the repository is run)
+      #{PROGRAM} checkout list        the copies on this machine
+      #{PROGRAM} checkout remove [id|all]  remove one, with everything installed in it
       #{PROGRAM} work                 also run jobs on this machine (optional; using Factory from Claude
                                    does not need it): starts #{PROGRAM}'s own Paneyard (installed the first
                                    time) and the machine agent beside it, and keeps both running
@@ -452,6 +458,49 @@ module Gembani
     end
   end
 
+  # What preview and checkout share: a project's clone here, brought up to date, and what a
+  # target names on its origin. Whoever includes it has @source and a `root` of its own.
+  module Targets
+    BRANCH = %r{\A(?!-)[\w./-]{1,200}\z}.freeze
+
+    private
+
+    def clone_of(project)
+      raise Problem, "No project named." if project.to_s.empty?
+
+      list, = @source.sync(project, force: true)
+      clone = list.first
+      raise Problem, "#{project}: #{clone['problem']}" if clone["problem"]
+
+      clone
+    end
+
+    # A PR (its number, as GitHub has it) or a branch, as the ref origin has it at.
+    def ref_of(target)
+      target = target.to_s.strip
+      number = target[/\A(?:#|pr-?)?(\d+)\z/i, 1]
+      return [ "refs/pull/#{number}/head", "pr-#{number}" ] if number
+      raise Problem, "#{target.inspect} is neither a PR number nor a branch name." unless target.match?(BRANCH) && !target.include?("..")
+
+      [ "refs/heads/#{target}", target ]
+    end
+
+    def head_of(origin, ref)
+      FileUtils.mkdir_p(root)
+      line = git(root, "ls-remote", origin, ref).lines.map(&:split).find { |_, name| name == ref }
+      line && line.first
+    end
+
+    def git(directory, *arguments)
+      out, err, status = Open3.capture3({ "GIT_TERMINAL_PROMPT" => "0", "GIT_SSH_COMMAND" => "ssh -o BatchMode=yes -o ConnectTimeout=10" }, "git", "-C", directory, *arguments)
+      raise Problem, "git #{arguments.first} failed: #{err.strip.lines.last.to_s.strip}" unless status.success?
+
+      out
+    rescue SystemCallError => error
+      raise Problem, "git could not be run: #{error.message}"
+    end
+  end
+
   # A PR or branch served on this machine, for its person to look at: a copy of the
   # project made from this machine's clone (`git clone --shared`, so the clone itself is
   # left as it is) at the PR's head on GitHub, the service's setup run in it, then the
@@ -462,7 +511,7 @@ module Gembani
   # and its log, which stays after it is stopped. It spends nothing and needs no `work`.
   class Preview
     WAIT_SECONDS = 120
-    BRANCH = %r{\A(?!-)[\w./-]{1,200}\z}.freeze
+    include Targets
 
     attr_reader :root
 
@@ -595,16 +644,6 @@ module Gembani
       said.call(text) if said
     end
 
-    def clone_of(project)
-      raise Problem, "No project named." if project.to_s.empty?
-
-      list, = @source.sync(project, force: true)
-      clone = list.first
-      raise Problem, "#{project}: #{clone['problem']}" if clone["problem"]
-
-      clone
-    end
-
     def services_in(clone)
       text, _, status = Open3.capture3("git", "-C", clone["path"], "cat-file", "blob", "origin/#{clone['base_branch']}:factory.yml")
       require "yaml"
@@ -621,22 +660,6 @@ module Gembani
       raise Problem, "#{where} names #{services.size} services: say which (#{services.keys.join(', ')})." if services.size > 1
 
       services.keys.first
-    end
-
-    # A PR (its number, as GitHub has it) or a branch, as the ref origin has it at.
-    def ref_of(target)
-      target = target.to_s.strip
-      number = target[/\A(?:#|pr-?)?(\d+)\z/i, 1]
-      return [ "refs/pull/#{number}/head", "pr-#{number}" ] if number
-      raise Problem, "#{target.inspect} is neither a PR number nor a branch name." unless target.match?(BRANCH) && !target.include?("..")
-
-      [ "refs/heads/#{target}", target ]
-    end
-
-    def head_of(origin, ref)
-      FileUtils.mkdir_p(root)
-      line = git(root, "ls-remote", origin, ref).lines.map(&:split).find { |_, name| name == ref }
-      line && line.first
     end
 
     def record(id)
@@ -698,14 +721,172 @@ module Gembani
     def tail(file, lines)
       File.file?(file) ? File.readlines(file).last(lines.to_i).join : ""
     end
+  end
 
-    def git(directory, *arguments)
-      out, err, status = Open3.capture3({ "GIT_TERMINAL_PROMPT" => "0", "GIT_SSH_COMMAND" => "ssh -o BatchMode=yes -o ConnectTimeout=10" }, "git", "-C", directory, *arguments)
-      raise Problem, "git #{arguments.first} failed: #{err.strip.lines.last.to_s.strip}" unless status.success?
+  # A throwaway copy of a change for the person's agent to run with whatever is on this
+  # machine: a clone of its own (no worktree, no remote) of this machine's clone, detached
+  # at the commit a PR, a branch or a commit hash names. Nothing from the repository is run.
+  # Each call makes a new one under ~/.local/share/gembani/checkouts (GEMBANI_CHECKOUTS
+  # names another), its record beside it as <id>.json; only `remove` deletes one.
+  class Checkout
+    include Targets
 
-      out
-    rescue SystemCallError => error
-      raise Problem, "git could not be run: #{error.message}"
+    # At the top of the repository (and bin/setup): what says how to run it. Names only.
+    GUIDES = [ "AGENTS.md", "CLAUDE.md", "README*", "Dockerfile*", "docker-compose*.{yml,yaml}", "compose*.{yml,yaml}",
+      ".tool-versions", ".ruby-version", ".nvmrc", ".node-version", ".python-version", "Makefile", "Procfile*",
+      "package.json", "Gemfile", "pyproject.toml", "requirements*.txt", "Cargo.toml", "go.mod", "Package.swift", "Podfile",
+      "*.lock", "*-lock.{json,yaml}", "bun.lockb", "go.sum", "Package.resolved" ].freeze
+
+    attr_reader :root
+
+    def initialize(source)
+      @source = source
+      @root = File.expand_path(Gembani.env("CHECKOUTS") || "~/.local/share/gembani/checkouts")
+    end
+
+    def make(project, target)
+      clone = clone_of(project)
+      target = target.to_s.strip
+      FileUtils.mkdir_p(root)
+      origin = git(clone["path"], "remote", "get-url", "origin").strip
+      ref, commit, from = resolve(clone, origin, target)
+      label = (from[/\APR #(\d+)/, 1] ? "pr-#{$1}" : ref ? target : commit[0, 12]).gsub(/[^\w.-]+/, "-")[0, 40]
+      id = "#{clone['project']}-#{label}-#{SecureRandom.hex(3)}"
+      path = File.join(root, id)
+      Dir.mkdir(path)
+      begin
+        entry = { "id" => id, "project" => clone["project"], "target" => target, "resolved_from" => from, "commit" => commit,
+          "base_branch" => clone["base_branch"], "path" => path, "made_at" => Time.now.utc.iso8601 }
+        File.write(record_file(id), JSON.pretty_generate(entry)) # first, so a half-made copy can be removed
+        copy!(clone, origin, ref, commit, path)
+        tip = clone["origin_base"]
+        merge_base, _, status = Open3.capture3("git", "-C", path, "merge-base", tip, commit)
+        entry = entry.merge("commit" => commit, "base_commit" => status.success? ? merge_base.strip : tip, "base_branch_commit" => tip)
+        File.write(record_file(id), JSON.pretty_generate(entry))
+        made = entry.merge("factory_yml" => declared(path, commit), "files" => guides(path, commit))
+      ensure
+        unless made
+          FileUtils.rm_rf(path)
+          FileUtils.rm_f(record_file(id))
+        end
+      end
+      made
+    end
+
+    # Every copy made here and not yet removed; its size when that is quick to know.
+    def list(sizes: true)
+      Dir.glob("*.json", base: root).sort.map do |name|
+        id = name.delete_suffix(".json")
+        file = record_file(id)
+        next unless File.file?(file) && !File.symlink?(file)
+
+        entry = JSON.parse(File.read(file))
+        next unless entry.is_a?(Hash) && entry["id"] == id
+
+        entry["path"] = File.join(root, id)
+        entry["gone"] = true unless File.directory?(entry["path"])
+        entry["bytes"] = size_of(entry["path"]) if sizes && !entry["gone"]
+        entry
+      rescue JSON::ParserError
+        nil
+      end.compact
+    end
+
+    # Removes one (or `all`) of those `list` names: nothing else, and never through a link.
+    def remove(which)
+      made = list(sizes: false)
+      ids = made.map { |entry| entry["id"] }.join(", ")
+      chosen = which == "all" ? made : made.select { |entry| entry["id"] == which }
+      if which.to_s.empty?
+        raise Problem, "Which checkout? #{ids} (or all)." if made.size > 1
+
+        chosen = made
+      end
+      raise Problem, "No checkout #{which} here#{made.empty? ? '' : ": #{ids}"}." if chosen.empty? && !which.to_s.empty? && which != "all"
+
+      chosen.each do |entry|
+        path = entry["path"]
+        raise Problem, "#{path} is now a link, not the copy made here: it is left as it is." if File.symlink?(path)
+
+        FileUtils.rm_rf(path) # removes a link inside the copy, never what it points at
+        raise Problem, "Not all of #{path} could be removed: something in it may belong to another user (a container's files?)." if File.exist?(path)
+
+        FileUtils.rm_f(record_file(entry["id"]))
+      end
+      chosen
+    end
+
+    def self.line(entry)
+      size = entry["gone"] ? "gone from disk" : entry["bytes"] ? NowText.bytes(entry["bytes"]) : "size not measured"
+      "#{entry['id']}: #{entry['project']} #{entry['resolved_from']} at #{entry['commit'].to_s[0, 12]} in #{entry['path']} since #{entry['made_at']} (#{size})"
+    end
+
+    private
+
+    def record_file(id)
+      File.join(root, "#{id}.json")
+    end
+
+    # [ the ref to fetch from origin (nil for a commit), the commit, what it was ]
+    def resolve(clone, origin, target)
+      unless target.match?(/\A\h{40}\z/)
+        ref, = ref_of(target)
+        head = head_of(origin, ref)
+        number = ref[%r{\Arefs/pull/(\d+)/head\z}, 1]
+        return [ ref, head, number ? "PR ##{number}" : "branch #{target}" ] if head
+      end
+      if target.match?(/\A\h{7,40}\z/)
+        commit, _, status = Open3.capture3("git", "-C", clone["path"], "rev-parse", "--verify", "--quiet", "#{target}^{commit}")
+        return [ nil, commit.strip, "commit #{target}" ] if status.success?
+      end
+      raise Problem, "#{target.inspect} is not a PR or a branch on origin of #{clone['project']}, nor a commit in this machine's clone of it."
+    end
+
+    # A clone of its own (objects hardlinked, so it needs nothing outside itself), then no
+    # remote. The base branch is left as a local branch at origin's, to diff against. Hooks
+    # are off while git works, so none of the repository's runs.
+    def copy!(clone, origin, ref, commit, path)
+      git(root, "clone", "--quiet", "--no-checkout", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", clone["path"], path)
+      git(path, "fetch", "--quiet", "--no-tags", origin, "+#{ref}:refs/gembani/target") if ref
+      git(path, "checkout", "--quiet", "--detach", commit)
+      git(path, "update-ref", "refs/heads/#{clone['base_branch']}", clone["origin_base"])
+      git(path, "remote", "remove", "origin")
+      git(path, "update-ref", "-d", "refs/gembani/target") if ref
+      FileUtils.rm_f(File.join(path, ".git", "FETCH_HEAD"))
+      git(path, "config", "--unset", "core.hooksPath")
+      git(path, "config", "--unset", "core.fsmonitor")
+    end
+
+    # factory.yml at that commit, as information: nil when there is none.
+    def declared(path, commit)
+      text, _, status = Open3.capture3("git", "-C", path, "cat-file", "blob", "#{commit}:factory.yml")
+      return unless status.success?
+
+      require "yaml"
+      document = YAML.safe_load(MachineRole.utf8(text))
+      commands = document.is_a?(Hash) && document["commands"].is_a?(Hash) ? document["commands"] : {}
+      { "commands" => commands, "services" => Services.from(document) }
+    rescue Psych::Exception => error
+      { "problem" => "factory.yml does not read: #{error.message}" }
+    end
+
+    def guides(path, commit)
+      names = git(path, "ls-tree", "-z", "--name-only", commit).split("\0") + git(path, "ls-tree", "-z", "--name-only", commit, "--", "bin/setup").split("\0")
+      names.map { |name| MachineRole.utf8(name) }.select do |name|
+        name == "bin/setup" || GUIDES.any? { |pattern| File.fnmatch?(pattern, name, File::FNM_EXTGLOB) }
+      end
+    end
+
+    # nil when `du` takes more than two seconds (installed dependencies can be large).
+    def size_of(path)
+      IO.popen([ "du", "-sk", path ], err: File::NULL) do |out|
+        next out.read.to_i * 1024 if IO.select([ out ], nil, nil, 2)
+
+        Process.kill("KILL", out.pid)
+        nil
+      end
+    rescue SystemCallError
+      nil
     end
   end
 
@@ -746,7 +927,31 @@ module Gembani
         "description" => "The end of a preview's log on this machine (setup and service output, every start of it). id from preview_list; lines (100).",
         "inputSchema" => { "type" => "object", "required" => %w[id], "properties" => { "id" => { "type" => "string" }, "lines" => { "type" => "integer" } } } }
     ].freeze
-    LOCAL = ([ TOOL["name"] ] + PREVIEW_TOOLS.map { |tool| tool["name"] }).freeze
+    # Throwaway copies, answered here too: for the agent to run a change with what is here.
+    CHECKOUT_TOOLS = [
+      { "name" => "checkout",
+        "description" => "A throwaway copy ON THIS MACHINE of a change, at an exact commit, in a folder you may use, to run it with whatever " \
+          "is installed here (Docker, Xcode, a browser, psql...). Use it when a change has to be run and not only read: the person asks " \
+          "to see or try it, a bug needs reproducing at an exact commit, or two attempts are to be compared; not unprompted every time a " \
+          "run finishes. To read code use source; where the project declares a web service use preview. project, target: a GitHub PR " \
+          "number, a branch on origin, or a commit hash (for a run's result, take its branch or commit from get kind workflow_run). " \
+          "Each call makes a new copy, detached there, with no remote; returns its path, commit, base_commit to diff against, what " \
+          "factory.yml declares there if it has one, and which guide files it has. Nothing has been run or installed. Before running " \
+          "it, read the guide files and any setup script, find out what is installed here, and ask the person before running anything " \
+          "that reaches outside the copy (a shared database, containers, ports): it is unmerged code that will run as them, on their " \
+          "machine. Edit the copy to try things, but a fix goes back through a workflow run, with what you found in its brief; and " \
+          "what you see here is not a check's result. Free, no job, no model.",
+        "inputSchema" => { "type" => "object", "required" => %w[project target], "properties" => {
+          "project" => { "type" => "string" }, "target" => { "type" => "string", "description" => "A GitHub PR number, a branch on origin, or a commit hash." } } } },
+      { "name" => "checkout_list",
+        "description" => "The throwaway copies on this machine: id, project, target, commit, path, when made, size in bytes if quick to know. Free.",
+        "inputSchema" => { "type" => "object", "properties" => {} } },
+      { "name" => "checkout_remove",
+        "description" => "Remove a copy checkout made, with everything installed in it. id from checkout_list, or all. Stop what you started " \
+          "from it first. Nothing is removed by itself.",
+        "inputSchema" => { "type" => "object", "required" => %w[id], "properties" => { "id" => { "type" => "string" } } } }
+    ].freeze
+    LOCAL = ([ TOOL ] + PREVIEW_TOOLS + CHECKOUT_TOOLS).map { |tool| tool["name"] }.freeze
 
     def initialize(settings, input: $stdin, output: $stdout)
       @settings = settings
@@ -814,7 +1019,7 @@ module Gembani
 
     def with_tool(body)
       answer = JSON.parse(body)
-      answer["result"]["tools"] = answer["result"]["tools"] + [ TOOL ] + PREVIEW_TOOLS if answer.dig("result", "tools").is_a?(Array)
+      answer["result"]["tools"] = answer["result"]["tools"] + [ TOOL ] + PREVIEW_TOOLS + CHECKOUT_TOOLS if answer.dig("result", "tools").is_a?(Array)
       JSON.generate(answer)
     rescue JSON::ParserError
       body
@@ -823,8 +1028,12 @@ module Gembani
     def local(name, arguments)
       return source(arguments) if name == TOOL["name"]
 
-      previews = Preview.new(@server, @source, @settings)
+      previews = Preview.new(@server, @source, @settings) if name.start_with?("preview")
+      checkouts = Checkout.new(@source)
       result = case name
+      when "checkout" then checkouts.make(arguments["project"].to_s, arguments["target"].to_s)
+      when "checkout_list" then { "checkouts" => checkouts.list.map { |entry| entry.merge("said" => Checkout.line(entry)) } }
+      when "checkout_remove" then { "removed" => checkouts.remove(arguments["id"].to_s.empty? ? "-" : arguments["id"].to_s).map { |entry| entry["id"] } }
       when "preview"
         previews.start(arguments["project"].to_s, arguments["target"].to_s, arguments["service"].to_s.empty? ? nil : arguments["service"].to_s,
           wait: (arguments["timeout"] || Preview::WAIT_SECONDS).to_f)
@@ -1368,10 +1577,18 @@ module Gembani
       File.write(record_file, JSON.pretty_generate(record))
     end
 
-    def record_file = File.expand_path(RECORD.sub("~", home))
-    def digest(text) = Digest::SHA256.hexdigest(text)
-    def codex_home = present(@env["CODEX_HOME"]) || File.join(home, ".codex")
-    def home = present(@env["HOME"]) || Dir.home
+    def record_file
+      File.expand_path(RECORD.sub("~", home))
+    end
+    def digest(text)
+      Digest::SHA256.hexdigest(text)
+    end
+    def codex_home
+      present(@env["CODEX_HOME"]) || File.join(home, ".codex")
+    end
+    def home
+      present(@env["HOME"]) || Dir.home
+    end
 
     def present(value)
       value = value.to_s.strip
@@ -1418,9 +1635,13 @@ module Gembani
       end
     end
 
-    def log = File.join(home, "Library", "Logs", "gembani-work.log")
+    def log
+      File.join(home, "Library", "Logs", "gembani-work.log")
+    end
 
-    def content = platform == :launchd ? launchd : systemd
+    def content
+      platform == :launchd ? launchd : systemd
+    end
 
     # Loaded and (re)started (on macOS after disable_commands, for a reinstall); then stopped and unloaded.
     def enable_commands
@@ -1448,7 +1669,9 @@ module Gembani
     end
 
     # Where to read what it says.
-    def logs = platform == :launchd ? log : "journalctl --user -u #{SYSTEMD_NAME} -f"
+    def logs
+      platform == :launchd ? log : "journalctl --user -u #{SYSTEMD_NAME} -f"
+    end
 
     def environment
       passed = PASSED.to_h { |name| [ name, present(@env[name]) ] }
@@ -1512,9 +1735,13 @@ module Gembani
       %("#{value.to_s.gsub('\\', '\\\\\\\\').gsub('"', '\\"').gsub('%', '%%')}")
     end
 
-    def xml(value) = value.to_s.gsub("&", "&amp;").gsub("<", "&lt;").gsub(">", "&gt;").gsub('"', "&quot;")
+    def xml(value)
+      value.to_s.gsub("&", "&amp;").gsub("<", "&lt;").gsub(">", "&gt;").gsub('"', "&quot;")
+    end
 
-    def home = present(@env["HOME"]) || Dir.home
+    def home
+      present(@env["HOME"]) || Dir.home
+    end
 
     def present(value)
       value.nil? || value.strip.empty? ? nil : value
@@ -1712,7 +1939,9 @@ module Gembani
       end
     end
 
-    def for_server(found) = found["machine"] ? "" : ", for the Lab server's own Paneyard"
+    def for_server(found)
+      found["machine"] ? "" : ", for the Lab server's own Paneyard"
+    end
 
     # Runs held for another run's result or an upstream step have no job yet: the work
     # graph lists them, and each run says whose machine it is.
@@ -4410,6 +4639,7 @@ module Gembani
       when "dashboard" then dashboard
       when "work" then work
       when "preview" then preview
+      when "checkout" then checkout
       when "machine" then MachineRole.run(@settings, out: @out) # not in USAGE: what `work` runs beside its Paneyard
       when "version", "--version" then @out.puts VERSION
       else
@@ -4626,6 +4856,8 @@ module Gembani
       @out.puts "This machine can: #{@settings.connected? ? 'use Factory from Claude' : 'nothing yet (not signed in)'}" \
         "#{missing.empty? ? ', and run jobs (`' + PROGRAM + ' work`)' : '. It cannot run jobs: ' + missing.map { |need| need.split(':').first }.join(', ') + ' missing (optional)'}."
       paneyard_status.each { |line| @out.puts line }
+      copies = Checkout.new(nil).list(sizes: false).size
+      @out.puts "#{copies} throwaway #{copies == 1 ? 'copy' : 'copies'} from checkout on this machine (`#{PROGRAM} checkout list`)." if copies.positive?
       # A machine with a Paneyard has something to say even when it is not signed in.
       raise not_connected unless @settings.connected? || paneyard_in_use_url
 
@@ -4745,6 +4977,32 @@ module Gembani
       end
     ensure
       previews.report if previews
+    end
+
+    def checkout
+      checkouts = Checkout.new(Source.new(server))
+      words = @arguments.drop(1)
+      case words.first
+      when "list"
+        list = checkouts.list
+        @out.puts "No checkouts here." if list.empty?
+        list.each { |entry| @out.puts Checkout.line(entry) }
+      when "remove"
+        removed = checkouts.remove(words[1])
+        @out.puts "No checkouts here." if removed.empty?
+        removed.each { |entry| @out.puts "Removed #{entry['id']}." }
+      else
+        raise Problem, "Usage: #{PROGRAM} checkout <project> <pr-number|branch|commit> | list | remove [id|all]" unless words.size == 2
+        raise not_connected unless @settings.connected?
+
+        made = checkouts.make(words[0], words[1])
+        @out.puts "#{made['project']} #{made['resolved_from']} at #{made['commit']} (diff against #{made['base_commit']}). Nothing in it was run."
+        @out.puts "Guide files: #{made['files'].empty? ? 'none' : made['files'].join(', ')}"
+        declared = made["factory_yml"]
+        @out.puts "factory.yml: #{JSON.generate(declared)}" if declared
+        @out.puts "Remove it with `#{PROGRAM} checkout remove #{made['id']}`."
+        @out.puts made["path"]
+      end
     end
 
     # Claude Code runs `gembani mcp` as the user's MCP server "gembani". An entry an older
@@ -4970,7 +5228,9 @@ module Gembani
       Supervisor.new(paneyard: own, machine: machine_command, environment: environment, before: paneyard_before(own), pid_file: pid_file, out: @out).run
     end
 
-    def service = Service.new(program: File.realpath(__FILE__), settings: @settings.file)
+    def service
+      Service.new(program: File.realpath(__FILE__), settings: @settings.file)
+    end
 
     # Writes the service and starts it. It reads the token from the machine's file, so one
     # given only in this shell's environment is refused rather than written into the unit.

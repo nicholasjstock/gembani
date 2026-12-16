@@ -146,7 +146,7 @@ class FactoryPreviewTest < ClientTest
       { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "preview_list", arguments: {} } },
       { jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "preview_log", arguments: { id: "sim-pr-9-site" } } },
       { jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "preview_stop", arguments: { id: "sim-pr-9-site" } } })
-    assert_equal %w[get source preview preview_list preview_stop preview_log], listed.dig("result", "tools").map { |tool| tool["name"] }
+    assert_equal %w[get source preview preview_list preview_stop preview_log checkout checkout_list checkout_remove], listed.dig("result", "tools").map { |tool| tool["name"] }
     entry = started.dig("result", "structuredContent")
     assert_equal [ "started", "sim-pr-9-site" ], entry.values_at("state", "id")
     assert_match "sim PR #9 (site)", only(list.dig("result", "structuredContent", "previews"))["said"]

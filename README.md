@@ -2,7 +2,7 @@
 
 gembani is the one program a person installs to use Factory from their machine. It signs the machine in, keeps a
 read-only copy of each of your projects' source there, connects Claude Code to Factory, and serves a pull request
-or branch on localhost for you to look at.
+or branch on localhost for you to look at, or copies any change for your agent to run.
 
 It is one file of plain Ruby (`bin/gembani`), standard library only, with no secret in it. You need Ruby 3.0 or
 newer (no gems, no Bundler), git that can read your repositories on GitHub, and the address of a Factory server.
@@ -43,7 +43,7 @@ numbered events; if the server is away the machine carries on and reports later.
 `gembani login` (or `setup`) shows a one-time code; you approve the machine in the browser, signed in with GitHub,
 and the machine gets a token, kept in `~/.config/gembani/machine.env`. The server keeps only a digest of it. The
 machine is yours: only your work runs on it. `gembani mcp` is a local stdio MCP server for Claude Code: it adds
-the machine's token and relays to the server's MCP, and answers a few tools itself (source, previews). The token is
+the machine's token and relays to the server's MCP, and answers a few tools itself (source, previews, checkouts). The token is
 never put in the agent's own configuration.
 
 The machine does only a fixed set of operations the server may name: queue a job in its Paneyard, cancel it, run a
@@ -108,12 +108,16 @@ repository) is updated with `git pull` instead.
 | `gembani preview list` | What is being previewed, and whether its head has moved |
 | `gembani preview stop [id\|all]` | Stop one: its processes and its copy (the log stays) |
 | `gembani preview log <id>` | The end of its log (`--lines N`) |
+| `gembani checkout <project> <pr-number\|branch\|commit>` | A throwaway copy of that change to run with whatever is here; prints its path |
+| `gembani checkout list` | The copies on this machine, with their sizes when quick to know |
+| `gembani checkout remove [id\|all]` | Remove one, with everything installed in it |
 | `gembani work` | Also run jobs on this machine (optional, see below) |
 | `gembani work --install` / `--uninstall` | Run `work` as a login service that starts again when it ends |
 | `gembani skill` | Install (or refresh) the gembani skill for Claude Code and Codex |
 | `gembani version` | Print the version |
 
-The tools `gembani mcp` answers on your machine are `source`, `preview`, `preview_list`, `preview_stop` and `preview_log`.
+The tools `gembani mcp` answers on your machine are `source`, `preview`, `preview_list`, `preview_stop`, `preview_log`, `checkout`,
+`checkout_list` and `checkout_remove`.
 
 The source copies are under `~/.local/share/gembani/source`, at each project's base branch. A copy you have
 changed is left as it is.
@@ -129,6 +133,20 @@ services:
 ```
 
 It runs the PR's code on your machine, as you: preview only changes you would run yourself.
+
+### Source, preview or checkout
+
+- To **read** code: `source`, a read-only copy at the base branch.
+- To **look at a web service** the project declares in `factory.yml`: `preview`, which sets it up and serves it.
+- To **run** anything else (a CLI, a mobile or desktop app, a migration, a repository with no `factory.yml`), reproduce
+  a bug at an exact commit, or compare two attempts: `checkout`.
+
+`checkout` takes a PR number, a branch on origin or a commit, and makes a new copy each time under
+`~/.local/share/gembani/checkouts`, detached at that commit, with no remote (nothing can be pushed from it) and the base
+branch as a local branch to diff against. It runs nothing: your agent reads the repository's guide files and runs it
+with what is installed here. That is unmerged code running as you, so look before you let it reach outside the copy (a
+shared database, containers, ports). The copy is throwaway: a fix goes back through a workflow run, and what you see
+there is not a check's result. Copies stay until you remove them.
 
 Using Factory from Claude does not need `work`. To run jobs, `work` needs the same Ruby (3.0 or newer, standard
 library only: nothing of the Factory server's source, gems or Rails), git (the agent's own clones and checks; it
@@ -222,8 +240,9 @@ page is linked instead).
 
 ## Settings
 
-`GEMBANI_URL` and `GEMBANI_TOKEN` override the machine's file; `GEMBANI_ENV`, `GEMBANI_SOURCE` and
-`GEMBANI_PREVIEWS` name other places for the file, the source copies and the previews.
+`GEMBANI_URL` and `GEMBANI_TOKEN` override the machine's file; `GEMBANI_ENV`, `GEMBANI_SOURCE`,
+`GEMBANI_PREVIEWS` and `GEMBANI_CHECKOUTS` name other places for the file, the source copies, the previews and the
+checkouts.
 
 ## The old name
 
