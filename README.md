@@ -109,6 +109,8 @@ repository) is updated with `git pull` instead.
 | `gembani preview stop [id\|all]` | Stop one: its processes and its copy (the log stays) |
 | `gembani preview log <id>` | The end of its log (`--lines N`) |
 | `gembani checkout <project> <pr-number\|branch\|commit>` | A throwaway copy of that change to run with whatever is here; prints its path |
+| `gembani checkout run <number> [step]` | The same of a run's result, or one step's, published or not: exactly the recorded commit |
+| `gembani checkout result <id>` | The same of one result, by its id |
 | `gembani checkout list` | The copies on this machine, with their sizes when quick to know |
 | `gembani checkout remove [id\|all]` | Remove one, with everything installed in it |
 | `gembani work` | Also run jobs on this machine (optional, see below) |
@@ -147,6 +149,29 @@ branch as a local branch to diff against. It runs nothing: your agent reads the 
 with what is installed here. That is unmerged code running as you, so look before you let it reach outside the copy (a
 shared database, containers, ports). The copy is throwaway: a fix goes back through a workflow run, and what you see
 there is not a check's result. Copies stay until you remove them.
+
+#### A run or a result
+
+Most work here is not a PR. `checkout` (command and tool, `target`) also takes what Factory calls it, on any machine
+signed in to the server, with or without `work`:
+
+```sh
+gembani checkout run 310          # the run's result as a whole
+gembani checkout run 310 make     # one step's result
+gembani checkout result 512       # that result, always at the same commit
+```
+
+The server is asked (as you, with this machine's token) which commit that is; the code comes from GitHub with your own
+git access. Exactly the recorded commit is checked out, never a branch head or a newer result. The answer and the
+copy's record say the run, the result id and the commit; for `run N`, that is the result it was at that moment, so ask
+again by result id. A result across several repositories gets a copy of each. No copy is made, and the reason is
+said, when the run has no such result, its result is not complete yet, a commit cannot be fetched from GitHub, or the
+server does not show you the run.
+
+The server has no look up by result id: `result <id>` searches the runs it lists to you (what is open, the last two
+weeks, and a year of finished work), and it lists only the newest result of each name in a run. A result that a newer
+one replaced (a `make` that passed again after a fix) therefore cannot be asked for by id, and is refused. A project whose
+list the server fails to give is left out of the search, and the refusal names it.
 
 Using Factory from Claude does not need `work`. To run jobs, `work` needs the same Ruby (3.0 or newer, standard
 library only: nothing of the Factory server's source, gems or Rails), git (the agent's own clones and checks; it

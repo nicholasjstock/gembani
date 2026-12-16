@@ -14,6 +14,7 @@ class CheckoutTest < ClientTest
     system("git", "-C", @work, "symbolic-ref", "HEAD", "refs/heads/main", exception: true)
     @base = commit("main", "version.txt" => "base")
     @projects = [ { name: "sim", origin: @origin, base_branch: "main", branches: [] } ]
+    @runs = {} # what `get workflow_run` answers, by id; one not here is not this person's to see
     @server = FakeServer.new { |*request| answer(*request) }
     file = File.join(@sandbox, "machine.env")
     File.write(file, "GEMBANI_URL=#{@server.url}\nGEMBANI_TOKEN=fm_good\n")
@@ -139,7 +140,125 @@ class CheckoutTest < ClientTest
     assert File.exist?(File.join(outside, "keep"))
   end
 
+  test "a run's result is exactly its recorded commit, not the branch's head, and the record says which result" do
+    made = commit("lab/pr-a", "version.txt" => "as made")
+    fixed = commit("lab/pr-a", "version.txt" => "fixed")
+    head = commit("lab/pr-a", "version.txt" => "later work, in no result")
+    run_has(310, result(511, "make", sim: made), result(512, "complete", sim: fixed))
+
+    { [ "run", "310" ] => [ fixed, 512, "run 310's result (result 512)" ],
+      [ "run", "310", "make" ] => [ made, 511, "run 310's make (result 511)" ],
+      [ "sim", "run #310" ] => [ fixed, 512, "run 310's result (result 512)" ],
+      [ "result", "511" ] => [ made, 511, "run 310's make (result 511)" ] }.each do |words, (sha, id, from)|
+      said = run!("checkout", *words)
+      path = said.lines.last.strip
+      assert_equal sha, git(path, "rev-parse", "HEAD"), words.join(" ")
+      assert_not_equal head, sha
+      assert_equal "", git(path, "remote")
+      assert_match "checkout result #{id}`", said
+      assert_equal [ 310, id, sha, from ], JSON.parse(File.read("#{path}.json")).values_at("run_id", "result_id", "commit", "resolved_from")
+    end
+
+    said = mcp(call("checkout", target: "run 310")).first
+    assert_equal [ 310, 512, "complete", fixed ], said.dig("result", "structuredContent").values_at("run_id", "result_id", "result_name", "commit")
+    # A newer result takes the name: `run 310` follows it, its old id is no longer listed.
+    run_has(310, result(511, "make", sim: made), result(600, "complete", sim: head))
+    assert_equal head, git(checkout_work("run", "310"), "rev-parse", "HEAD")
+    assert_match "Factory lists no result 512", refused("result", "512")
+  end
+
+  test "a result by id is found among the runs Factory lists, without a checkout of it here before" do
+    sha = commit("lab/pr-b", "version.txt" => "b")
+    run_has(7)
+    run_has(9, result(40, "make", sim: sha))
+    @projects.unshift({ name: "broken", origin: @origin, base_branch: "main", branches: [] }) # its work graph answers 500
+    assert_equal sha, git(checkout_work("result", "40"), "rev-parse", "HEAD")
+    assert_match(/lists no result 41 among the 2 runs.*Not listed: broken \(Factory answered 500/, refused("result", "41"))
+  end
+
+  test "a finished result that lacks pieces the run was given since is given, and said to lack them" do
+    sha = commit("lab/pr-e", "version.txt" => "e")
+    run_has(8, result(30, "complete", sim: sha), state: "running")
+    @runs[8]["earlier_result"] = { "result_id" => 30, "says" => "its result has piece 1; piece 2 is being made" }
+    assert_match "piece 2 is being made", run!("checkout", "run", "8")
+  end
+
+  test "a result across several repositories says which and gives each its own checkout, or none" do
+    other = File.join(@sandbox, "other.git")
+    system("git", "clone", "--quiet", "--bare", @origin, other, exception: true)
+    @projects << { name: "app", origin: other, base_branch: "main", branches: [] }
+    sim = commit("lab/pr-c", "version.txt" => "sim's")
+    git(@work, "push", "--quiet", other, "#{sim}:refs/heads/lab/pr-c")
+    app = git(@work, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit-tree", "-p", sim, "-m", "app's", "#{sim}^{tree}")
+    git(@work, "push", "--quiet", other, "#{app}:refs/heads/lab/pr-c")
+    run_has(12, result(70, "complete", sim: sim, app: app))
+
+    said = mcp(call("checkout", target: "run 12")).first.dig("result", "structuredContent")
+    assert_equal [ 70, %w[sim app] ], said.values_at("result_id", "repositories")
+    assert_equal [ [ "sim", sim ], [ "app", app ] ], said["checkouts"].map { |each| [ each["project"], git(each["path"], "rev-parse", "HEAD") ] }
+    assert_match "spans sim, app: a copy of each", run!("checkout", "result", "70")
+    assert_match "is not of nope: it is of sim, app", refused("nope", "run", "12")
+
+    run!("checkout", "remove", "all")
+    run_has(12, result(71, "complete", sim: sim, app: "0" * 40))
+    assert_match "of app: its commit #{"0" * 40} could not be fetched", refused("run", "12")
+    assert_equal [], Dir.children(@checkouts)
+  end
+
+  test "no copy is made for a run or a result that cannot be given, and why is said" do
+    there = commit("lab/pr-d", "version.txt" => "d")
+    git(@work, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet", "--allow-empty", "-m", "never pushed")
+    unpushed = git(@work, "rev-parse", "HEAD")
+    run_has(5, result(20, "make", sim: there), state: "running", where: "at its tests")
+    run_has(6, result(21, "complete", sim: unpushed))
+
+    assert_match "run 5's result is not complete yet (running, at its tests). It has: make (`run 5 make`).", refused("run", "5")
+    assert_match "run 5 has no result review", refused("run", "5", "review")
+    assert_match "its commit #{unpushed} could not be fetched from GitHub", refused("run", "6")
+    assert_match "Factory does not show you run 99: Couldn't find WorkflowRun", refused("run", "99")
+
+    # GitHub drops the commit: this machine's clone still holds it, and that does not do.
+    checkout_work("run", "5", "make")
+    run!("checkout", "remove", "all")
+    git(@origin, "update-ref", "-d", "refs/heads/lab/pr-d")
+    git(@origin, "reflog", "expire", "--expire=now", "--all")
+    git(@origin, "gc", "--quiet", "--prune=now")
+    assert_match "could not be fetched from GitHub", refused("run", "5", "make")
+    assert_equal [], Dir.children(@checkouts)
+  end
+
   private
+
+  def result(id, name, **revisions)
+    { "id" => id, "name" => name, "revisions" => revisions.transform_keys(&:to_s), "at" => "2026-12-16T12:00:00Z" }
+  end
+
+  def run_has(id, *results, state: "done", where: nil)
+    @runs[id] = { "run_id" => id, "state" => state, "where" => where, "results" => (results unless results.empty?) }.compact
+  end
+
+  def checkout_work(*words)
+    run!("checkout", *words).lines.last.strip
+  end
+
+  def refused(*words)
+    said, status = gembani("checkout", *words)
+    assert_not status.success?, said
+    said
+  end
+
+  # The server's MCP `get`, in the shapes it answers with.
+  def got(arguments)
+    case arguments["kind"]
+    when "workflow_run"
+      run = @runs[arguments["run_id"]]
+      return { content: [ { type: "text", text: "Couldn't find WorkflowRun with 'id'=#{arguments['run_id']}" } ], isError: true } unless run
+
+      { structuredContent: run }
+    when "work_graph" then { structuredContent: { work: @runs.keys.map { |id| { run_id: id } } } }
+    when "done" then { structuredContent: { work: [] } }
+    end
+  end
 
   def git(directory, *arguments, check: true)
     out, err, status = Open3.capture3("git", "-C", directory, *arguments)
@@ -192,8 +311,14 @@ class CheckoutTest < ClientTest
     out.lines.map { |line| JSON.parse(line) }
   end
 
-  def answer(method, path, head, _body)
+  def answer(method, path, head, body)
     return [ 401, "" ] unless head.include?("Bearer fm_good")
+    if "#{method} #{path}" == "POST /mcp"
+      arguments = JSON.parse(body).dig("params", "arguments")
+      return [ 500, "" ] if arguments["repository"] == "broken"
+
+      return [ 200, { jsonrpc: "2.0", id: 1, result: got(arguments) } ]
+    end
     return [ 200, { machine: "laptop", repositories: @projects } ] if "#{method} #{path}" == "GET /machine/repositories"
 
     [ 404, "" ]

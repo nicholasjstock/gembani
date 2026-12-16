@@ -37,6 +37,7 @@ require "ipaddr"
 require "time"
 require "securerandom"
 require "digest"
+require "tmpdir"
 
 module Gembani
   # What it is called: said here only.
@@ -87,6 +88,9 @@ module Gembani
       #{PROGRAM} checkout <project> <pr-number|branch|commit>
                                    a throwaway copy of that change to run with whatever is installed
                                    here, and print its path (nothing from the repository is run)
+      #{PROGRAM} checkout run <number> [step]
+      #{PROGRAM} checkout result <id>   the same of Factory's work, published or not: exactly the commit of a
+                                   run's result (or one step's), a copy per repository it spans
       #{PROGRAM} checkout list        the copies on this machine
       #{PROGRAM} checkout remove [id|all]  remove one, with everything installed in it
       #{PROGRAM} work                 also run jobs on this machine (optional; using Factory from Claude
@@ -723,9 +727,118 @@ module Gembani
     end
   end
 
+  # Work as Factory names it (a run's result, one step's, or a result by its id), looked up
+  # on the server as this machine's person: names and exact commits only, never code. The
+  # server's `get workflow_run` lists a run's latest result of each name; it has no look up
+  # by result id, so one is searched for, and one a newer result of its name replaced is
+  # no longer listed by anything it offers.
+  class Work
+    # "run 310", "run #310 make", "result 512", each after a project or not.
+    TARGET = /\A(?:(?<project>(?!(?:run|result)\s)\S+)\s+)?(?:run\s*#?(?<run>\d+)(?:\s+(?<step>\S.*?))?|result\s*#?(?<result>\d+))\z/i.freeze
+
+    def self.parse(text)
+      TARGET.match(text.to_s.strip)
+    end
+
+    # factory: Lab, for its `get`. known: checkouts already made here, which say the run a
+    # result id was in.
+    def initialize(factory, source, known)
+      @factory = factory
+      @source = source
+      @known = known
+    end
+
+    # { "run_id", "result_id", "result_name", "result_at", "revisions" => { repository => commit }, "note" }
+    def find(asked)
+      asked[:run] ? of_run(asked[:run].to_i, asked[:step]) : by_id(asked[:result].to_i)
+    end
+
+    private
+
+    def of_run(id, step)
+      run = read(id)
+      results = Array(run["results"])
+      name = step || "complete"
+      found = results.find { |result| result["name"] == name }
+      unless found
+        have = results.map { |result| result["name"] == "complete" ? "complete (`run #{id}`)" : "#{result['name']} (`run #{id} #{result['name']}`)" }
+        have = have.empty? ? "It has no result yet." : "It has: #{have.join(', ')}."
+        where = [ run["state"], run["where"] ].compact.join(", ")
+        missing = step ? "run #{id} has no result #{step}" : "run #{id}'s result is not complete yet"
+        raise Problem, "#{missing}#{" (#{where[0, 200]})" unless where.empty?}. #{have}"
+      end
+
+      answer(run, found)
+    end
+
+    def by_id(id)
+      tried = {}
+      unlisted = []
+      look = lambda do |run_id|
+        next if tried[run_id]
+
+        tried[run_id] = true
+        run = read(run_id)
+        found = Array(run["results"]).find { |result| result["id"] == id }
+        found && answer(run, found)
+      end
+      @known.select { |entry| entry["result_id"] == id }.each do |entry|
+        found = look.call(entry["run_id"]) and return found
+      end
+      candidates(unlisted).each do |run_id|
+        found = begin
+          look.call(run_id)
+        rescue Lab::Said
+          nil
+        end
+        return found if found
+      end
+      raise Problem, "Factory lists no result #{id} among the #{tried.size} runs of yours searched. It cannot be asked for a result by " \
+        "id alone: a result that a newer one of the same name replaced is no longer listed, and an old run may not be searched " \
+        "(`run <number> [step]` reads any run you may see).#{" Not listed: #{unlisted.join(', ')}." unless unlisted.empty?}"
+    end
+
+    # The runs the server lists, newest first: those of each project's work graph (what is
+    # open, and the last two weeks), then those of a year of finished work. A list it will
+    # not give is left out and named in `unlisted`: the others are still searched.
+    def candidates(unlisted)
+      Enumerator.new do |found|
+        list, = @source.projects
+        newest = list.flat_map { |each| ids(unlisted, "work_graph", "repository" => each["name"]) }
+        newest.uniq.sort.reverse.each { |id| found << id }
+        ids(unlisted, "done", "days" => 365).sort.reverse.each { |id| found << id }
+      end
+    end
+
+    def ids(unlisted, kind, arguments)
+      Array(@factory.get(kind, arguments)["work"]).map { |each| each["run_id"] }.grep(Integer)
+    rescue Lab::Said, Server::Unreachable => error
+      unlisted << "#{arguments['repository'] || 'finished work'} (#{error.message[0, 100]})"
+      []
+    end
+
+    def read(id)
+      @factory.get("workflow_run", "run_id" => id)
+    rescue Lab::Said => error
+      raise Lab::Said, "Factory does not show you run #{id}: #{error.message}"
+    end
+
+    def answer(run, result)
+      revisions = result["revisions"].to_h
+      unless !revisions.empty? && revisions.values.all? { |commit| commit.to_s.match?(/\A\h{40}\z/) }
+        raise Problem, "Factory's result #{result['id']} names no exact commit."
+      end
+
+      note = result["name"] == "complete" && run.dig("earlier_result", "result_id") == result["id"] ? run.dig("earlier_result", "says") : nil
+      { "run_id" => run["run_id"], "result_id" => result["id"], "result_name" => result["name"], "result_at" => result["at"],
+        "revisions" => revisions, "note" => note }.compact
+    end
+  end
+
   # A throwaway copy of a change for the person's agent to run with whatever is on this
   # machine: a clone of its own (no worktree, no remote) of this machine's clone, detached
-  # at the commit a PR, a branch or a commit hash names. Nothing from the repository is run.
+  # at the commit a PR, a branch, a commit hash or Factory's work (Work) names. Nothing from
+  # the repository is run.
   # Each call makes a new one under ~/.local/share/gembani/checkouts (GEMBANI_CHECKOUTS
   # names another), its record beside it as <id>.json; only `remove` deletes one.
   class Checkout
@@ -739,24 +852,77 @@ module Gembani
 
     attr_reader :root
 
-    def initialize(source)
+    def initialize(source, factory = nil)
       @source = source
+      @factory = factory
       @root = File.expand_path(Gembani.env("CHECKOUTS") || "~/.local/share/gembani/checkouts")
     end
 
     def make(project, target)
+      asked = Work.parse([ project, target ].map(&:to_s).reject(&:empty?).join(" "))
+      return make_work(asked) if asked
+
       clone = clone_of(project)
       target = target.to_s.strip
       FileUtils.mkdir_p(root)
       origin = git(clone["path"], "remote", "get-url", "origin").strip
       ref, commit, from = resolve(clone, origin, target)
-      label = (from[/\APR #(\d+)/, 1] ? "pr-#{$1}" : ref ? target : commit[0, 12]).gsub(/[^\w.-]+/, "-")[0, 40]
-      id = "#{clone['project']}-#{label}-#{SecureRandom.hex(3)}"
+      label = (from[/\APR #(\d+)/, 1] ? "pr-#{$1}" : ref ? target : commit[0, 12])
+      copy(clone, origin, ref, commit, { "target" => target, "resolved_from" => from }, label: label)
+    end
+
+    private
+
+    # Exactly the recorded commit of each repository the result spans, each a copy of its
+    # own; every one is seen to be on GitHub before the first is made, and all or none are.
+    def make_work(asked)
+      work = Work.new(@factory, @source, list(sizes: false)).find(asked)
+      spans = work["revisions"].keys
+      name = work["result_name"] == "complete" ? "result" : work["result_name"]
+      what = "run #{work['run_id']}'s #{name} (result #{work['result_id']})"
+      if asked[:project] && !spans.include?(asked[:project])
+        raise Problem, "#{what} is not of #{asked[:project]}: it is of #{spans.join(', ')}."
+      end
+
+      clones = work["revisions"].map do |repository, commit|
+        clone = clone_of(repository)
+        origin = git(clone["path"], "remote", "get-url", "origin").strip
+        on_github!(origin, commit, "#{what} of #{repository}")
+        [ clone, origin, commit ]
+      end
+      FileUtils.mkdir_p(root)
+      facts = work.slice("run_id", "result_id", "result_name", "result_at", "note")
+      facts = facts.merge("target" => asked[:run] ? [ "run #{asked[:run]}", asked[:step] ].compact.join(" ") : "result #{asked[:result]}",
+        "resolved_from" => what, "repositories" => spans)
+      made = []
+      begin
+        clones.each { |clone, origin, commit| made << copy(clone, origin, commit, commit, facts, label: "result-#{work['result_id']}") }
+      ensure
+        made.each { |entry| discard(entry["id"]) } if made.size < clones.size
+      end
+      return made.first if made.size == 1
+
+      facts.merge("checkouts" => made)
+    end
+
+    # Fetched by its name into an empty repository: a clone here may still hold a commit
+    # GitHub no longer has, or never had.
+    def on_github!(origin, commit, what)
+      Dir.mktmpdir("gembani-look") do |directory|
+        git(directory, "init", "--quiet", "--bare")
+        git(directory, "fetch", "--quiet", "--no-tags", "--depth=1", "--filter=tree:0", origin, commit)
+      end
+    rescue Problem => error
+      raise Problem, "#{what}: its commit #{commit} could not be fetched from GitHub, so no copy was made (#{error.message})."
+    end
+
+    def copy(clone, origin, ref, commit, facts, label:)
+      id = "#{clone['project']}-#{label.gsub(/[^\w.-]+/, '-')[0, 40]}-#{SecureRandom.hex(3)}"
       path = File.join(root, id)
       Dir.mkdir(path)
       begin
-        entry = { "id" => id, "project" => clone["project"], "target" => target, "resolved_from" => from, "commit" => commit,
-          "base_branch" => clone["base_branch"], "path" => path, "made_at" => Time.now.utc.iso8601 }
+        entry = { "id" => id, "project" => clone["project"] }.merge(facts).merge("commit" => commit,
+          "base_branch" => clone["base_branch"], "path" => path, "made_at" => Time.now.utc.iso8601)
         File.write(record_file(id), JSON.pretty_generate(entry)) # first, so a half-made copy can be removed
         copy!(clone, origin, ref, commit, path)
         tip = clone["origin_base"]
@@ -765,13 +931,17 @@ module Gembani
         File.write(record_file(id), JSON.pretty_generate(entry))
         made = entry.merge("factory_yml" => declared(path, commit), "files" => guides(path, commit))
       ensure
-        unless made
-          FileUtils.rm_rf(path)
-          FileUtils.rm_f(record_file(id))
-        end
+        discard(id) unless made
       end
       made
     end
+
+    def discard(id)
+      FileUtils.rm_rf(File.join(root, id))
+      FileUtils.rm_f(record_file(id))
+    end
+
+    public
 
     # Every copy made here and not yet removed; its size when that is quick to know.
     def list(sizes: true)
@@ -934,15 +1104,19 @@ module Gembani
           "is installed here (Docker, Xcode, a browser, psql...). Use it when a change has to be run and not only read: the person asks " \
           "to see or try it, a bug needs reproducing at an exact commit, or two attempts are to be compared; not unprompted every time a " \
           "run finishes. To read code use source; where the project declares a web service use preview. project, target: a GitHub PR " \
-          "number, a branch on origin, or a commit hash (for a run's result, take its branch or commit from get kind workflow_run). " \
+          "number, a branch on origin, or a commit hash; or Factory's work, published or not: target `run 310` (that run's result as a " \
+          "whole), `run 310 make` (one step's) or `result 512` (by id, from get kind workflow_run), project not needed. For a run or a result " \
+          "use this form, not its branch: exactly the recorded commit is checked out, and the answer says run_id, result_id and commit (ask " \
+          "again as `result <id>`); a result across several repositories gives `checkouts`, one each. " \
           "Each call makes a new copy, detached there, with no remote; returns its path, commit, base_commit to diff against, what " \
           "factory.yml declares there if it has one, and which guide files it has. Nothing has been run or installed. Before running " \
           "it, read the guide files and any setup script, find out what is installed here, and ask the person before running anything " \
           "that reaches outside the copy (a shared database, containers, ports): it is unmerged code that will run as them, on their " \
           "machine. Edit the copy to try things, but a fix goes back through a workflow run, with what you found in its brief; and " \
           "what you see here is not a check's result. Free, no job, no model.",
-        "inputSchema" => { "type" => "object", "required" => %w[project target], "properties" => {
-          "project" => { "type" => "string" }, "target" => { "type" => "string", "description" => "A GitHub PR number, a branch on origin, or a commit hash." } } } },
+        "inputSchema" => { "type" => "object", "required" => %w[target], "properties" => {
+          "project" => { "type" => "string", "description" => "Needed for a PR, branch or commit." },
+          "target" => { "type" => "string", "description" => "A GitHub PR number, a branch on origin, a commit hash, `run <n> [step]` or `result <id>`." } } } },
       { "name" => "checkout_list",
         "description" => "The throwaway copies on this machine: id, project, target, commit, path, when made, size in bytes if quick to know. Free.",
         "inputSchema" => { "type" => "object", "properties" => {} } },
@@ -1029,9 +1203,12 @@ module Gembani
       return source(arguments) if name == TOOL["name"]
 
       previews = Preview.new(@server, @source, @settings) if name.start_with?("preview")
-      checkouts = Checkout.new(@source)
+      checkouts = Checkout.new(@source, Lab.new(@settings, wait: 30))
       result = case name
-      when "checkout" then checkouts.make(arguments["project"].to_s, arguments["target"].to_s)
+      when "checkout"
+        raise Problem, "This machine is not connected to Factory: run `#{PROGRAM} setup`." unless @settings.connected?
+
+        checkouts.make(arguments["project"].to_s, arguments["target"].to_s)
       when "checkout_list" then { "checkouts" => checkouts.list.map { |entry| entry.merge("said" => Checkout.line(entry)) } }
       when "checkout_remove" then { "removed" => checkouts.remove(arguments["id"].to_s.empty? ? "-" : arguments["id"].to_s).map { |entry| entry["id"] } }
       when "preview"
@@ -1792,9 +1969,10 @@ module Gembani
 
     class Said < Problem; end # a tool that answered with an error
 
-    def initialize(settings)
+    def initialize(settings, wait: WAIT)
       @settings = settings
-      @server = Server.new(settings.url, settings.token, wait: WAIT)
+      @wait = wait
+      @server = Server.new(settings.url, settings.token, wait: wait)
       @cache = {}
       @places = {}
     end
@@ -1838,6 +2016,11 @@ module Gembani
       end
     end
 
+    # One `get`, as this machine's person: Said when the server refuses it.
+    def get(kind, arguments = {})
+      tool("get", arguments.merge("kind" => kind))
+    end
+
     private
 
     def cached(key, seconds)
@@ -1849,13 +2032,9 @@ module Gembani
       value
     end
 
-    def get(kind, arguments = {})
-      tool("get", arguments.merge("kind" => kind))
-    end
-
     def tool(name, arguments = {})
       line = JSON.generate("jsonrpc" => "2.0", "id" => 1, "method" => "tools/call", "params" => { "name" => name, "arguments" => arguments })
-      answer = @server.mcp(line, WAIT)
+      answer = @server.mcp(line, @wait)
       raise Server::Refused, Server::REFUSED if answer.code.to_i == 401
       raise Server::Unreachable, "Factory answered #{answer.code}." unless answer.code.to_i == 200
 
@@ -4980,7 +5159,7 @@ module Gembani
     end
 
     def checkout
-      checkouts = Checkout.new(Source.new(server))
+      checkouts = Checkout.new(Source.new(server), Lab.new(@settings, wait: 30))
       words = @arguments.drop(1)
       case words.first
       when "list"
@@ -4992,17 +5171,27 @@ module Gembani
         @out.puts "No checkouts here." if removed.empty?
         removed.each { |entry| @out.puts "Removed #{entry['id']}." }
       else
-        raise Problem, "Usage: #{PROGRAM} checkout <project> <pr-number|branch|commit> | list | remove [id|all]" unless words.size == 2
+        work = Work.parse(words.join(" "))
+        raise Problem, "Usage: #{PROGRAM} checkout <project> <pr-number|branch|commit> | run <number> [step] | result <id> | list | remove [id|all]" unless work || words.size == 2
         raise not_connected unless @settings.connected?
 
-        made = checkouts.make(words[0], words[1])
-        @out.puts "#{made['project']} #{made['resolved_from']} at #{made['commit']} (diff against #{made['base_commit']}). Nothing in it was run."
-        @out.puts "Guide files: #{made['files'].empty? ? 'none' : made['files'].join(', ')}"
-        declared = made["factory_yml"]
-        @out.puts "factory.yml: #{JSON.generate(declared)}" if declared
-        @out.puts "Remove it with `#{PROGRAM} checkout remove #{made['id']}`."
-        @out.puts made["path"]
+        made = work ? checkouts.make(nil, words.join(" ")) : checkouts.make(words[0], words[1])
+        several = made["checkouts"]
+        @out.puts "#{made['resolved_from']} spans #{made['repositories'].join(', ')}: a copy of each." if several
+        @out.puts made["note"] if made["note"]
+        (several || [ made ]).each { |entry| checked_out(entry) }
       end
+    end
+
+    # What was made, the path last.
+    def checked_out(made)
+      @out.puts "#{made['project']} #{made['resolved_from']} at #{made['commit']} (diff against #{made['base_commit']}). Nothing in it was run."
+      @out.puts "The same again: `#{PROGRAM} checkout result #{made['result_id']}`." if made["result_id"]
+      @out.puts "Guide files: #{made['files'].empty? ? 'none' : made['files'].join(', ')}"
+      declared = made["factory_yml"]
+      @out.puts "factory.yml: #{JSON.generate(declared)}" if declared
+      @out.puts "Remove it with `#{PROGRAM} checkout remove #{made['id']}`."
+      @out.puts made["path"]
     end
 
     # Claude Code runs `gembani mcp` as the user's MCP server "gembani". An entry an older
