@@ -325,6 +325,39 @@ A sign-in that comes from your settings file (`apiKeyHelper`) is therefore not s
 checkouts, temporary files, processes and what Claude Code kept for that folder, also when it fails or you press
 ctrl-c. Claude Code's own general bookkeeping under `~/.claude` (and backups of `~/.claude.json`) stays.
 
+### Smoke test of checkout from a machine without the work, with real GitHub (spends tokens, writes a branch)
+
+```sh
+script/smoke_checkout_push --github owner/name   # --model, --budget, --timeout, --claude as above
+```
+
+Only a person runs it: `tests` and nothing else automatic does. `--github` names a repository you can push to and is
+required; a small scratch one is best (it is cloned three times, and its CI may run on the new branch). Before
+anything it says that it spends tokens and writes a branch to GitHub.
+
+It makes two machines on this one, each with its own HOME, gembani directories, token and clones. Of your git settings
+each gets only those for reaching GitHub (credential helpers, `url.*`, `http.*`, `core.sshCommand`); `gh`'s sign-in and
+your SSH keys are used where those point to them. Machine A commits a new change and does not push it; machine B's
+clone does not have it. Both facts, and that GitHub does not have it, are checked first. A runs gembani's real machine
+agent (`gembani machine`). On B a headless agent, told only a result id, uses `checkout`, which asks for the push
+(`POST /machine/results/:id/push`); A's agent pushes, and B fetches that commit from GitHub and runs it.
+
+**The Factory server is a stand-in inside the script** (as is A's Paneyard, which only says where A's repository is):
+a pass says nothing about the real Factory server's side of that endpoint.
+
+It passes only if the commit was not on GitHub before and is after, A's agent said it pushed, B's copy of the result
+is at exactly that commit, the changed program ran in that copy, and the agent's answer has the code it prints.
+
+The only thing written to GitHub is a new branch `lab/pr-smoke-<time>-<random>`: never forced, never the default
+branch, no PR. It is deleted afterwards, also when the test fails or you press ctrl-c, if it is still at the test's
+commit; when it cannot be, the run says `LEFT BEHIND` and how to delete it. A script killed outright (`kill -9`, power
+loss) cleans up nothing: delete any `lab/pr-smoke-*` branch yourself. GitHub may keep the unreferenced commit (a tiny
+program and a random string) for a while after.
+
+**Cost:** an estimate, not yet measured: a few US cents with the default `haiku`, capped by `--budget` (50 cents). Each
+run ends by saying what it spent. The agent has the same tools and limits as in the test above; B's gembani has its own
+HOME, but the agent itself and its shell run as you.
+
 ## Settings
 
 `GEMBANI_URL` and `GEMBANI_TOKEN` override the machine's file; `GEMBANI_ENV`, `GEMBANI_SOURCE`,
