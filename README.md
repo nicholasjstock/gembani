@@ -80,6 +80,36 @@ gembani setup https://<factory>                       # sign in, fetch the sourc
 `setup` signs the machine in as described above; `machine.env` is readable by you only. `--no-claude` leaves
 Claude Code alone.
 
+Before cloning, `setup` checks that this machine's git can read your projects' repositories (only private ones
+show it). When it cannot, it says so once, clones what it can, and ends by saying which projects are missing.
+Sign git in and fetch them (gembani installs nothing here and never handles a GitHub token):
+
+```sh
+sudo apt install gh        # or: brew install gh, https://cli.github.com
+gh auth login
+gh auth setup-git          # so git itself uses that sign-in; an SSH key on your GitHub account works too
+gembani sync
+```
+
+`gembani status` says the same while clones are missing.
+
+## Try it on a fresh machine
+
+`sandbox/` is a fresh Ubuntu 24.04 machine in Docker (Ruby, git, curl, tar and the Claude CLI; no `gh`, no
+`tzdata`), to see what a new person sees:
+
+```sh
+sandbox/sandbox build      # WITH_CLAUDE=0 sandbox/sandbox build leaves the Claude CLI out
+sandbox/sandbox fresh      # a throwaway machine, gone when you leave it
+sandbox/sandbox shell      # a kept one, the container gembani-sandbox
+sandbox/sandbox reset      # remove the kept one
+```
+
+Inside, install and set up as above, with `$GEMBANI_URL` (default https://factory.gembani.com; set it before
+`fresh`, or before the first `shell`). Signing in there registers a real machine on that server: revoke it with
+`gembani logout` before you throw it away, or on the Machines page. `gembani work --install` does not work there
+(no systemd).
+
 Or run it from a clone of this repository (`bin/gembani setup https://<factory>`), and update that with `git pull`.
 
 ## Update
@@ -183,7 +213,8 @@ fails to give for a project is left out of the search, and the refusal names it.
 
 Using Factory from Claude does not need `work`. To run jobs, `work` needs the same Ruby (3.0 or newer, standard
 library only: nothing of the Factory server's source, gems or Rails), git (the agent's own clones and checks; it
-pushes with your git credentials), curl and tar (to install gembani's own Paneyard the first time), and the coding
+pushes with your git credentials), curl and tar (to install gembani's own Paneyard the first time), timezone data for that Paneyard
+(`/usr/share/zoneinfo`; on a minimal server or container, `sudo apt install tzdata`), and the coding
 agents the jobs run (`claude`, `codex`) on the PATH; `gh` signed in is reported to the server where it is.
 
 ### Running jobs: 2.8, the machine agent is gembani's own

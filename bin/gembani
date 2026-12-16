@@ -315,6 +315,8 @@ module Gembani
   class Source
     NAME = /\A[A-Za-z0-9][A-Za-z0-9._-]*\z/.freeze
     FRESH_SECONDS = 300
+    # Not cloned, and this machine's git cannot read it: an access to set up, said once (Cli#github_access).
+    class Unreadable < Problem; end
 
     attr_reader :root
 
@@ -338,18 +340,45 @@ module Gembani
 
     # Each wanted project (or the one named), brought up to date: { "project", "path",
     # "base_branch", "commit", "fetched_at", "note", "problem" }.
-    def sync(only = nil, force: false)
+    # `unreadable`: what `cannot_read` found, so those are not tried (and fail) again.
+    def sync(only = nil, force: false, unreadable: {})
       list, note = projects
       list = list.select { |project| project["name"] == only } if only
       raise Problem, "No project #{only} here: #{projects.first.map { |project| project['name'] }.join(', ')}" if only && list.empty?
 
-      [ list.map { |project| sync_one(project, force) }, note ]
+      [ list.map { |project| unreadable[project["name"]] ? not_cloned(project, unreadable[project["name"]]) : sync_one(project, force) }, note ]
+    end
+
+    # Of the projects with no copy here yet, those whose repository this machine's git cannot
+    # read (only a private one shows it): { name => what git said }. Asks, and clones nothing.
+    def cannot_read(list)
+      FileUtils.mkdir_p(root)
+      list.each_with_object({}) do |project, found|
+        name = project["name"].to_s
+        origin = project["origin"].to_s
+        next if !name.match?(NAME) || origin.empty? || origin.start_with?("-") || File.exist?(File.join(root, name))
+
+        said = nil
+        readable = addresses(origin).any? do |address|
+          git(root, "ls-remote", "--quiet", address, "HEAD")
+        rescue Problem => error
+          said ||= error.message
+          false
+        end
+        found[name] = "this machine's git cannot read #{origin} (#{said})" unless readable
+      end
     end
 
     private
 
     def remembered
       File.join(root, "projects.json")
+    end
+
+    def not_cloned(project, why)
+      name = project["name"].to_s
+      { "project" => name, "path" => File.join(root, name), "base_branch" => project["base_branch"].to_s, "unreadable" => true,
+        "problem" => "not cloned: #{why}. `#{PROGRAM} status` says how to sign git in to GitHub." }
     end
 
     def sync_one(project, force)
@@ -385,6 +414,8 @@ module Gembani
       end
       result.merge("commit" => git(path, "rev-parse", "HEAD").strip, "origin_base" => git(path, "rev-parse", "origin/#{base}").strip,
         "fetched_at" => fetched(path))
+    rescue Unreadable => error
+      not_cloned(project, error.message)
     rescue Problem => error
       result.merge("problem" => error.message)
     ensure
@@ -408,7 +439,7 @@ module Gembani
           FileUtils.rm_rf(path) if File.directory?(path) && path.start_with?(File.join(root, ""))
         end
       end
-      raise Problem, "#{problems.first} This machine's git cannot read #{origin}: sign it in to GitHub (a credential helper, `gh auth login`, or an SSH key)."
+      raise Unreadable, "this machine's git cannot read #{origin} (#{problems.first})"
     end
 
     # The server says where it last knew origin's base to be: a copy that has not got
@@ -1360,11 +1391,20 @@ module Gembani
     START_SECONDS = 120
     STOP_SECONDS = 15
     MARKER = ".paneyard/gembani-installed"
+    # Where Paneyard's Ruby (the tzinfo gem) looks for timezone data: it does not start without.
+    ZONEINFO = %w[/usr/share/zoneinfo /usr/share/lib/zoneinfo /etc/zoneinfo].freeze
+    NO_ZONEINFO = "this machine has no timezone data (#{ZONEINFO.first}): `sudo apt install tzdata` (or your system's tzdata package)".freeze
     # Never passed on from whoever started gembani: another bundle, app, Paneyard or herdr's own settings.
     DROPPED = %w[RUBYOPT RUBYLIB GEM_HOME GEM_PATH RAILS_ENV RACK_ENV PORT PIDFILE BINDING SECRET_KEY_BASE RAILS_MASTER_KEY DATABASE_URL].freeze
     DROPPED_PREFIXES = %w[BUNDLE_ BUNDLER_ PANEYARD_ HERDR_].freeze
 
     attr_reader :commit, :home, :state
+
+    # GEMBANI_ZONEINFO names other places to look (the tests').
+    def self.zoneinfo?
+      places = Gembani.env("ZONEINFO")&.split(File::PATH_SEPARATOR) || ZONEINFO
+      places.any? { |place| File.file?(File.join(place, "iso3166.tab")) && %w[zone1970.tab zone.tab].any? { |tab| File.file?(File.join(place, tab)) } }
+    end
 
     def initialize(commit: PANEYARD_COMMIT, env: ENV)
       @commit = commit
@@ -1478,6 +1518,7 @@ module Gembani
       log = File.open(log_file, "a")
       log.puts("--- #{Time.now.utc.iso8601} #{PROGRAM} #{VERSION}: starting Paneyard #{short} on port #{chosen}")
       log.flush
+      from = File.size(log_file)
       pid = Process.spawn(environment(chosen), ruby, File.join(checkout, "bin", "production"), chdir: checkout, pgroup: true, unsetenv_others: true,
         in: File::NULL, out: log, err: log)
       log.close
@@ -1487,7 +1528,9 @@ module Gembani
       until answers?(url(chosen))
         if Process.waitpid(pid, Process::WNOHANG)
           FileUtils.rm_f(pid_file)
-          raise Problem, "Paneyard #{short} ended as it started (#{$?.exitstatus ? "exit #{$?.exitstatus}" : 'killed'}); its log: #{log_file}"
+          how = $?.exitstatus ? "exit #{$?.exitstatus}" : "killed"
+          said = last_error(from)
+          raise Problem, "Paneyard #{short} ended as it started (#{how}); its log: #{log_file}#{"\n  The last error there: #{said}" if said}"
         end
         if Time.now > deadline
           stop_group(pid)
@@ -1546,6 +1589,22 @@ module Gembani
     end
 
     private
+
+    # The line of what was logged since `from` that says most about why it ended: the last
+    # that names an error, else the last that is not a backtrace's.
+    def last_error(from)
+      text = File.open(log_file, "rb") do |log|
+        log.seek([ from, log.size - 65_536 ].max)
+        log.read
+      end
+      lines = text.to_s.force_encoding(Encoding::UTF_8).scrub.gsub(/\e\[[\d;]*m/, "").lines.map(&:strip).reject do |line|
+        line.empty? || line.start_with?("(See full trace", "Tasks: TOP", "from ") || (line.match?(/\A\S+:\d+:in /) && !line.match?(/\([\w:]*(Error|Exception|NotFound)\)/))
+      end
+      found = lines.reverse.find { |line| line.match?(/(Error|Exception|NotFound)\b|\berror:|\bfatal:/i) } || lines.last
+      found && (found.length > 300 ? "#{found[0, 300]}..." : found)
+    rescue SystemCallError
+      nil
+    end
 
     def port_file
       File.join(state, "port")
@@ -2501,13 +2560,14 @@ module Gembani
     def jobs(view)
       workspaces = @paneyard.call("list_workspaces").fetch("workspaces")
       local = cached("runners", 30) { runners }
-      capacity = nil
+      capacity = nil # list_runs says it, per workspace; with no workspace yet, list_runners' does
       active = []
       workspaces.each do |workspace|
         listed = @paneyard.call("list_runs", "workspace" => workspace["name"], "limit" => 100)
         capacity ||= listed["capacity"]
         Array(listed["runs"]).each { |run| active << [ workspace["name"], run ] }
       end
+      capacity ||= local["capacity"]
       here, elsewhere = active.partition { |_, run| run["runner"].nil? || run["runner"] == local["name"] }
       queued, running = here.partition { |_, run| run["status"] == "queued" }
       view["slots"] = { "limit" => capacity && capacity["limit"], "in_flight" => capacity && capacity["inFlight"], "local_cap" => local["cap"],
@@ -2527,8 +2587,9 @@ module Gembani
 
     # This machine's runner, as Paneyard names it, and its own cap if it has one.
     def runners
-      found = Array(@paneyard.call("list_runners")["runners"]).find { |runner| runner["kind"] == "local" } || {}
-      { "name" => found["name"] || "local", "cap" => found["maxConcurrentRuns"] }
+      listed = @paneyard.call("list_runners")
+      found = Array(listed["runners"]).find { |runner| runner["kind"] == "local" } || {}
+      { "name" => found["name"] || "local", "cap" => found["maxConcurrentRuns"], "capacity" => listed["capacity"] }
     rescue Problem
       { "name" => "local" } # an older Paneyard has one machine
     end
@@ -2743,7 +2804,8 @@ module Gembani
       said << "Paneyard: #{paneyard['problem']}" if paneyard["problem"]
       if paneyard["url"] && !paneyard["problem"]
         slots = view["slots"]
-        said << "Slots: #{slots['in_flight']} of #{slots['limit']} in use#{" (#{slots['elsewhere']} on other machines)" if slots['elsewhere'].to_i.positive?}"
+        known = slots["in_flight"] && slots["limit"]
+        said << (known ? "Slots: #{slots['in_flight']} of #{slots['limit']} in use#{" (#{slots['elsewhere']} on other machines)" if slots['elsewhere'].to_i.positive?}" : "Slots: not known (Paneyard did not say).")
         said << "Running (#{view['running'].size}):" unless view["running"].empty?
         view["running"].each do |job|
           said << "  #{job['workspace']}  #{job['title']}"
@@ -3169,8 +3231,8 @@ module Gembani
         else if (!needs.length) out.push(el("div", {class: "dim"}, "Nothing."));
         if (paneyard.problem) out.push(el("p", {class: "problem"}, paneyard.problem));
         if (lab.problem) out.push(el("p", {class: "problem"}, "Lab: " + lab.problem + ". This is Paneyard's side alone."));
-        if (slots) out.push(el("p", null, "Slots: " + slots.in_flight + " of " + slots.limit + " in use" +
-          (slots.elsewhere ? " (" + slots.elsewhere + " on other machines)" : "")));
+        if (slots) out.push(el("p", null, slots.in_flight == null || slots.limit == null ? "Slots: not known (Paneyard did not say)." :
+          "Slots: " + slots.in_flight + " of " + slots.limit + " in use" + (slots.elsewhere ? " (" + slots.elsewhere + " on other machines)" : "")));
         if (data.running.length) out.push(el("h2", null, "Running (" + data.running.length + ")"), ...data.running.map((job) => jobBox(job, false)));
         const waiting = data.queued.length + data.held.length;
         if (waiting) out.push(el("h2", null, "Waiting (" + waiting + ")"), ...data.queued.map((job) => jobBox(job, true)),
@@ -4962,10 +5024,47 @@ module Gembani
         @settings.write(url, Gembani.env("TOKEN").strip)
         @out.puts "Connected to #{url} as #{server.get('/machine/repositories')['machine']}. Saved in #{@settings.file} (yours alone to read)."
       end
-      report(true)
+      unreadable = github_access
+      projects = report(true, unreadable: unreadable)
       connect_claude unless @arguments.include?("--no-claude")
       install_skill(claude: !@arguments.include?("--no-claude"))
-      @out.puts "This machine can use Factory from Claude now. Running jobs here as well is optional: `#{PROGRAM} work` says what it needs."
+      missing = projects.select { |project| project["problem"] && !File.directory?(File.join(project["path"], ".git")) }
+      optional = "Running jobs here as well is optional: `#{PROGRAM} work` says what it needs."
+      return @out.puts("This machine can use Factory from Claude now. #{optional}") if missing.empty?
+
+      @out.puts optional
+      fix = missing.any? { |project| project["unreadable"] } ? "#{github_commands}, then `#{PROGRAM} sync`" : "see PROBLEM above, then `#{PROGRAM} sync`"
+      @out.puts "Setup is not finished: #{missing.size} of #{projects.size} projects were not cloned (#{missing.map { |project| project['project'] }.join(', ')}). To get them: #{fix}."
+    end
+
+    # Setup's step before cloning: whether this machine's git can read the projects'
+    # repositories, found out once and, when it cannot, said once. Nothing is installed or
+    # signed in here, and no GitHub token is ever handled.
+    def github_access
+      source = Source.new(server)
+      list, = source.projects
+      unreadable = source.cannot_read(list)
+      if unreadable.empty?
+        @out.puts "GitHub: this machine's git can read the projects' repositories." unless list.empty?
+      else
+        @out.puts github_advice(unreadable.keys, unreadable.values.first)
+      end
+      unreadable
+    end
+
+    GH_INSTALL = "`sudo apt install gh`, `brew install gh`, or https://cli.github.com".freeze
+
+    def github_advice(names, said = nil)
+      lines = [ "GitHub: this machine's git cannot read #{names.size == 1 ? 'a repository' : "#{names.size} repositories"} of your projects, so #{names.join(', ')} #{names.size == 1 ? 'is' : 'are'} not cloned." ]
+      lines << "  For example, #{said}." if said
+      lines << (on_path?("gh") ? "  Sign git in with gh (GitHub's command line):" : "  gh (GitHub's command line) is not installed: #{GH_INSTALL}. Then:")
+      lines << "    gh auth login" << "    gh auth setup-git    (so that git itself uses that sign-in)"
+      lines << "  Or use an SSH key added to your GitHub account (`ssh -T git@github.com` once, to accept GitHub's host key)."
+      lines << "  Then: #{PROGRAM} sync"
+    end
+
+    def github_commands
+      "#{"install gh (#{GH_INSTALL}), " unless on_path?('gh')}`gh auth login` and `gh auth setup-git` (or add an SSH key)"
     end
 
     # The device sign-in: a code the person approves on the server, signed in with GitHub.
@@ -5192,18 +5291,23 @@ module Gembani
       @out.puts
     end
 
-    def report(sync, wait: 30)
+    # `unreadable`: given by setup, which has said so already.
+    def report(sync, wait: 30, unreadable: nil)
       raise not_connected unless @settings.connected?
 
       source = Source.new(Server.new(@settings.url, @settings.token, wait: wait))
-      list, note = source.sync(nil, force: sync)
+      list, note = source.sync(nil, force: sync, unreadable: unreadable || {})
       @out.puts "Factory: #{@settings.url}" unless sync
       @out.puts note if note
       @out.puts "No projects yet: the server names those your GitHub account can write to." if list.empty?
       list.each do |project|
         state = project["problem"] ? "PROBLEM: #{project['problem']}" : "#{project['base_branch']} at #{project['commit'].to_s[0, 12]}"
+        state = "not cloned: this machine's git cannot read it" if project["unreadable"]
         @out.puts "  #{project['project']}: #{project['path']} (#{state})#{" #{project['note']}" if project['note']}"
       end
+      missing = list.select { |project| project["unreadable"] }
+      @out.puts github_advice(missing.map { |project| project["project"] }) unless missing.empty? || unreadable
+      list
     end
 
     def watch
@@ -5389,6 +5493,7 @@ module Gembani
         missing << "Paneyard: this machine is set to use its own (GEMBANI_PANEYARD=own), and none was found here (no PANEYARD_URL, no #{PANEYARD_FILE}); `#{PROGRAM} work --bundled` goes back to #{PROGRAM}'s own, the default" unless paneyard_url
       else
         %w[curl tar].each { |tool| missing << "#{tool}: installing #{PROGRAM}'s own Paneyard needs it" unless on_path?(tool) }
+        missing << "tzdata: #{PROGRAM}'s own Paneyard does not start without it, and #{OwnPaneyard::NO_ZONEINFO}" unless OwnPaneyard.zoneinfo?
       end
       missing
     end
@@ -5455,6 +5560,7 @@ module Gembani
         lines << "  It has not been started here yet: `#{PROGRAM} work` starts it."
       end
       lines << "  Its state: #{own.state} (separate from any other Paneyard here); #{own.slots} job slots, process backend."
+      lines << "  It cannot start here: #{OwnPaneyard::NO_ZONEINFO}." unless OwnPaneyard.zoneinfo?
       own.others.each { |at| lines << "  Also installed, no longer used: #{own.checkout(at)} (remove it once no job of it runs)." }
       lines
     end
