@@ -170,8 +170,8 @@ server does not show you the run.
 
 The server has no look up by result id: `result <id>` searches the runs it lists to you (what is open, the last two
 weeks, and a year of finished work), and it lists only the newest result of each name in a run. A result that a newer
-one replaced (a `make` that passed again after a fix) therefore cannot be asked for by id, and is refused. A project whose
-list the server fails to give is left out of the search, and the refusal names it.
+one replaced (a `make` that passed again after a fix) therefore cannot be asked for by id, and is refused. A list the server
+fails to give for a project is left out of the search, and the refusal names it.
 
 Using Factory from Claude does not need `work`. To run jobs, `work` needs the same Ruby (3.0 or newer, standard
 library only: nothing of the Factory server's source, gems or Rails), git (the agent's own clones and checks; it

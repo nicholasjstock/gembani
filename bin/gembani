@@ -799,21 +799,23 @@ module Gembani
     end
 
     # The runs the server lists, newest first: those of each project's work graph (what is
-    # open, and the last two weeks), then those of a year of finished work. A list it will
-    # not give is left out and named in `unlisted`: the others are still searched.
+    # open, and the last two weeks), then those of each project's year of finished work
+    # (asked one at a time: one project's failing leaves the others'). A list it will not
+    # give is left out and named in `unlisted`.
     def candidates(unlisted)
       Enumerator.new do |found|
         list, = @source.projects
         newest = list.flat_map { |each| ids(unlisted, "work_graph", "repository" => each["name"]) }
         newest.uniq.sort.reverse.each { |id| found << id }
-        ids(unlisted, "done", "days" => 365).sort.reverse.each { |id| found << id }
+        older = list.flat_map { |each| ids(unlisted, "done", "repository" => each["name"], "days" => 365) }
+        older.uniq.sort.reverse.each { |id| found << id }
       end
     end
 
     def ids(unlisted, kind, arguments)
       Array(@factory.get(kind, arguments)["work"]).map { |each| each["run_id"] }.grep(Integer)
     rescue Lab::Said, Server::Unreachable => error
-      unlisted << "#{arguments['repository'] || 'finished work'} (#{error.message[0, 100]})"
+      unlisted << "#{arguments['repository']}'s #{kind == 'done' ? 'finished work' : 'work graph'} (#{error.message[0, 100]})"
       []
     end
 

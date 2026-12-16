@@ -171,9 +171,12 @@ class CheckoutTest < ClientTest
     sha = commit("lab/pr-b", "version.txt" => "b")
     run_has(7)
     run_has(9, result(40, "make", sim: sha))
+    run_has(3, result(39, "make", sim: sha))
+    @older = [ 3 ] # finished long ago: in `done`, not in the work graph
     @projects.unshift({ name: "broken", origin: @origin, base_branch: "main", branches: [] }) # its work graph answers 500
     assert_equal sha, git(checkout_work("result", "40"), "rev-parse", "HEAD")
-    assert_match(/lists no result 41 among the 2 runs.*Not listed: broken \(Factory answered 500/, refused("result", "41"))
+    assert_equal sha, git(checkout_work("result", "39"), "rev-parse", "HEAD")
+    assert_match(/lists no result 41 among the 3 runs.*Not listed: broken's work graph \(Factory answered 500/, refused("result", "41"))
   end
 
   test "a finished result that lacks pieces the run was given since is given, and said to lack them" do
@@ -255,8 +258,8 @@ class CheckoutTest < ClientTest
       return { content: [ { type: "text", text: "Couldn't find WorkflowRun with 'id'=#{arguments['run_id']}" } ], isError: true } unless run
 
       { structuredContent: run }
-    when "work_graph" then { structuredContent: { work: @runs.keys.map { |id| { run_id: id } } } }
-    when "done" then { structuredContent: { work: [] } }
+    when "work_graph" then { structuredContent: { work: (@runs.keys - @older.to_a).map { |id| { run_id: id } } } }
+    when "done" then { structuredContent: { work: @older.to_a.map { |id| { run_id: id } } } }
     end
   end
 
