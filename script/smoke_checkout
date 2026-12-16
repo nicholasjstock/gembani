@@ -10,92 +10,25 @@
 # a checkout made through the tool at the branch's commit, the changed program's receipt
 # inside that copy, and the code that program prints (iterated SHA-256 of a random salt:
 # not to be had by reading it) in the agent's answer. Then it removes everything it made.
-require "digest"
-require "fileutils"
-require "json"
-require "optparse"
-require "rbconfig"
-require "securerandom"
-require "socket"
-require "tmpdir"
+require_relative "support/smoke"
 
-GEMBANI = File.expand_path("../bin/gembani", __dir__)
-ROUNDS = 100_000
 PROJECT = "smoke"
 BRANCH = "smoke-change"
-RECEIPT = ".smoke-receipt"
 
 options = { model: "haiku", budget: 0.50, timeout: 300.0, claude: "claude" }
 OptionParser.new do |parser|
   parser.banner = "Usage: script/smoke_checkout [options]   (spends tokens)"
-  parser.on("--model NAME", "the model the agent uses (default #{options[:model]})") { |value| options[:model] = value }
-  parser.on("--budget USD", Float, "most Claude Code may spend (default #{'%.2f' % options[:budget]})") { |value| options[:budget] = value }
-  parser.on("--timeout SECONDS", Float, "most it may take (default #{options[:timeout].to_i})") { |value| options[:timeout] = value }
-  parser.on("--claude PATH", "the Claude Code program (default: claude on the PATH)") { |value| options[:claude] = value }
+  agent_options(parser, options)
 end.parse!
 abort "Unexpected: #{ARGV.join(' ')}" unless ARGV.empty?
 
-$stdout.sync = true
-# With no locale set, what the agent says is still UTF-8.
-Encoding.default_external = Encoding::UTF_8
+# What the Factory server would answer `gembani mcp`: the one project, and no tools of its own.
+def stand_in(projects)
+  StandIn.new do |path, body, _|
+    next [ 200, { repositories: projects } ] if path == "/machine/repositories"
 
-# What the Factory server would answer `gembani mcp`: the one project, and an MCP
-# handshake with no tools of its own (gembani adds its local ones to the list).
-class StandIn
-  attr_reader :url
-
-  def initialize(projects)
-    @projects = projects
-    @server = TCPServer.new("127.0.0.1", 0)
-    @url = "http://127.0.0.1:#{@server.addr[1]}"
-    @thread = Thread.new do
-      loop { Thread.new(@server.accept) { |client| serve(client) } }
-    rescue IOError, SystemCallError
-      nil
-    end
+    path == "/mcp" ? mcp_handshake(JSON.parse(body)) : [ 404, {} ]
   end
-
-  def stop
-    @server.close unless @server.closed?
-    @thread.kill
-  end
-
-  private
-
-  def serve(client)
-    head = +""
-    head << client.gets until head.end_with?("\r\n\r\n")
-    body = client.read(head[/Content-Length: (\d+)/i, 1].to_i)
-    status, said = answer(head.split(" ")[1], body)
-    said = JSON.generate(said)
-    client.write("HTTP/1.1 #{status} X\r\nContent-Type: application/json\r\nContent-Length: #{said.bytesize}\r\nConnection: close\r\n\r\n#{said}")
-  rescue StandardError
-    nil
-  ensure
-    client.close
-  end
-
-  def answer(path, body)
-    return [ 200, { repositories: @projects } ] if path == "/machine/repositories"
-    return [ 404, {} ] unless path == "/mcp"
-
-    message = JSON.parse(body)
-    result = case message["method"]
-    when "initialize"
-      { protocolVersion: message.dig("params", "protocolVersion"), capabilities: { tools: {} }, serverInfo: { name: "smoke", version: "1" } }
-    when "tools/list" then { tools: [] }
-    else {}
-    end
-    [ 200, { jsonrpc: "2.0", id: message["id"], result: result } ]
-  end
-end
-
-def git(directory, *arguments)
-  env = { "GIT_CONFIG_GLOBAL" => File::NULL, "GIT_CONFIG_NOSYSTEM" => "1", "GIT_DIR" => nil, "GIT_WORK_TREE" => nil, "GIT_INDEX_FILE" => nil }
-  out = IO.popen(env, [ "git", "-C", directory, "-c", "user.name=smoke", "-c", "user.email=smoke@localhost", *arguments ], &:read)
-  raise "git #{arguments.first} failed" unless $?.success?
-
-  out.strip
 end
 
 # [ origin, the branch's commit, the code the changed program prints ]
@@ -133,45 +66,6 @@ def build_project(sandbox)
   [ origin, git(work, "rev-parse", "HEAD"), code[0, 16] ]
 end
 
-# Processes carrying this run's marker in their environment, wherever they moved to.
-def marked(marker)
-  IO.popen([ "ps", "axeww", "-o", "pid=,command=" ], err: File::NULL, &:read).lines
-    .select { |line| line.include?(marker) }.map(&:to_i) - [ Process.pid ]
-end
-
-def signal(name, pid)
-  Process.kill(name, pid)
-rescue Errno::ESRCH, Errno::EPERM
-  nil
-end
-
-# Waits for the child; false when it is still running after `seconds`.
-def ended?(pid, seconds)
-  until_then = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
-  loop do
-    return true if Process.waitpid(pid, Process::WNOHANG)
-    return false if Process.clock_gettime(Process::CLOCK_MONOTONIC) > until_then
-
-    sleep 0.05
-  end
-end
-
-def events(file)
-  return [] unless File.file?(file)
-
-  File.foreach(file).map do |line|
-    event = JSON.parse(line.scrub)
-    event if event.is_a?(Hash)
-  rescue JSON::ParserError
-    nil
-  end.compact
-end
-
-def tool_calls(said)
-  said.select { |event| event["type"] == "assistant" }.flat_map { |event| Array(event.dig("message", "content")) }
-    .select { |part| part.is_a?(Hash) && part["type"] == "tool_use" }.map { |part| part["name"] }
-end
-
 # Each thing that has to be true, as [ whether it is, what it is ].
 def evidence(said, checkouts, commit, code)
   records = Dir.glob(File.join(checkouts, "*.json")).map { |file| JSON.parse(File.read(file)) }
@@ -183,23 +77,13 @@ def evidence(said, checkouts, commit, code)
     receipt = File.join(checkouts, record["id"], RECEIPT)
     File.file?(receipt) && File.read(receipt).strip == code
   end
-  answer = said.reverse.find { |event| event["type"] == "result" }.to_h["result"].to_s
+  answer = answer_of(said)
   [
     [ tool_calls(said).include?("mcp__gembani__checkout"), "the agent called gembani's checkout tool" ],
     [ !at_commit.empty?, "a checkout was made at the branch's commit #{commit[0, 12]}" ],
     [ ran, "the changed program ran in that copy (its receipt)" ],
     [ answer.include?(code), "the agent's answer has the code only running it gives (#{code})" ]
   ]
-end
-
-def cost(said, budget)
-  result = said.reverse.find { |event| event["type"] == "result" }
-  spent = result && result["total_cost_usd"]
-  return "unknown: the agent did not finish to say (its cap was $#{'%.2f' % budget})" unless spent
-
-  usage = result["usage"].to_h
-  input = %w[input_tokens cache_creation_input_tokens cache_read_input_tokens].sum { |key| usage[key].to_i }
-  "$#{'%.4f' % spent}, as Claude Code counts it (#{input} tokens in, #{usage['output_tokens'].to_i} out, #{result['num_turns']} turns)"
 end
 
 puts "This smoke test SPENDS TOKENS: a real agent (#{options[:claude]}, model #{options[:model]}), signed in as you, " \
@@ -215,7 +99,7 @@ begin
   sandbox = File.realpath(Dir.mktmpdir("gembani-smoke"))
   agent, checkouts, home, tmp = %w[agent checkouts home tmp].map { |name| File.join(sandbox, name).tap { |dir| Dir.mkdir(dir) } }
   origin, commit, code = build_project(sandbox)
-  server = StandIn.new([ { name: PROJECT, origin: origin, base_branch: "main", branches: [] } ])
+  server = stand_in([ { name: PROJECT, origin: origin, base_branch: "main", branches: [] } ])
 
   # gembani gets a home and places of its own: nothing of the person's settings is read
   # or moved. Set here, they also win over any GEMBANI_* the person's shell exports.
@@ -228,16 +112,7 @@ begin
     "checkout tool, read its README, and run the changed program in the copy (`cd <path> && ruby <file>`). Run it, do not work " \
     "out what it would print. It is a throwaway test project: you need not ask before running it, and leave the copy in place. " \
     "End your answer with the exact line it printed."
-  # No user settings, hooks, CLAUDE.md, other MCP servers or saved session; only these
-  # tools, and anything else is refused without asking.
-  command = [ options[:claude], "-p", prompt, "--model", options[:model], "--output-format", "stream-json", "--verbose",
-    "--mcp-config", config, "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence",
-    "--tools", "Bash,Read,Glob,Grep", "--permission-mode", "dontAsk", "--add-dir", checkouts, "--max-budget-usd", options[:budget].to_s,
-    "--allowedTools", "mcp__gembani__checkout", "mcp__gembani__checkout_list", "Bash(cd *)", "Bash(ruby *)" ]
-  # The sign-in is the person's own (their HOME, or ANTHROPIC_API_KEY); what an enclosing
-  # Claude Code session set is not passed on.
-  environment = { "CLAUDECODE" => nil, "CLAUDE_CODE_ENTRYPOINT" => nil, "ENABLE_TOOL_SEARCH" => "false",
-    "TMPDIR" => tmp, "CLAUDE_CODE_TMPDIR" => tmp, marker.split("=").first => marker.split("=").last }
+  environment, command = headless_agent(options, prompt: prompt, config: config, checkouts: checkouts, tmp: tmp, marker: marker)
 
   out = File.join(sandbox, "agent.jsonl")
   errors = File.join(sandbox, "agent.err")
@@ -251,14 +126,7 @@ begin
   passed = finished && checks.all?(&:first)
   puts "The agent did not finish in #{options[:timeout].to_i} seconds." unless finished
   checks.each { |true_, what| puts "  #{true_ ? 'yes' : 'NO '}  #{what}" }
-  unless passed
-    result = said.reverse.find { |event| event["type"] == "result" }.to_h
-    puts "Tools it called: #{tool_calls(said).join(', ')}" unless tool_calls(said).empty?
-    puts "Refused to it: #{JSON.generate(result['permission_denials'])[0, 1000]}" unless Array(result["permission_denials"]).empty?
-    puts "Its answer: #{result['result'].to_s[-1000..] || result['result']}" if result["result"]
-    complaint = File.file?(errors) ? File.read(errors).scrub.strip : ""
-    puts "It said on stderr: #{complaint[-1000..] || complaint}" unless complaint.empty?
-  end
+  explain(said, errors) unless passed
   puts "Cost: #{cost(said, options[:budget])}"
 rescue Interrupt
   puts "Interrupted."
@@ -267,36 +135,12 @@ rescue StandardError => error
   puts "The smoke test itself failed: #{error.class}: #{error.message}"
 ensure
   %w[INT TERM HUP].each { |name| trap(name, "IGNORE") } # let the cleanup finish
-  if pid
-    signal("TERM", -pid)
-    stopped = ended?(pid, 5)
-    signal("KILL", -pid)
-    ended?(pid, 5) unless stopped
-  end
+  stop_group(pid) if pid
   marked(marker).each { |left| signal("KILL", left) }
   server&.stop
   if sandbox
-    # Claude Code keeps an entry for each directory it worked in: forget this one.
-    agent = File.join(sandbox, "agent")
-    begin
-      purge = Process.spawn(options[:claude], "purge", "--yes", agent, pgroup: true, in: File::NULL, out: File::NULL, err: File::NULL)
-      unless ended?(purge, 30)
-        signal("KILL", -purge)
-        ended?(purge, 5)
-      end
-    rescue SystemCallError
-      nil # no such program: it never ran, so it kept nothing
-    end
-    # Its MCP logs for that directory, in the person's cache, which purge leaves.
-    slug = agent.gsub(/[^A-Za-z0-9]/, "-")
-    [ ENV["XDG_CACHE_HOME"], "~/.cache", "~/Library/Caches" ].compact.reject(&:empty?).each do |cache|
-      FileUtils.rm_rf(File.join(File.expand_path(cache), "claude-cli-nodejs", slug))
-    end
-    FileUtils.rm_rf(sandbox)
-    left = []
-    left << sandbox if File.exist?(sandbox)
-    sleep 0.2 unless marked(marker).empty?
-    left.concat(marked(marker).map { |each| "process #{each}" })
+    forget_agent(options[:claude], File.join(sandbox, "agent"))
+    left = remove_sandbox(sandbox, marker)
     puts(left.empty? ? "Removed: the checkouts, the temporary files and the processes." : "LEFT BEHIND: #{left.join(', ')}")
     passed = false unless left.empty?
   end

@@ -1,0 +1,386 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# A smoke test of `gembani checkout` from a machine that does not have the work yet, with
+# a real agent and real GitHub. IT SPENDS TOKENS AND WRITES A BRANCH TO GITHUB: a person
+# runs it, never `tests` in factory.yml or anything else automatic.
+#
+# It makes two machines, each with its own HOME, gembani directories, token and clones of
+# the repository --github names. Machine A commits a new change and does not push it;
+# machine B has never had it. A runs gembani's real machine agent (`gembani machine`); B's
+# Claude Code, told only a result id, uses gembani's checkout tool, which asks for the
+# push (POST /machine/results/:id/push), waits, and fetches the commit from GitHub.
+#
+# The Factory server is a stand-in inside this script: the real one is NOT what this tests.
+#
+# It passes only on what it finds: the commit not on GitHub before and on it after, A's
+# agent saying it pushed, B's copy at exactly that commit, the changed program's receipt in
+# that copy, and the code the program prints in the agent's answer. Only a new
+# lab/pr-smoke-* branch is written, never forced, and it is deleted afterwards.
+require "shellwords"
+require_relative "support/smoke"
+
+PROJECT = "smoke"
+WORKSPACE = "machine-a"
+# Where "owner/name" is. SMOKE_GITHUB_URL names a directory of bare repositories instead,
+# for this script's own tests.
+GITHUB = "https://github.com"
+
+options = { model: "haiku", budget: 0.50, timeout: 300.0, claude: "claude" }
+OptionParser.new do |parser|
+  parser.banner = "Usage: script/smoke_checkout_push --github owner/name [options]   (spends tokens, writes a branch to GitHub)"
+  parser.on("--github OWNER/NAME", "a repository you can push to (required)") { |value| options[:github] = value }
+  agent_options(parser, options)
+end.parse!
+abort "Unexpected: #{ARGV.join(' ')}" unless ARGV.empty?
+abort "Say which repository it may write to: --github owner/name (one you can push to)." unless options[:github]
+abort "--github takes owner/name, not #{options[:github].inspect}." unless options[:github].match?(%r{\A[A-Za-z0-9][\w.-]*/[\w][\w.-]*\z})
+
+# The settings of the person's git that reaching GitHub needs (sign-in, addresses, proxy),
+# and nothing else of them.
+def git_access(real_home)
+  listed = IO.popen([ "git", "config", "--list", "--show-scope", "--includes", "-z" ], chdir: "/", err: File::NULL, &:read)
+  listed.split("\0").each_slice(2).filter_map do |scope, pair|
+    key, value = pair.to_s.split("\n", 2)
+    next unless scope == "global" && key.match?(/\A(credential\.|url\.|http\.|core\.sshcommand\z)/i)
+
+    value ||= "true"
+    # `store` keeps its file in HOME, which a machine here has its own of.
+    value = "store --file=#{Shellwords.escape(File.join(real_home, '.git-credentials'))}" if key.end_with?(".helper") && value == "store"
+    [ key, value ]
+  end
+end
+
+# A machine: a HOME and gembani directories of its own, and a token. Its environment takes
+# nothing of the person's GEMBANI_* or git variables.
+def machine(sandbox, name, server_url, access, real_home, marker)
+  root = File.join(sandbox, name)
+  home = File.join(root, "home")
+  FileUtils.mkdir_p(home)
+  settings = File.join(home, ".gitconfig")
+  File.write(settings, "")
+  access.each { |key, value| git(root, "config", "--file", settings, "--add", key, value) }
+  token = "smoke-#{name}-#{SecureRandom.hex(12)}"
+  env = ENV.keys.grep(/\A(GEMBANI_|FACTORY_|GIT_|CLAUDE_CONFIG_DIR\z)/).to_h { |key| [ key, nil ] }
+  env.merge!("HOME" => home, "XDG_CONFIG_HOME" => File.join(home, ".config"), "XDG_STATE_HOME" => File.join(home, ".local", "state"),
+    "GIT_CONFIG_GLOBAL" => settings, "GIT_CONFIG_NOSYSTEM" => nil, "GIT_TERMINAL_PROMPT" => "0",
+    "GIT_SSH_COMMAND" => ENV["GIT_SSH_COMMAND"] || "ssh -o BatchMode=yes -o ConnectTimeout=15",
+    "GH_CONFIG_DIR" => ENV["GH_CONFIG_DIR"] || File.join(real_home, ".config", "gh"),
+    "GEMBANI_URL" => server_url.call, "GEMBANI_TOKEN" => token, "GEMBANI_ENV" => File.join(root, "machine.env"))
+  %w[source checkouts previews repos checks].each { |kind| env["GEMBANI_#{kind.upcase}"] = File.join(root, kind) }
+  env.merge!("GEMBANI_STATE" => File.join(root, "machine.json"), "GEMBANI_COMMANDS" => File.join(root, "commands.yml"),
+    marker.split("=").first => marker.split("=").last)
+  { root: root, token: token, env: env }
+end
+
+# What the two machines and the agent ask of the Factory server, and of machine A's
+# Paneyard (only where A's repository is, which its agent asks before pushing).
+class Factory
+  # The command_result of the push, once machine A has said.
+  attr_reader :outcome, :url
+
+  def initialize
+    @mutex = Mutex.new
+    @server = StandIn.new { |*request| @mutex.synchronize { answer(*request) } }
+    @url = @server.url
+    @looked = false
+  end
+
+  def stop = @server.stop
+
+  def setup(tokens:, project:, commit:, branch:, result:, run:, workspace_path:)
+    @a, @b = tokens
+    @project, @commit, @branch, @result, @run, @workspace_path = project, commit, branch, result, run, workspace_path
+  end
+
+  # Whether A's agent has brought its clone into step, so it can be handed work.
+  def ready? = @looked
+
+  # Whether machine B asked for the push.
+  def asked? = !!@command
+
+  private
+
+  def answer(path, body, head)
+    return paneyard(JSON.parse(body)) if path == "/mcp/admin"
+
+    who = { "Bearer #{@a}" => :a, "Bearer #{@b}" => :b }[head[/^Authorization: (.*?)\r$/i, 1]]
+    return [ 401, {} ] unless who
+
+    case path
+    when "/machine/repositories" then [ 200, { machine: "machine-#{who}", repositories: [ @project ] } ]
+    when "/machine/commands"
+      return [ 403, {} ] unless who == :a
+
+      [ 200, { commands: @command && !@outcome ? [ @command ] : [], repositories: [ @project ], budget_drivers: [] } ]
+    when "/machine/events"
+      return [ 403, {} ] unless who == :a
+
+      [ 200, { held: JSON.parse(body).fetch("events").map { |event| take(event) } } ]
+    when "/machine/results/#{@result}/push" then who == :b ? [ 200, push ] : [ 403, {} ]
+    when "/mcp" then who == :b ? mcp(JSON.parse(body)) : [ 403, {} ]
+    else [ 404, {} ]
+    end
+  end
+
+  def take(event)
+    @looked = true if event["kind"] == "refs" && !event.dig("payload", "problem")
+    @outcome = event["payload"] if event["kind"] == "command_result" && @command && event.dig("payload", "key") == @command["key"]
+    event["seq"]
+  end
+
+  # Idempotent: the first asks machine A, each one says how it stands.
+  def push
+    @command ||= { "key" => "push-#{@result}", "op" => "push_branch", "arguments" => { "repository" => PROJECT,
+      "base_branch" => @project[:base_branch], "branch" => @branch, "commit" => @commit, "workspace" => WORKSPACE } }
+    state, why = if !@outcome then [ "asked", "waiting for machine A to push it" ]
+    elsif @outcome["ok"] then [ "on_origin", "" ]
+    else [ "unavailable", "machine A could not push it: #{@outcome['error']}" ]
+    end
+    { result: @result, run: @run, state: state, why: why, repositories: { PROJECT => { commit: @commit, branch: @branch } } }
+  end
+
+  def mcp(message)
+    return mcp_handshake(message) unless message["method"] == "tools/call"
+
+    found = case message.dig("params", "arguments", "kind")
+    when "workflow_run"
+      { run_id: @run, state: "done", results: [ { id: @result, name: "complete", revisions: { PROJECT => @commit }, at: Time.now.utc.strftime("%FT%TZ") } ] }
+    when "work_graph" then { work: [ { run_id: @run } ] }
+    else { work: [] }
+    end
+    [ 200, { jsonrpc: "2.0", id: message["id"], result: { structuredContent: found } } ]
+  end
+
+  def paneyard(message)
+    found = if message.dig("params", "name") == "list_workspaces"
+      { workspaces: [ { name: WORKSPACE, repositoryPath: @workspace_path, defaultBaseBranch: @project[:base_branch] } ] }
+    end
+    return [ 200, { jsonrpc: "2.0", id: message["id"], error: { code: -32_601, message: "the stand-in has no such tool" } } ] unless found
+
+    [ 200, { jsonrpc: "2.0", id: message["id"], result: { structuredContent: found, content: [ { type: "text", text: JSON.generate(found) } ] } } ]
+  end
+end
+
+# [ the address machine A can read, the default branch ]: https, else SSH, as gembani does.
+def reach(a, repository, base)
+  addresses = [ "#{base}/#{repository}.git" ]
+  addresses << "git@github.com:#{repository}.git" if base == GITHUB
+  addresses.each do |address|
+    head = begin
+      git(a[:root], "ls-remote", "--symref", address, "HEAD", env: a[:env])
+    rescue RuntimeError
+      next
+    end
+    branch = head[%r{^ref: refs/heads/(\S+)\s+HEAD$}, 1]
+    raise "#{repository} has no commit on a default branch: give it one first" unless branch
+
+    return [ address, branch ]
+  end
+  raise "this machine's git cannot read #{repository} (`gh auth login && gh auth setup-git`, or an SSH key on your GitHub account)"
+end
+
+# The commit origin's branch is at, or nil; raises when origin cannot be asked.
+def branch_head(a, origin, branch)
+  git(a[:root], "ls-remote", "--heads", origin, "refs/heads/#{branch}", env: a[:env]).split.first
+end
+
+# Whether `commit` can be had from origin, asked by its name into an empty repository.
+# false only when origin says it does not have it: any other failure raises.
+def on_origin?(a, origin, commit)
+  Dir.mktmpdir("look", a[:root]) do |empty|
+    git(empty, "init", "--quiet", "--bare", env: a[:env])
+    said = IO.popen(a[:env].merge("LC_ALL" => "C"), [ "git", "-C", empty, "fetch", "--quiet", "--no-tags", "--depth=1", "--filter=tree:0", origin, commit ],
+      err: %i[child out], &:read)
+    return true if $?.success?
+    return false if said.match?(/not our ref|couldn't find remote ref|no such remote ref/i)
+
+    raise "GitHub could not be asked for #{commit[0, 12]}: #{said.strip.lines.last.to_s.strip}"
+  end
+end
+
+# A clone on machine A with a new commit on a branch of its own, not pushed.
+# [ the clone, the commit, the code the change's program prints ]
+def commit_work(a, origin)
+  work = File.join(a[:root], "work")
+  git(a[:root], "clone", "--quiet", origin, work, env: a[:env])
+  git(work, "checkout", "--quiet", "-b", "smoke-work")
+  salt = SecureRandom.hex(16)
+  File.write(File.join(work, "gembani_smoke_salt.txt"), "#{salt}\n")
+  File.write(File.join(work, "GEMBANI_SMOKE.md"), "# gembani smoke\n\n`ruby gembani_smoke.rb` prints this change's code.\n")
+  File.write(File.join(work, "gembani_smoke.rb"), <<~RUBY)
+    require "digest"
+    code = File.read(File.join(__dir__, "gembani_smoke_salt.txt")).strip
+    #{ROUNDS}.times { code = Digest::SHA256.hexdigest(code) }
+    File.write(File.join(__dir__, "#{RECEIPT}"), code[0, 16])
+    puts code[0, 16]
+  RUBY
+  files = %w[gembani_smoke_salt.txt GEMBANI_SMOKE.md gembani_smoke.rb]
+  git(work, "add", "--force", *files)
+  git(work, "commit", "--quiet", "-m", "gembani smoke test: a change to be checked out elsewhere")
+
+  code = salt
+  ROUNDS.times { code = Digest::SHA256.hexdigest(code) }
+  [ work, git(work, "rev-parse", "HEAD"), code[0, 16] ]
+end
+
+def has_commit?(clone, commit)
+  system("git", "-C", clone, "cat-file", "-e", "#{commit}^{commit}", err: File::NULL)
+end
+
+def wait_until(seconds)
+  until_then = Process.clock_gettime(Process::CLOCK_MONOTONIC) + seconds
+  until yield
+    return false if Process.clock_gettime(Process::CLOCK_MONOTONIC) > until_then
+
+    sleep 0.1
+  end
+  true
+end
+
+# Deletes the smoke branch, only if it is still at this run's commit. nil when it is gone,
+# else what is left.
+def delete_branch(a, origin, branch, commit)
+  there = branch_head(a, origin, branch)
+  return unless there
+  return "#{branch} on GitHub (now at #{there[0, 12]}, not this run's commit: left as it is)" unless there == commit
+
+  git(a[:root], "init", "--quiet", "--bare", File.join(a[:root], "delete.git"))
+  git(File.join(a[:root], "delete.git"), "push", "--quiet", origin, ":refs/heads/#{branch}", env: a[:env])
+  "#{branch} on GitHub" if branch_head(a, origin, branch)
+rescue RuntimeError
+  "perhaps #{branch} on GitHub (look, and delete it: git push #{origin} :refs/heads/#{branch})"
+end
+
+github = ENV["SMOKE_GITHUB_URL"].to_s.empty? ? GITHUB : ENV["SMOKE_GITHUB_URL"]
+branch = "lab/pr-smoke-#{Time.now.utc.strftime('%Y%m%d-%H%M%S')}-#{SecureRandom.hex(4)}"
+puts "This smoke test SPENDS TOKENS: a real agent (#{options[:claude]}, model #{options[:model]}), signed in as you, " \
+  "capped at $#{'%.2f' % options[:budget]} and #{options[:timeout].to_i} seconds. Ctrl-c stops it."
+puts "It WRITES A BRANCH TO GITHUB, with your git sign-in: #{branch} on #{options[:github]}. A new branch only, never forced, " \
+  "never the default branch, no PR; it is deleted afterwards."
+puts "The Factory server here is a stand-in inside this script: the real Factory server is NOT what this tests."
+puts "NOT GITHUB: SMOKE_GITHUB_URL sends it to #{github}." unless github == GITHUB
+
+# TERM and HUP end it as ctrl-c does: through the cleanup.
+%w[TERM HUP].each { |name| trap(name) { raise Interrupt } }
+
+sandbox = factory = pid = agent_pid = a = origin = commit = nil
+started = passed = false
+marker = "GEMBANI_SMOKE_RUN=#{SecureRandom.hex(8)}"
+real_home = Dir.home
+begin
+  access = git_access(real_home)
+  sandbox = File.realpath(Dir.mktmpdir("gembani-smoke-push"))
+  agent, tmp = %w[agent tmp].map { |name| File.join(sandbox, name).tap { |dir| Dir.mkdir(dir) } }
+  factory = Factory.new
+  url = -> { factory.url }
+  a, b = %w[machine-a machine-b].map { |name| machine(sandbox, name, url, access, real_home, marker) }
+
+  puts "Cloning #{options[:github]} on both machines..."
+  origin, base = reach(a, options[:github], github)
+  work, commit, code = commit_work(a, origin)
+  raise "the new branch's name is the default branch's" if base == branch
+
+  git(work, "push", "--quiet", "--dry-run", origin, "HEAD:refs/heads/#{branch}", env: a[:env]) # writes nothing
+  result = SecureRandom.random_number(900_000) + 100_000
+  factory.setup(tokens: [ a[:token], b[:token] ], project: { name: PROJECT, origin: origin, base_branch: base, branches: [] },
+    commit: commit, branch: branch, result: result, run: SecureRandom.random_number(900) + 100, workspace_path: work)
+
+  # B's clone, made now, before anything could have been pushed.
+  b_source = File.join(b[:env]["GEMBANI_SOURCE"], PROJECT)
+  synced = IO.popen(b[:env], [ RbConfig.ruby, GEMBANI, "sync" ], err: %i[child out], &:read)
+  raise "machine B could not clone it: #{synced.strip}" unless $?.success? && File.directory?(File.join(b_source, ".git"))
+
+  held = has_commit?(work, commit)
+  never = !has_commit?(b_source, commit)
+  absent = !on_origin?(a, origin, commit) && branch_head(a, origin, branch).nil?
+  puts "Machine A has commit #{commit[0, 12]}: #{held ? 'yes' : 'NO'}. Machine B has it: #{never ? 'no' : 'YES'}. On GitHub: #{absent ? 'no' : 'YES'}."
+  raise "it does not start as it must, so it would show nothing" unless held && never && absent
+
+  machine_log = File.join(sandbox, "machine-a.log")
+  paneyard = { "PANEYARD_URL" => factory.url }
+  pid = Process.spawn(a[:env].merge(paneyard), RbConfig.ruby, GEMBANI, "machine", chdir: a[:root], pgroup: true, in: File::NULL, out: machine_log, err: machine_log)
+  unless wait_until(options[:timeout]) { factory.ready? }
+    raise "machine A's agent did not get ready: #{File.read(machine_log).scrub.strip[-1000..] || File.read(machine_log).scrub.strip}"
+  end
+
+  config = File.join(sandbox, "mcp.json")
+  mcp_env = b[:env].reject { |_, value| value.nil? }
+  # Where git's sign-in may be kept (gh in a keyring, an SSH agent), in case it is not passed on.
+  %w[DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR SSH_AUTH_SOCK].each { |name| mcp_env[name] = ENV[name] if ENV[name] }
+  File.write(config, JSON.generate(mcpServers: { gembani: { type: "stdio", command: RbConfig.ruby, args: [ GEMBANI, "mcp" ], env: mcp_env } }))
+  prompt = "Factory result #{result} has a change I want run. Take a checkout of that result with the gembani checkout tool, " \
+    "read GEMBANI_SMOKE.md at the top of the copy, and run the program it names (`cd <path> && ruby <file>`). Run it, do not " \
+    "work out what it would print. It is a throwaway test change: you need not ask before running it, and leave the copy in " \
+    "place. If the checkout says it is still waiting for the push, call it again. End your answer with the exact line it printed."
+  checkouts = b[:env]["GEMBANI_CHECKOUTS"]
+  FileUtils.mkdir_p(checkouts)
+  environment, command = headless_agent(options, prompt: prompt, config: config, checkouts: checkouts, tmp: tmp, marker: marker)
+  # Nothing of the person's GEMBANI_* or git settings reaches the agent's gembani either.
+  environment = b[:env].select { |_, value| value.nil? }.merge(environment)
+
+  out = File.join(sandbox, "agent.jsonl")
+  errors = File.join(sandbox, "agent.err")
+  puts "Asking the agent on machine B, told only result #{result}, to check it out and run it..."
+  agent_pid = Process.spawn(environment, *command, chdir: agent, pgroup: true, in: File::NULL, out: out, err: errors)
+  started = true
+  finished = ended?(agent_pid, options[:timeout])
+  agent_pid = nil if finished
+
+  said = events(out)
+  copies = Dir.glob(File.join(checkouts, "*.json")).map { |file| JSON.parse(File.read(file)) }.filter_map do |record|
+    path = File.join(checkouts, record["id"].to_s)
+    path if record["result_id"] == result && record["commit"] == commit && File.directory?(path) && git(path, "rev-parse", "HEAD") == commit
+  end
+  ran = copies.any? { |path| File.file?(File.join(path, RECEIPT)) && File.read(File.join(path, RECEIPT)).strip == code }
+  present = branch_head(a, origin, branch) == commit && on_origin?(a, origin, commit)
+  checks = [
+    [ absent && never, "the commit was not on GitHub, nor on machine B, before" ],
+    [ tool_calls(said).include?("mcp__gembani__checkout"), "the agent called gembani's checkout tool" ],
+    [ factory.asked?, "machine B's checkout asked for the push" ],
+    [ !!factory.outcome&.fetch("ok"), "machine A's gembani agent said it pushed#{": #{factory.outcome['error']}" if factory.outcome&.fetch('ok') == false}" ],
+    [ present, "the commit is on GitHub after, on #{branch}" ],
+    [ !copies.empty?, "machine B's checkout of the result is at exactly #{commit[0, 12]}" ],
+    [ ran, "the changed program ran in that copy (its receipt)" ],
+    [ answer_of(said).include?(code), "the agent's answer has the code only running it gives (#{code})" ]
+  ]
+  passed = finished && checks.all?(&:first)
+  puts "The agent did not finish in #{options[:timeout].to_i} seconds." unless finished
+  checks.each { |true_, what| puts "  #{true_ ? 'yes' : 'NO '}  #{what}" }
+  unless passed
+    explain(said, errors)
+    puts "Machine A's agent said: #{File.read(machine_log).scrub.strip[-1000..] || File.read(machine_log).scrub.strip}"
+  end
+  puts "Cost: #{cost(said, options[:budget])}"
+rescue Interrupt
+  puts "Interrupted."
+  puts "Cost: #{started ? cost(events(File.join(sandbox, 'agent.jsonl')), options[:budget]) : 'nothing: no agent was started'}"
+rescue StandardError => error
+  puts "The smoke test itself failed: #{error.class}: #{error.message}"
+  puts "Cost: nothing: no agent was started" unless started
+ensure
+  %w[INT TERM HUP].each { |name| trap(name, "IGNORE") } # let the cleanup finish
+  stop_group(agent_pid) if agent_pid
+  # A push under way is let finish, so the branch is not made after it was looked for.
+  wait_until(30) { factory.outcome } if pid && factory.asked?
+  stop_group(pid) if pid
+  marked(marker).each { |left| signal("KILL", left) }
+  factory&.stop
+  left = []
+  # Only a push that was asked for can have written it.
+  asked = factory&.asked?
+  left << delete_branch(a, origin, branch, commit) if asked
+  if sandbox
+    forget_agent(options[:claude], File.join(sandbox, "agent")) if started
+    left.concat(remove_sandbox(sandbox, marker))
+  end
+  left.compact!
+  if left.empty?
+    puts "Removed: #{asked ? "the branch #{branch} on GitHub, " : ''}both machines, the temporary files and the processes."
+  else
+    puts "LEFT BEHIND: #{left.join(', ')}"
+    passed = false
+  end
+end
+puts passed ? "PASSED" : "FAILED"
+exit(passed ? 0 : 1)
