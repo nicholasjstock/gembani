@@ -1,0 +1,137 @@
+#!/bin/sh
+# Records `gembani setup` on a fresh machine (sandbox/) as gembani-setup.mp4 and .gif. Needs only Docker.
+set -eu
+
+usage() {
+  cat <<USAGE
+usage: script/record-setup [--factory URL] [--out DIR] [--dry-run]
+  --factory URL  the Factory server (default https://factory.gembani.com)
+  --out DIR      where the video goes (default ./recording)
+  --dry-run      stop once the sign-in code is shown: nothing to approve
+WITH_CLAUDE=1 records on a machine that already has the Claude CLI.
+USAGE
+}
+
+url=https://factory.gembani.com
+out=recording
+dry=
+while [ $# -gt 0 ]; do
+  case $1 in
+    --factory) [ $# -ge 2 ] || { usage >&2; exit 2; }; url=${2%/}; shift 2 ;;
+    --out) [ $# -ge 2 ] || { usage >&2; exit 2; }; out=$2; shift 2 ;;
+    --dry-run) dry=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
+case $url in
+  *[!A-Za-z0-9:/._-]*) echo "not a Factory address: $url" >&2; exit 2 ;;
+  http://*|https://*) ;;
+  *) echo "not a Factory address: $url" >&2; exit 2 ;;
+esac
+command -v docker >/dev/null 2>&1 || { echo "Docker is needed (on a Mac: brew install colima docker && colima start)." >&2; exit 1; }
+docker info >/dev/null 2>&1 || { echo "Docker is not answering (on a Mac: colima start)." >&2; exit 1; }
+
+sandbox=$(cd "$(dirname "$0")/../sandbox" && pwd)
+image=gembani-record-machine
+recorder_image=gembani-record-vhs
+machine=gembani-record-$$
+recorder=gembani-recorder-$$
+tmp=$(mktemp -d)
+started=
+runner=
+
+cleanup() {
+  trap - EXIT INT TERM
+  docker rm -f "$recorder" >/dev/null 2>&1 || true
+  if [ -n "$started" ]; then
+    if docker exec "$machine" test -f /home/tester/.config/gembani/machine.env 2>/dev/null; then
+      echo "Signing the throwaway machine out (gembani logout)..."
+      docker exec "$machine" gembani logout ||
+        echo "It could not sign out: revoke the machine fresh-machine on $url's Machines page." >&2
+    fi
+    docker rm -f "$machine" >/dev/null 2>&1 || true
+    echo "The throwaway machine is removed."
+  fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+echo "Building the fresh machine and the recorder..."
+docker build -q --build-arg "WITH_CLAUDE=${WITH_CLAUDE:-0}" -t "$image" "$sandbox" >/dev/null
+docker build -q -t "$recorder_image" - < "$sandbox/recorder.Dockerfile" >/dev/null
+
+sed -e "s|@FACTORY@|$url|g" -e "s|@MACHINE@|$machine|g" -e "s|@WAIT@|10m|g" "$sandbox/setup.tape" > "$tmp/setup.tape"
+if [ -n "$dry" ]; then
+  sed '/^# approval:/,$d' "$tmp/setup.tape" > "$tmp/dry.tape"
+  mv "$tmp/dry.tape" "$tmp/setup.tape"
+fi
+
+docker run -d --name "$machine" --hostname fresh-machine "$image" sleep infinity >/dev/null
+started=1
+# Files go in and out with docker cp: nothing of this computer is mounted but Docker's socket.
+docker create --name "$recorder" -v "${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock" \
+  "$recorder_image" /vhs/setup.tape >/dev/null
+docker cp "$tmp/setup.tape" "$recorder:/vhs/setup.tape"
+
+echo "Recording..."
+docker start -a "$recorder" > "$tmp/vhs.log" 2>&1 &
+runner=$!
+
+session() {
+  docker exec "$machine" cat /tmp/session.log 2>/dev/null | tr -d '\r' || true
+}
+
+code=
+while kill -0 "$runner" 2>/dev/null; do
+  said=$(session)
+  if [ -z "$code" ]; then
+    code=$(printf '%s\n' "$said" | sed -n 's/.*approve the code \([^ ]*\) (for .*/\1/p' | head -n 1)
+    if [ -n "$code" ]; then
+      page=$(printf '%s\n' "$said" | sed -n '/To sign this machine in, open/,/approve the code/s/^ *\(http[^ ]*\).*/\1/p' | head -n 1)
+      if [ -n "$dry" ]; then
+        echo "The code is shown ($code): the dry run stops here."
+      else
+        printf '\n>>> WAITING FOR YOUR APPROVAL (up to 10 minutes)\n>>> Open %s\n>>> sign in with GitHub and approve the code %s\n\n' "$page" "$code"
+      fi
+    fi
+  fi
+  case $said in
+    *"Nobody approved the code in time"*) docker kill "$recorder" >/dev/null 2>&1 || true; break ;;
+  esac
+  sleep 2
+done
+
+status=0
+wait "$runner" || status=$?
+
+fail() {
+  echo "$1" >&2
+  echo "--- the machine's session ---" >&2
+  session | tail -n 30 >&2
+  echo "--- vhs ---" >&2
+  tail -n 15 "$tmp/vhs.log" >&2
+  exit 1
+}
+
+[ "$status" = 0 ] || fail "The recording did not finish (vhs exited $status)."
+[ -n "$code" ] || fail "No sign-in code was shown."
+name=gembani-setup
+if [ -n "$dry" ]; then
+  name=gembani-setup-dry-run
+else
+  now=$(docker exec "$machine" gembani status 2>&1) || fail "Setup did not finish: gembani status failed: $now"
+  case $now in
+    *"This machine can: use Factory from Claude"*) ;;
+    *) fail "Setup did not finish: the machine is not signed in." ;;
+  esac
+fi
+mkdir -p "$out"
+docker cp "$recorder:/vhs/out.mp4" "$out/$name.mp4"
+docker cp "$recorder:/vhs/out.gif" "$out/$name.gif"
+echo "Wrote $out/$name.mp4 and $out/$name.gif"
+case $(session) in
+  *"Setup is not finished"*) echo "Note: signed in, but setup said some projects were not cloned (the fresh machine has no GitHub access); the video shows it." ;;
+esac
