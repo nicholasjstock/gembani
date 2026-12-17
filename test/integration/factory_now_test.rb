@@ -13,6 +13,8 @@ class FactoryNowTest < ClientTest
     attr_accessor :reported, :detail
     # A fresh Paneyard has no workspace; list_runners says the capacity then (or, older, nothing).
     attr_accessor :fresh, :capacity
+    # The transcript as Paneyard holds it: `cut` lines it left out at the start, `fail_reads` an error for every read.
+    attr_accessor :cut, :fail_reads
 
     def initialize(checkout, worktree)
       @checkout = checkout
@@ -85,11 +87,18 @@ class FactoryNowTest < ClientTest
       { "runs" => runs, "capacity" => { "limit" => limit, "inFlight" => 2 } }
     end
 
+    # As Paneyard answers it: from the position asked (clamped; negative counts from the end), at most 500 lines.
     def get_run(arguments)
       run = [ running, queued, waiting ].find { |found| found["runId"] == arguments["runId"] }
       return run unless arguments["transcriptFrom"]
+      return { "error" => "transcript_unavailable", "message" => "the transcript is unavailable" } if fail_reads
+      return run.merge("worktree" => @worktree) if run["backend"] == "herdr" # a herdr job has no transcript for Paneyard to give
 
-      run.merge("worktree" => @worktree, "transcript" => { "lines" => lines }).merge(run["runId"] == running["runId"] ? detail : {})
+      start = arguments["transcriptFrom"]
+      first = [ [ start.negative? ? [ lines.size + start, 0 ].max : start, cut.to_i ].max, lines.size ].min
+      shown = lines[first, 500]
+      run.merge("worktree" => @worktree, "transcript" => { "from" => first, "next" => first + shown.size, "lines" => shown,
+        "agentStatus" => agent_status, "exited" => false }).merge(run["runId"] == running["runId"] ? detail : {})
     end
   end
 
@@ -579,5 +588,117 @@ class FactoryNowTest < ClientTest
     assert_equal "200", ask("/cancel", post: { "run_id" => "run-20260101-000001-aaaa", "queued" => false }).code
     assert_equal [ [ "cancel_run", "run-20260101-000002-bbbb" ], [ "close_session", "run-20260101-000001-aaaa" ] ],
       @paneyard.calls.select { |name, _| %w[cancel_run close_session].include?(name) }.map { |name, arguments| [ name, arguments["runId"] ] }
+  end
+
+  RUN = "run-20260101-000001-aaaa".freeze
+
+  # A long job's transcript: each line says its number, and one is longer than the 300 characters the status cuts to.
+  def long_transcript(count)
+    Array.new(count) { |number| format("line %04d", number) }.tap { |all| all[7] = "line 0007 #{'w' * 400}" }
+  end
+
+  # The start positions Paneyard was asked for by the log's reads (the dashboard's own get_run calls are negative).
+  def log_reads(calls)
+    calls.filter_map { |name, arguments| arguments["transcriptFrom"] if name == "get_run" && arguments.key?("transcriptFrom") && arguments["transcriptFrom"] >= 0 }
+  end
+
+  test "a running job's whole log comes in order, in pages from Paneyard, uncut, and the page follows it" do
+    @paneyard.lines = long_transcript(1234)
+    start_dashboard
+    @paneyard.calls.clear
+    found = JSON.parse(ask("/log?run=#{RUN}&from=0").body)
+    assert_equal @paneyard.lines, found["lines"]
+    assert_equal [ 1234, nil, false ], found.values_at("next", "cut", "none")
+    assert_equal [ 0, 500, 1000, 1234 ], log_reads(@paneyard.calls)
+    assert_equal @paneyard.lines, JSON.parse(ask("/log?run=#{RUN}&from=0").body)["lines"], "another page gets the whole log too"
+    page = ask("/?key=#{@key}", headers: {}).body
+    assert_match "height: 60vh", page
+    assert_match "jump to the end", page
+    assert_no_match(/innerHTML/, page)
+  end
+
+  test "a later read gives only the lines the page does not have, and reads Paneyard from where the log ends" do
+    @paneyard.lines = long_transcript(1234)
+    start_dashboard
+    ask("/log?run=#{RUN}&from=0")
+    @paneyard.lines += [ "new one", "new two" ]
+    @paneyard.calls.clear
+    found = JSON.parse(ask("/log?run=#{RUN}&from=1234").body)
+    assert_equal [ "new one", "new two" ], found["lines"]
+    assert_equal 1236, found["next"]
+    assert_equal [ 1234, 1236 ], log_reads(@paneyard.calls)
+    assert_equal [], JSON.parse(ask("/log?run=#{RUN}&from=1236").body)["lines"]
+  end
+
+  test "a log's lines have their escapes and control characters cleaned, as the status does" do
+    @paneyard.lines = [ "\e[31mred\e[0m line\a", "tab\there" ]
+    start_dashboard
+    assert_equal [ "red line", "tab here" ], JSON.parse(ask("/log?run=#{RUN}&from=0").body)["lines"]
+  end
+
+  test "a log is refused without the key, with another key, or from another Host, as /data is" do
+    start_dashboard
+    @paneyard.calls.clear
+    path = "/log?run=#{RUN}&from=0"
+    assert_equal "403", ask(path, headers: {}).code
+    assert_equal "403", ask(path, headers: { "X-Gembani-Key" => "0" * 32 }).code
+    assert_equal "403", ask(path, headers: { "X-Gembani-Key" => @key, "Host" => "evil.example" }).code
+    assert_equal "403", ask("/log?run=#{RUN}&from=0&key=#{'0' * 32}", headers: {}).code
+    assert_empty @paneyard.calls, "the refused requests asked Paneyard for nothing"
+    assert_equal "200", ask(path).code
+  end
+
+  test "a log's position must be a number, and a job not running has no log" do
+    start_dashboard
+    assert_equal "422", ask("/log?run=#{RUN}&from=-1").code
+    assert_equal "422", ask("/log?run=#{RUN}").code
+    assert_equal "422", ask("/log?run=run-20260101-000009-zzzz&from=0").code
+  end
+
+  test "/data carries the end of a log, not the whole of it" do
+    @paneyard.lines = long_transcript(1234)
+    start_dashboard
+    body = ask("/data").body
+    assert_operator body.bytesize, :<, 20_000
+    assert_match "line 1233", body
+    assert_no_match "line 0100", body
+  end
+
+  test "a herdr job, which Paneyard gives no log for, keeps its note and no log lines" do
+    @paneyard.reported = { "backend" => "herdr" }
+    start_dashboard
+    assert_equal "Paneyard gives no log for a herdr job: see it in herdr.", data["running"][0]["tail_note"]
+    found = JSON.parse(ask("/log?run=#{RUN}&from=0").body)
+    assert_equal [ true, [] ], [ found["none"], found["lines"] ]
+  end
+
+  test "a transcript Paneyard cut at its start says how many lines it left out" do
+    @paneyard.lines = long_transcript(30)
+    @paneyard.cut = 5
+    start_dashboard
+    found = JSON.parse(ask("/log?run=#{RUN}&from=0").body)
+    assert_equal 5, found["cut"]
+    assert_equal @paneyard.lines.drop(5), found["lines"]
+    assert_equal 30, found["next"]
+  end
+
+  test "a log Paneyard fails to read is said there, and the rest of the dashboard still answers" do
+    @paneyard.fail_reads = true
+    start_dashboard
+    failed = ask("/log?run=#{RUN}&from=0")
+    assert_equal "422", failed.code
+    assert_match "the transcript is unavailable", failed.body
+    assert_equal "200", ask("/data").code
+    assert_match "the transcript is unavailable", data["running"][0]["tail_note"]
+    assert_equal "200", ask("/?key=#{@key}", headers: {}).code
+  end
+
+  test "a job that leaves the Running list is no longer read, and its log is dropped" do
+    start_dashboard
+    assert_equal "200", ask("/log?run=#{RUN}&from=0").code
+    @paneyard.idle = true
+    sleep 2.1 # the dashboard's own view of Paneyard is re-read after 2 seconds
+    assert_empty data["running"]
+    assert_equal "422", ask("/log?run=#{RUN}&from=0").code
   end
 end

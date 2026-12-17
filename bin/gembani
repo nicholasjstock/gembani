@@ -2939,6 +2939,9 @@ module Gembani
     REFRESH = 3
     LAB_REFRESH = 15
     WATCHED = 30 # nothing is read once no page has asked for this long
+    # A running job's log as read so far: its lines from `base` (Paneyard's first position, 0 unless it cut the start) on,
+    # and the position after the last. Kept until the job leaves the Running list.
+    Kept = Struct.new(:lines, :base, :next_at)
 
     attr_reader :url
 
@@ -2958,6 +2961,8 @@ module Gembani
       @exact += [ "#{shown}:#{@port}", "#{Socket.gethostname.downcase}:#{@port}" ] unless self.class.loopback?(bind)
       @lock = Mutex.new
       @lab_lock = Mutex.new
+      @logs = {}
+      @log_lock = Mutex.new
       @asked = Time.now
     end
 
@@ -3001,6 +3006,8 @@ module Gembani
         @view = @now.collect unless @view && Time.now - Time.parse(@view["at"]) < REFRESH - 1
         @view
       end
+      running = found["running"].map { |job| job["run_id"] }
+      @log_lock.synchronize { @logs.select! { |run_id, _| running.include?(run_id) } }
       Now.join(found, @lab_lock.synchronize { @lab_view })
     end
 
@@ -3042,6 +3049,7 @@ module Gembani
         [ 200, "text/html", PAGE.gsub("NONCE", nonce), "Content-Security-Policy: default-src 'none'; script-src 'nonce-#{nonce}'; " \
           "style-src 'nonce-#{nonce}'; connect-src 'self'; frame-ancestors 'none'\r\n" ]
       when [ "GET", "/data" ] then [ 200, "application/json", JSON.generate(view) ]
+      when [ "GET", "/log" ] then [ 200, "application/json", JSON.generate(log(URI.decode_www_form(target.query.to_s).to_h)) ]
       when [ "POST", "/cancel" ], [ "POST", "/attach" ]
         # A header a page elsewhere cannot send without asking first (which is refused).
         return refused(403, "no key header") unless headers["x-gembani-key"] == @key
@@ -3090,6 +3098,44 @@ module Gembani
       raise Problem, "Paneyard names no way to attach to it (a herdr job is in your herdr already)." unless command
 
       { "opened" => Attach.open(command), "command" => Shellwords.join(command) }
+    end
+
+    # A running job's log from the position the page has (0: its start). What Paneyard has
+    # past the kept lines is read here, to its end, so each read takes only what is new; the
+    # answer is the lines from that position on, and the position after them. `none`: Paneyard
+    # gives no transcript (a herdr job); `cut`: how many lines Paneyard left out at the start.
+    def log(query)
+      run_id = query["run"].to_s
+      raise Problem, "from is a position in the log." unless query["from"].to_s.match?(/\A\d{1,12}\z/)
+
+      job = view["running"].find { |found| found["run_id"] == run_id }
+      raise Problem, "#{run_id} is not running on this machine." unless job
+
+      from = query["from"].to_i
+      @log_lock.synchronize do
+        kept = (@logs[run_id] ||= Kept.new([], nil, 0))
+        read_log(job, kept)
+        base = kept.base || 0
+        start = [ from - base, 0 ].max
+        { "from" => base + start, "next" => kept.next_at, "lines" => kept.lines.drop(start),
+          "cut" => (base.positive? ? base : nil), "none" => kept.base.nil? }
+      end
+    end
+
+    # Paneyard's transcript from where the kept lines end, page by page (500 at most each), until
+    # it has no more. Each line as the terminal shows it: escapes and control characters cleaned, not cut.
+    def read_log(job, kept)
+      loop do
+        transcript = @paneyard.call("get_run", "runId" => job["run_id"], "workspace" => job["workspace"],
+          "transcriptFrom" => kept.next_at)["transcript"]
+        return unless transcript
+
+        kept.base ||= transcript["from"].to_i
+        lines = Array(transcript["lines"])
+        kept.lines.concat(lines.map { |line| Now.plain(Doing.decoded(line)) })
+        kept.next_at = transcript["next"].to_i
+        return if lines.empty?
+      end
     end
   end
 
@@ -3143,27 +3189,60 @@ module Gembani
         h1 { font-size: 1.2rem; } h2 { font-size: 1rem; margin: 1.4rem 0 .4rem; }
         .job { border: 1px solid var(--line); border-radius: 6px; padding: .5rem .7rem; margin: .5rem 0; }
         .dim { opacity: .7; } .problem { color: #c0392b; }
-        pre { font-size: 12px; max-height: 16rem; overflow: auto; background: #8881; padding: .5rem; white-space: pre-wrap; word-break: break-word; }
+        pre { font-size: 12px; height: 60vh; overflow: auto; background: #8881; padding: .5rem; white-space: pre-wrap; word-break: break-word; }
         button { margin-right: .4rem; } table { border-collapse: collapse; } td { padding: .15rem .8rem .15rem 0; vertical-align: top; }
         meter { width: 10rem; vertical-align: middle; }
       </style></head>
-      <body><h1>This machine</h1><p id="status" class="dim">Reading...</p><p id="told"></p><div id="view"></div>
+      <body><h1>This machine</h1><p id="status" class="dim">Reading...</p><p id="told"></p><div id="view"><div id="top"></div><div id="running"></div><div id="bottom"></div></div>
       <script nonce="NONCE">
       "use strict";
       const key = new URLSearchParams(location.search).get("key");
-      const scrolled = {}, opened = new Set();
-      const follow = (pre) => { pre.scrollTop = scrolled[pre.dataset.run] ?? pre.scrollHeight; };
-      function log(job) {
-        const pre = el("pre", {"data-run": job.run_id}, job.tail.join("\n"));
-        const node = el("details", null, el("summary", {class: "dim"}, "log"),
-          el("div", {class: "dim"}, "Paneyard status: " + job.status), job.tail.length ? pre : null);
-        node.open = opened.has(job.run_id);
-        node.addEventListener("toggle", () => {
-          if (!node.isConnected) return;
-          if (!node.open) opened.delete(job.run_id);
-          else if (!opened.has(job.run_id)) { opened.add(job.run_id); follow(pre); }
+      // Kept between refreshes: a running job's box and its log (the element the operator scrolls,
+      // selects text in and folds), so a refresh only adds the lines the log does not have yet.
+      const boxes = new Map(), logs = new Map();
+      const kids = (...nodes) => nodes.filter((node) => node !== null && node !== undefined);
+      // A log is open until the operator folds it; it follows its end until scrolled up from it.
+      function logOf(runId) {
+        if (logs.has(runId)) return logs.get(runId);
+        const status = el("div", {class: "dim"}), cut = el("div", {class: "dim"}), failed = el("div", {class: "problem"});
+        const pre = el("pre", null), jump = el("button", {type: "button"}, "jump to the end");
+        cut.hidden = failed.hidden = jump.hidden = true;
+        const details = el("details", null, el("summary", {class: "dim"}, "log"), status, cut, failed, pre, jump);
+        details.open = true;
+        const log = {runId, next: 0, busy: false, follow: true, details, status, cut, failed, pre, jump};
+        pre.addEventListener("scroll", () => {
+          log.follow = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 8;
+          jump.hidden = log.follow;
         });
-        return node;
+        jump.addEventListener("click", () => { log.follow = true; jump.hidden = true; pre.scrollTop = pre.scrollHeight; });
+        details.addEventListener("toggle", () => { if (details.open && log.follow) pre.scrollTop = pre.scrollHeight; });
+        logs.set(runId, log);
+        return log;
+      }
+      // Asks for the lines from the log's position on, and adds them at its end.
+      async function readLog(runId) {
+        const log = logs.get(runId);
+        if (!log || log.busy || !log.details.open) return;
+        log.busy = true;
+        try {
+          const answer = await fetch("/log?run=" + encodeURIComponent(runId) + "&from=" + log.next, {headers: {"X-Gembani-Key": key}});
+          const said = await answer.json();
+          if (said.error) throw new Error(said.error);
+          log.failed.hidden = true;
+          log.cut.hidden = !said.cut;
+          log.cut.textContent = said.cut ? "Paneyard cut the start of this log: its first " + said.cut + " lines are not in it." : "";
+          log.pre.hidden = said.none;
+          if (said.lines.length) {
+            log.pre.append(document.createTextNode(said.lines.map((line) => line + "\n").join("")));
+            if (log.follow) log.pre.scrollTop = log.pre.scrollHeight;
+          }
+          log.next = said.next;
+        } catch (error) {
+          log.failed.textContent = "This log could not be read: " + error.message;
+          log.failed.hidden = false;
+        } finally {
+          log.busy = false;
+        }
       }
       function el(tag, attrs, ...children) {
         const node = document.createElement(tag);
@@ -3207,19 +3286,33 @@ module Gembani
         node.addEventListener("click", () => press(action, job, queued));
         return node;
       }
-      function jobBox(job, queued) {
-        const head = el("div", null, el("strong", null, job.title || job.run_id), " " + job.workspace);
-        const facts = [job.run_id, [job.driver, job.model].filter(Boolean).join("/"),
-          queued ? "queued " + ago(job.since) : job.state ? "started " + ago(job.since) + " ago" :
-            (job.agent_status || (job.status === "launching" ? "starting" : "running")) + " for " + ago(job.since), job.cost, job.live];
-        const box = el("div", {class: "job"}, head, el("div", null, queued ? job.reason : job.doing),
-          el("div", {class: "dim"}, facts.filter(Boolean).join("  \u00b7  ")), labLine(job));
-        if (!queued) {
-          box.append(log(job));
-          if (job.tail_note) box.append(el("div", {class: "dim"}, job.tail_note));
+      function queuedBox(job) {
+        const facts = [job.run_id, [job.driver, job.model].filter(Boolean).join("/"), "queued " + ago(job.since), job.cost, job.live];
+        return el("div", {class: "job"}, el("div", null, el("strong", null, job.title || job.run_id), " " + job.workspace),
+          el("div", null, job.reason), el("div", {class: "dim"}, facts.filter(Boolean).join("  \u00b7  ")), labLine(job),
+          el("div", null, job.cancel ? button("cancel", job, true) : null));
+      }
+      // A running job's box is made once and then only its text is set, so its log stays as it was.
+      function runningBox(job) {
+        let box = boxes.get(job.run_id);
+        if (!box) {
+          const log = logOf(job.run_id);
+          const parts = {head: el("div"), doing: el("div"), facts: el("div", {class: "dim"}), lab: el("div"),
+            note: el("div", {class: "dim"}), actions: el("div"), log};
+          parts.node = el("div", {class: "job"}, parts.head, parts.doing, parts.facts, parts.lab, log.details, parts.note, parts.actions);
+          boxes.set(job.run_id, box = parts);
         }
-        box.append(el("div", null, !queued && job.attach ? button("attach", job, false) : null, job.cancel ? button("cancel", job, queued) : null));
-        return box;
+        box.head.replaceChildren(el("strong", null, job.title || job.run_id), " " + job.workspace);
+        box.doing.textContent = job.doing;
+        box.facts.textContent = [job.run_id, [job.driver, job.model].filter(Boolean).join("/"),
+          job.state ? "started " + ago(job.since) + " ago" : (job.agent_status || (job.status === "launching" ? "starting" : "running")) + " for " + ago(job.since),
+          job.cost, job.live].filter(Boolean).join("  \u00b7  ");
+        box.lab.replaceChildren(...kids(labLine(job)));
+        box.note.textContent = job.tail_note || "";
+        box.note.hidden = !job.tail_note;
+        box.log.status.textContent = "Paneyard status: " + job.status;
+        box.actions.replaceChildren(...kids(job.attach ? button("attach", job, false) : null, job.cancel ? button("cancel", job, false) : null));
+        return box.node;
       }
       function draw(data) {
         const out = [];
@@ -3233,36 +3326,39 @@ module Gembani
         if (lab.problem) out.push(el("p", {class: "problem"}, "Lab: " + lab.problem + ". This is Paneyard's side alone."));
         if (slots) out.push(el("p", null, slots.in_flight == null || slots.limit == null ? "Slots: not known (Paneyard did not say)." :
           "Slots: " + slots.in_flight + " of " + slots.limit + " in use" + (slots.elsewhere ? " (" + slots.elsewhere + " on other machines)" : "")));
-        if (data.running.length) out.push(el("h2", null, "Running (" + data.running.length + ")"), ...data.running.map((job) => jobBox(job, false)));
-        const waiting = data.queued.length + data.held.length;
-        if (waiting) out.push(el("h2", null, "Waiting (" + waiting + ")"), ...data.queued.map((job) => jobBox(job, true)),
+        if (data.running.length) out.push(el("h2", null, "Running (" + data.running.length + ")"));
+        document.getElementById("top").replaceChildren(...out);
+        // The running boxes stay where they are: only the ones that left are removed, and one that moved is put back in order.
+        const ids = new Set(data.running.map((job) => job.run_id));
+        for (const runId of [...boxes.keys()]) if (!ids.has(runId)) { boxes.get(runId).node.remove(); boxes.delete(runId); logs.delete(runId); }
+        const running = document.getElementById("running"), nodes = data.running.map(runningBox);
+        for (const node of [...running.children]) if (!nodes.includes(node)) node.remove();
+        nodes.forEach((node, i) => { if (running.children[i] !== node) running.insertBefore(node, running.children[i] || null); });
+        const bottom = [], waiting = data.queued.length + data.held.length;
+        if (waiting) bottom.push(el("h2", null, "Waiting (" + waiting + ")"), ...data.queued.map(queuedBox),
           ...data.held.map((job) => el("div", {class: "job"}, el("strong", null, job.title), el("div", null, job.reason), link(job.url, "In Lab"))));
-        if (data.idle) out.push(el("p", null, data.idle));
-        out.push(el("h2", null, "Subscription and budget"));
+        if (data.idle) bottom.push(el("p", null, data.idle));
+        bottom.push(el("h2", null, "Subscription and budget"));
         for (const usage of data.subscription) for (const window of usage.windows)
-          out.push(meter(usage.driver + " " + window.id, window.used, window.resets_at ? "resets in " + ago(window.resets_at, true) : ""));
+          bottom.push(meter(usage.driver + " " + window.id, window.used, window.resets_at ? "resets in " + ago(window.resets_at, true) : ""));
         for (const pool of lab.pools || []) {
-          out.push(el("div", null, "Budget pool " + pool.pool + ": " + pool.active_concurrency + " active of " + pool.target_concurrency + " allowed now"));
-          for (const window of pool.windows || []) out.push(meter(pool.pool + " " + window.id, window.used_fraction));
-          for (const window of pool.spending_windows || []) out.push(el("div", null, window.id + ": $" + Number(window.remaining_usd).toFixed(2) + " left of $" + Number(window.limit_usd).toFixed(2)));
+          bottom.push(el("div", null, "Budget pool " + pool.pool + ": " + pool.active_concurrency + " active of " + pool.target_concurrency + " allowed now"));
+          for (const window of pool.windows || []) bottom.push(meter(pool.pool + " " + window.id, window.used_fraction));
+          for (const window of pool.spending_windows || []) bottom.push(el("div", null, window.id + ": $" + Number(window.remaining_usd).toFixed(2) + " left of $" + Number(window.limit_usd).toFixed(2)));
         }
         const machine = data.machine;
-        out.push(el("h2", null, "Machine"));
-        if (machine.cpu) out.push(el("div", null, "Load " + machine.cpu.load.toFixed(2) + " on " + machine.cpu.cpus + " CPUs"));
-        if (machine.memory) out.push(meter("Memory", machine.memory.used / machine.memory.total, gb(machine.memory.used) + " of " + gb(machine.memory.total)));
-        if (machine.disk) out.push(meter("Disk", machine.disk.used / machine.disk.total, gb(machine.disk.free) + " free"));
-        if ((machine.checkouts || []).length) out.push(el("table", null, ...machine.checkouts.map((each) =>
+        bottom.push(el("h2", null, "Machine"));
+        if (machine.cpu) bottom.push(el("div", null, "Load " + machine.cpu.load.toFixed(2) + " on " + machine.cpu.cpus + " CPUs"));
+        if (machine.memory) bottom.push(meter("Memory", machine.memory.used / machine.memory.total, gb(machine.memory.used) + " of " + gb(machine.memory.total)));
+        if (machine.disk) bottom.push(meter("Disk", machine.disk.used / machine.disk.total, gb(machine.disk.free) + " free"));
+        if ((machine.checkouts || []).length) bottom.push(el("table", null, ...machine.checkouts.map((each) =>
           el("tr", null, el("td", null, each.workspace), el("td", null, each.worktrees + (each.worktrees === 1 ? " worktree" : " worktrees")), el("td", null, each.idle + " with no live job")))));
-        out.push(el("h2", null, "Finished lately"), el("table", null, ...data.finished.map((job) => el("tr", null,
+        bottom.push(el("h2", null, "Finished lately"), el("table", null, ...data.finished.map((job) => el("tr", null,
           el("td", null, job.outcome), el("td", null, job.workspace), el("td", null, job.title),
           el("td", null, ago(job.ended) + " ago"), el("td", null, "took " + duration(job.seconds)), el("td", null, job.cost || "cost not known"),
           el("td", null, job.lab ? link(job.lab.url || job.lab.job_url, "Lab") : "")))));
-        for (const note of data.notes.concat(lab.notes || [])) out.push(el("p", {class: "dim"}, note));
-        // A log being read keeps its place; one left at the end follows it.
-        for (const pre of document.querySelectorAll("details[open] > pre[data-run]"))
-          scrolled[pre.dataset.run] = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 8 ? null : pre.scrollTop;
-        document.getElementById("view").replaceChildren(...out);
-        for (const pre of document.querySelectorAll("details[open] > pre[data-run]")) follow(pre);
+        for (const note of data.notes.concat(lab.notes || [])) bottom.push(el("p", {class: "dim"}, note));
+        document.getElementById("bottom").replaceChildren(...bottom);
       }
       let timer;
       async function refresh() {
@@ -3274,6 +3370,7 @@ module Gembani
           if (data.error) throw new Error(data.error);
           draw(data);
           status.textContent = "Updated " + new Date().toLocaleTimeString();
+          await Promise.all(data.running.map((job) => readLog(job.run_id)));
         } catch (error) {
           status.textContent = "Not updating: " + error.message + ". Is `gembani dashboard` still running?";
         }

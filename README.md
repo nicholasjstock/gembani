@@ -278,7 +278,8 @@ show what it is doing:
   for a yes past the event budget, ...) this machine's jobs whose agent waits for an answer and its interactive jobs that wait for you to end them, each with what it
   waits for, its age where Factory gives one, and its page. The dashboard's tab title starts with their count
 - jobs running: workspace, title, driver and model, for how long, in one line what its agent is doing now (the
-  command it runs, the file it edits or reads), and the end of its terminal (folded away on the dashboard). A job that
+  command it runs, the file it edits or reads), and its terminal (on the dashboard, its whole log, open and following
+  its end until scrolled up from it). A job that
   ended itself (`job_finished`) says it is finishing, with the commit it hands over, and after a minute that Paneyard
   has not closed it yet
 - under them (or in their place), what waits, each with why in plain words: a queued job (another job first, no free
@@ -290,7 +291,8 @@ show what it is doing:
 - what finished lately: outcome, how long it took, what it cost
 
 `status` prints it once (`--lines N` of each terminal, 3 by default). `dashboard` serves the same as a page that
-updates itself, until ctrl-c. It listens on 127.0.0.1 only, and its address carries a key made for that run: use
+updates itself, until ctrl-c. A running job's log there is read from Paneyard only while a page is open, a page gets
+only the lines it does not have yet, and it is dropped when the job leaves the Running list. It listens on 127.0.0.1 only, and its address carries a key made for that run: use
 the address the command prints.
 
 To reach it through an SSH tunnel or over Tailscale, set (environment or `machine.env`; a flag wins):
