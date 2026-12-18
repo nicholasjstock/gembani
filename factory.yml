@@ -5,3 +5,13 @@ commands:
     ruby -c bin/gembani && ruby -c bin/factory && ruby -c bin/factory-mcp &&
     HOME="$(mktemp -d)" "$(ruby -rrbconfig -e 'print RbConfig.ruby')" bin/gembani --help &&
     ruby -e 'Dir["test/**/*_test.rb"].sort.each { |file| require File.expand_path(file) }'
+
+# These are the workflows Factory runs this project's work through, each naming commands from `commands:` above.
+workflows:
+  default:
+    make: build
+    fix: build
+    max_fixes: 3
+    push: true
+    then:
+    - test
