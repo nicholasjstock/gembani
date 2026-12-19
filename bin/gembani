@@ -2215,15 +2215,20 @@ module Gembani
 
     # Lab says what each waits for but not since when: a workflow run's age is from its last
     # change (get workflow_run); anything else has none. view["needs_you"] is set only when
-    # the list was read, so one that was not is never taken for an empty one.
+    # the list was read, so one that was not is never taken for an empty one. A run that stopped
+    # by itself (badge "stopped") goes to view["stopped"], as Factory's Runs page lists it apart.
     def needs_you(view)
       found = cached("overview", 15) { tool("lab_overview") }
-      view["needs_you"] = Array(found["waits_on_you"]).map do |item|
-        id = item["run_id"] || item["url"].to_s[%r{/workflows/runs/(\d+)}, 1]&.to_i
-        { "title" => item["title"], "what" => self.class.waits_for(item), "url" => item["url"], "since" => id && changed(id) }
-      end
+      waits, stopped = Array(found["waits_on_you"]).partition { |item| item["badge"] != "stopped" }
+      view["needs_you"] = waits.map { |item| waiting(item) }
+      view["stopped"] = stopped.map { |item| waiting(item) }
     rescue Problem => error
       view["needs_you_problem"] = error.message
+    end
+
+    def waiting(item)
+      id = item["run_id"] || item["url"].to_s[%r{/workflows/runs/(\d+)}, 1]&.to_i
+      { "title" => item["title"], "what" => self.class.waits_for(item), "url" => item["url"], "since" => id && changed(id) }
     end
 
     # nil when it could not be read: an item without its age is still listed.
@@ -2298,7 +2303,7 @@ module Gembani
         next if found["machine"] && found["machine"] != repositories["machine"]
 
         url = found["url"] || "#{@settings.url}/workflows/runs/#{id}"
-        next if Array(view["needs_you"]).any? { |item| item["url"] == url }
+        next if (Array(view["needs_you"]) + Array(view["stopped"])).any? { |item| item["url"] == url }
 
         view["held"] << { "title" => node["title"], "url" => url, "lab_run" => id, "reason" => "#{Waits.run(node)}#{for_server(found)}" }
       end
@@ -2527,17 +2532,20 @@ module Gembani
     end
 
     # What waits on the operator: this machine's jobs whose agent waits for an answer or
-    # that wait to be ended, then Lab's list; and the page's title, which counts them.
+    # that wait to be ended, then Lab's list; and the page's title, which counts them. Lab's
+    # stopped runs are kept apart, under their own heading, and not counted here.
     def self.needs_you(view, lab)
       read = lab["needs_you"]
+      listed = Array(read) + Array(lab["stopped"])
       mine = view["running"].select { |job| job["agent_status"] == "blocked" || job["waits"] }.reject do |job|
-        Array(read).any? { |item| item["url"].to_s.include?(job["run_id"]) }
+        listed.any? { |item| item["url"].to_s.include?(job["run_id"]) }
       end
       view["needs_you"] = mine.map do |job|
         answer = job["agent_status"] == "blocked"
         { "title" => job["title"], "what" => answer ? "its agent waits for an answer" : job["state"],
           "url" => job.dig("lab", "job_url") || job.dig("lab", "url"), "since" => answer ? job["since"] : job["waits_since"] }
       end + Array(read)
+      view["stopped"] = Array(lab["stopped"])
       unless read
         why = lab["needs_you_problem"] || lab["problem"]
         view["needs_you_unread"] = why == "not read yet" ? "Lab is not read yet." : "Lab could not be read: #{Now.plain(why).split.join(' ')}"
@@ -2800,6 +2808,7 @@ module Gembani
   module NowText
     def self.lines(view, tail: 3)
       said = needs_you(view)
+      said.concat(stopped(view))
       paneyard = view["paneyard"]
       said << "Paneyard: #{paneyard['problem']}" if paneyard["problem"]
       if paneyard["url"] && !paneyard["problem"]
@@ -2858,13 +2867,22 @@ module Gembani
     def self.needs_you(view)
       items = view["needs_you"]
       said = [ "Needs you#{" (#{items.size})" unless items.empty?}:" ]
-      items.each do |item|
-        said << "  #{item['title']}"
-        said << "    #{item['what']}#{"  #{age(item['since'])}" if item['since']}#{"  #{item['url']}" if item['url']}"
-      end
+      said.concat(listed(items))
       said << "  #{view['needs_you_unread']}" if view["needs_you_unread"]
       said << "  Nothing." if items.empty? && !view["needs_you_unread"]
       said
+    end
+
+    # Runs that stopped by themselves, under their own heading after Needs you.
+    def self.stopped(view)
+      items = Array(view["stopped"])
+      items.empty? ? [] : [ "Stopped (#{items.size}):" ] + listed(items)
+    end
+
+    def self.listed(items)
+      items.flat_map do |item|
+        [ "  #{item['title']}", "    #{item['what']}#{"  #{age(item['since'])}" if item['since']}#{"  #{item['url']}" if item['url']}" ]
+      end
     end
 
     def self.machine(found)
@@ -3221,14 +3239,18 @@ module Gembani
         box.append(el("div", null, !queued && job.attach ? button("attach", job, false) : null, job.cancel ? button("cancel", job, queued) : null));
         return box;
       }
+      function waitBox(item) {
+        return el("div", {class: "job"}, el("strong", null, link(item.url, item.title)),
+          el("div", null, item.what + (item.since ? "  \u00b7  " + ago(item.since) : "")));
+      }
       function draw(data) {
         const out = [];
-        const paneyard = data.paneyard, lab = data.lab, slots = data.slots, needs = data.needs_you;
+        const paneyard = data.paneyard, lab = data.lab, slots = data.slots, needs = data.needs_you, stopped = data.stopped || [];
         document.title = data.title;
-        out.push(el("h2", null, "Needs you" + (needs.length ? " (" + needs.length + ")" : "")), ...needs.map((item) => el("div", {class: "job"},
-          el("strong", null, link(item.url, item.title)), el("div", null, item.what + (item.since ? "  \u00b7  " + ago(item.since) : "")))));
+        out.push(el("h2", null, "Needs you" + (needs.length ? " (" + needs.length + ")" : "")), ...needs.map(waitBox));
         if (data.needs_you_unread) out.push(el("p", {class: "problem"}, data.needs_you_unread));
         else if (!needs.length) out.push(el("div", {class: "dim"}, "Nothing."));
+        if (stopped.length) out.push(el("h2", null, "Stopped (" + stopped.length + ")"), ...stopped.map(waitBox));
         if (paneyard.problem) out.push(el("p", {class: "problem"}, paneyard.problem));
         if (lab.problem) out.push(el("p", {class: "problem"}, "Lab: " + lab.problem + ". This is Paneyard's side alone."));
         if (slots) out.push(el("p", null, slots.in_flight == null || slots.limit == null ? "Slots: not known (Paneyard did not say)." :
