@@ -358,11 +358,27 @@ class FactoryNowTest < ClientTest
   test "status lists what needs the operator first, with what it waits for, its age and its page" do
     fake_lab(waits: WAITS)
     said = status
-    assert_match "Needs you (3):\n  Add the thing\n    merge waits for your yes  2h 0m  https://lab.example/workflows/runs/21\n" \
-      "  Fix the other\n    stopped: tests failed  2h 0m  https://lab.example/workflows/runs/22\n" \
-      "  A quiet machine is low\n    low on disk  https://lab.example/machines\n", said
-    assert_operator said.index("Needs you"), :<, said.index("Slots:")
+    assert_match "Needs you (2):\n  Add the thing\n    merge waits for your yes  2h 0m  https://lab.example/workflows/runs/21\n" \
+      "  A quiet machine is low\n    low on disk  https://lab.example/machines\n" \
+      "Stopped (1):\n  Fix the other\n    stopped: tests failed  2h 0m  https://lab.example/workflows/runs/22\n", said
+    assert_operator said.index("Needs you"), :<, said.index("Stopped (1)")
+    assert_operator said.index("Stopped (1)"), :<, said.index("Slots:")
     assert_no_match(/more of it/, said)
+  end
+
+  test "only stopped runs give a Stopped heading, and Needs you is empty" do
+    fake_lab(waits: [ WAITS[1] ])
+    said = status
+    assert_match "Needs you:\n  Nothing.\nStopped (1):\n  Fix the other\n", said
+    assert_no_match(/Needs you \(/, said)
+  end
+
+  test "a wait with no badge from an older Lab stays under Needs you, and there is no Stopped heading" do
+    fake_lab(waits: WAITS.map { |item| item.reject { |key, _| key == "badge" } })
+    said = status
+    assert_match "Needs you (3):\n  Add the thing\n    every piece passed  2h 0m  https://lab.example/workflows/runs/21\n" \
+      "  Fix the other\n    stopped: tests failed  2h 0m  https://lab.example/workflows/runs/22\n", said
+    assert_no_match(/Stopped \(/, said)
   end
 
   test "a job of this machine whose agent waits for an answer needs the operator, once" do
@@ -380,11 +396,13 @@ class FactoryNowTest < ClientTest
     start_dashboard
     found = data
     50.times { break unless found["needs_you_unread"]; sleep 0.1; found = data }
-    assert_equal "(3) gembani: this machine", found["title"]
-    assert_equal [ "Add the thing", "Fix the other", "A quiet machine is low" ], found["needs_you"].map { |item| item["title"] }
+    assert_equal "(2) gembani: this machine", found["title"]
+    assert_equal [ "Add the thing", "A quiet machine is low" ], found["needs_you"].map { |item| item["title"] }
+    assert_equal [ "Fix the other" ], found["stopped"].map { |item| item["title"] }
     page = ask("/?key=#{@key}", headers: {}).body
     assert_match "document.title = data.title", page
-    assert_operator page.index('"Needs you"'), :<, page.index('"Running ("')
+    assert_operator page.index('"Needs you"'), :<, page.index('"Stopped ("')
+    assert_operator page.index('"Stopped ("'), :<, page.index('"Running ("')
     assert_empty @paneyard.changes
   end
 
@@ -396,6 +414,21 @@ class FactoryNowTest < ClientTest
     50.times { break unless found["needs_you_unread"]; sleep 0.1; found = data }
     assert_equal "gembani: this machine", found["title"]
     assert_empty found["needs_you"]
+    assert_empty found["stopped"]
+  end
+
+  test "the dashboard draws Stopped under Needs you, with its own count, and only stopped runs leave Needs you empty" do
+    fake_lab(waits: [ WAITS[1] ])
+    start_dashboard
+    found = data
+    50.times { break unless found["needs_you_unread"]; sleep 0.1; found = data }
+    assert_equal "gembani: this machine", found["title"]
+    assert_empty found["needs_you"]
+    assert_equal [ "Fix the other" ], found["stopped"].map { |item| item["title"] }
+    page = ask("/?key=#{@key}", headers: {}).body
+    assert_match %q{stopped = data.stopped || []}, page
+    assert_match %q{out.push(el("h2", null, "Stopped (" + stopped.length + ")")}, page
+    assert_operator page.index('"Needs you"'), :<, page.index('"Stopped ("')
   end
 
   test "Lab unreadable is one line, and the rest is still drawn" do

@@ -165,7 +165,7 @@ repository) is updated with `git pull` instead.
 | `gembani version` | Print the version |
 
 The tools `gembani mcp` answers on your machine are `source`, `preview`, `preview_list`, `preview_stop`, `preview_log`, `checkout`,
-`checkout_list` and `checkout_remove`.
+`checkout_list` and `checkout_remove`. Lab's `start_run` takes one more argument here, `factory_file`: a `factory.yml` on this machine, as it is on disk, to try the run's workflow and commands from without committing it (a copy is kept under `~/.local/share/gembani/trials` and removed by `work` after 14 days). The agent files beside it, every `factory/agents/<name>.md` in its directory except `README.md`, are read and kept with it the same way, committed or not, and sent to Lab as `workflow_from.agents: { "<name>": "<text>" }` beside the factory.yml's `text` (none sent when there are none). A file that is not UTF-8 text, or more than 100 agent files or 1,000,000 bytes in all, is refused and nothing is sent; a symlink that leaves `factory/agents` is not followed.
 
 The source copies are under `~/.local/share/gembani/source`, at each project's base branch. A copy you have
 changed is left as it is.
@@ -274,9 +274,12 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
 On a machine with [Paneyard](https://github.com/nicholasjstock/paneyard), `gembani status` and `gembani dashboard`
 show what it is doing:
 
-- first, **Needs you**: what waits on you, as Factory lists it (a merge or another ask, a run that stopped or waits
-  for a yes past the event budget, ...) this machine's jobs whose agent waits for an answer and its interactive jobs that wait for you to end them, each with what it
-  waits for, its age where Factory gives one, and its page. The dashboard's tab title starts with their count
+- first, **Needs you**: what waits on you, as Factory lists it (a merge or another ask, a run that waits for a yes
+  past the event budget, ...) this machine's jobs whose agent waits for an answer and its interactive jobs that wait
+  for you to end them, each with what it waits for, its age where Factory gives one, and its page. The dashboard's
+  tab title starts with their count
+- then, **Stopped**: the runs that stopped by themselves (Factory's "stopped" badge, as its Runs page lists them), each
+  with why and its page, under a heading of its own with its own count; it is not counted in Needs you
 - jobs running: workspace, title, driver and model, for how long, in one line what its agent is doing now (the
   command it runs, the file it edits or reads), and the end of its terminal (folded away on the dashboard). A job that
   ended itself (`job_finished`) says it is finishing, with the commit it hands over, and after a minute that Paneyard

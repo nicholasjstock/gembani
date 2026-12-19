@@ -259,6 +259,53 @@ class MachineChecksTest < ClientTest
     assert_not File.exist?(File.join(ENV["HOME"], ".local", "share", "gembani", "previews")), "a run's check is not a preview"
   end
 
+  test "a check with trial runs the command of the stored copy, not origin's base's of that name, and says which file's SHA-256 it ran" do
+    publish("commands" => { "tests" => "echo from-base", "lint" => "echo base-lint" })
+    text = "commands:\n  tests: echo from-file\n"
+    copy = trials.keep(text)
+    machine = agent
+    machine.turn
+    @server.add_command("check-step-1", "run_check", check_arguments(@start, key: "check-step-1").merge("trial" => copy))
+    ended = settle(machine, "check-step-1")
+
+    sha = Digest::SHA256.hexdigest(text)
+    started = only(@server.results.select { |result| result["key"] == "check-step-1" })
+    assert_equal({ "started" => true, "run" => "echo from-file", "from" => "trial", "trial_sha256" => sha }, started["result"])
+    assert_match "from-file", ended["log"]
+    assert_no_match "from-base", ended["log"]
+    assert_equal [ "trial", sha ], ended.values_at("command_from", "trial_sha256")
+
+    @server.add_command("check-step-2", "run_check", check_arguments(@start, key: "check-step-2"))
+    ended = settle(machine, "check-step-2")
+    assert_match "from-base", ended["log"], "without trial, the base's command runs as before"
+    assert_not ended.key?("command_from"), "and its event says nothing of a file"
+    assert_not ended.key?("trial_sha256")
+  end
+
+  test "a trial's command is read from its copy and nowhere else: a command the copy lacks is refused, though origin's base names it" do
+    publish("commands" => { "tests" => "echo from-base", "lint" => "echo base-lint" })
+    copy = trials.keep("commands:\n  tests: echo from-file\n")
+    synced
+    error = assert_raises(Role::Worker::Refused) do
+      worker.execute("run_check", check_arguments(@start, key: "check-step-3", name: "lint").merge("trial" => copy))
+    end
+    assert_equal "no command lint: the factory.yml given at start names none", error.message
+    assert_not File.exist?(File.join(@checks_root, "check-step-3")), "nothing was started"
+  end
+
+  test "an id this machine does not hold is refused plainly, and so is an id with a path in it, though a copy is at that path" do
+    publish("commands" => { "tests" => "true" })
+    copy = trials.keep("commands:\n  tests: true\n")
+    synced
+    machine = worker
+    [ "0" * 32, "../trials/#{copy}", "#{copy}/..", "#{copy}/factory.yml", "a/b", "" ].each do |id|
+      error = assert_raises(Role::Worker::Refused) { machine.execute("run_check", check_arguments(@start, key: "check-step-4").merge("trial" => id)) }
+      assert_equal "this machine holds no copy #{id}: such a run runs on the machine it was started from", error.message
+    end
+    assert_equal [ copy ], trials.ids, "the copy is untouched"
+    assert_not File.exist?(File.join(@checks_root, "check-step-4")), "nothing was started"
+  end
+
   private
 
   def check_arguments(commit, name: "tests", key: "check-step-1")
@@ -277,16 +324,20 @@ class MachineChecksTest < ClientTest
     repositories.tap { |kept| kept.sync(@server.repositories) }
   end
 
+  def trials
+    @trials ||= Gembani::Trials.new(root: File.join(@sandbox, "trials"))
+  end
+
   def worker
-    Role::Worker.new(paneyard: Role::Paneyard.new(url: @paneyard.url, timeout: 5), repositories: repositories, checks: checks)
+    Role::Worker.new(paneyard: Role::Paneyard.new(url: @paneyard.url, timeout: 5), repositories: repositories, checks: checks, trials: trials)
   end
 
   def agent
     state = Role::State.new(@state_file)
     kept = Role::Repositories.new(root: @clones, state: state, every: 0, local_commands: @local)
     Role::Agent.new(server: Role::ServerClient.new(url: @server.url, token: FakeFactory::TOKEN, timeout: 5), state: state,
-                    worker: Role::Worker.new(paneyard: Role::Paneyard.new(url: @paneyard.url, timeout: 5), repositories: kept, checks: checks),
-                    repositories: kept, checks: checks, capabilities: -> { {} }, disk: -> { nil }, log: ->(line) { @said << line })
+                    worker: Role::Worker.new(paneyard: Role::Paneyard.new(url: @paneyard.url, timeout: 5), repositories: kept, checks: checks, trials: trials),
+                    repositories: kept, checks: checks, capabilities: -> { {} }, disk: -> { nil }, log: ->(line) { @said << line }, trials: trials)
   end
 
   # Turns until the check has been said to end; its "check" event.

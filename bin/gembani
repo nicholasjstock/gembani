@@ -46,7 +46,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.8"
+  VERSION = "2.9"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -1183,8 +1183,200 @@ module Gembani
     end
   end
 
+  # A factory.yml a person names to a run (start_run's `factory_file`), kept on this machine, so
+  # that a run's workflow and commands can be tried from a file not yet committed. `gembani mcp`
+  # reads the file and keeps a copy before it asks Lab; the machine's agent runs a trial check's
+  # command from that copy and from nowhere else (Worker#run_check, `trial`). The agent removes
+  # copies older than DAYS; nothing lists or removes them by hand.
+  class Trials
+    class Error < Problem; end
+
+    # The argument Lab's start_run takes in place of factory_file, and what it holds. Lab's
+    # names are settled in its runs 401 and 386: change them here, and nowhere else.
+    START_RUN = "start_run"
+    FACTORY_FILE = "factory_file"
+    LAB_SOURCE = "workflow_from"
+    LAB_TEXT = "text"
+    LAB_ID = "machine_trial"
+    SCHEMA = { "type" => "string", "description" => "a factory.yml on this machine, as it is on disk, to try this run's workflow and commands from without committing it" }.freeze
+    # The agent prompts beside it (factory/agents/<name>.md, Lab's FactoryWorkflows::AGENTS_DIR), sent
+    # inside the same workflow_from as `agents: { "<name>": "<text>" }`, only when there are some.
+    LAB_AGENTS = "agents"
+
+    DIRECTORY = "~/.local/share/gembani/trials"
+    FILE = "factory.yml"
+    # A factory.yml longer than this is refused; so is one that is not a YAML map.
+    BYTES = 200_000
+    DAYS = 14
+    # Where the agent files are, beside the factory.yml (Lab's FactoryWorkflows::AGENTS_DIR), and the
+    # copy's own folder for them. factory/agents/README.md is a note, not an agent: left out.
+    AGENTS_DIR = "factory/agents"
+    AGENTS_COPY = "agents"
+    AGENTS_NOTE = "README.md"
+    AGENT_SUFFIX = ".md"
+    # Lab's RunFiles limits, held here too: at most this many agent files, and this many bytes in all.
+    AGENT_FILES = 100
+    AGENT_BYTES = 1_000_000
+    # What an id may look like; the ids kept are only the ones listed (ids), never a path as given.
+    ID = /\A[a-z0-9]{1,64}\z/.freeze
+
+    attr_reader :root
+
+    def initialize(root: nil)
+      @root = File.expand_path(root || Gembani.env("TRIALS") || DIRECTORY)
+    end
+
+    # The arguments Lab is sent for a start_run that names a file here: the caller's, unchanged,
+    # with factory_file replaced by the trial source (the file's whole text, the id of its copy, and
+    # the agent texts when there are any).
+    def self.lab_arguments(arguments, text, id, agents = {})
+      source = { LAB_TEXT => text, LAB_ID => id }
+      source[LAB_AGENTS] = agents unless agents.empty?
+      arguments.reject { |name, _| name == FACTORY_FILE }.merge(LAB_SOURCE => source)
+    end
+
+    # The agent files beside the factory.yml at `file` (an absolute path): every regular file
+    # factory/agents/<name>.md of that directory, except README.md, read whole, as on disk. Returned
+    # as { "<name>" => "<text>" }, sorted by name; {} when there is no such directory or no file.
+    # Refused, saying so, when a file is not text, or the set is over AGENT_FILES files or AGENT_BYTES
+    # bytes in all. A symlink whose target lies outside that directory is not followed: it is skipped.
+    def self.read_agents(file)
+      directory = File.join(File.dirname(file), AGENTS_DIR)
+      return {} unless File.directory?(directory)
+
+      inside = File.realpath(directory)
+      names = Dir.children(directory).sort.select do |entry|
+        next false unless entry.end_with?(AGENT_SUFFIX) && entry != AGENTS_NOTE
+
+        path = File.join(directory, entry)
+        next false unless File.file?(path)
+        next true unless File.symlink?(path)
+
+        target = File.realpath(path) rescue nil
+        target && target.start_with?("#{inside}/")
+      end
+      raise Problem, "#{AGENTS_DIR} holds more than #{AGENT_FILES} agent files: not a set this machine will keep" if names.size > AGENT_FILES
+
+      total = 0
+      names.to_h do |entry|
+        path = File.join(directory, entry)
+        size = File.size(path)
+        raise Problem, "#{AGENTS_DIR} is over #{AGENT_BYTES} bytes in all: not a set this machine will keep" if (total += size) > AGENT_BYTES
+
+        text = File.binread(path).force_encoding(Encoding::UTF_8)
+        raise Problem, "#{AGENTS_DIR}/#{entry} is not UTF-8 text" unless text.valid_encoding? && !text.include?("\0")
+
+        [ entry.delete_suffix(AGENT_SUFFIX), text ]
+      end
+    rescue SystemCallError => error
+      raise Problem, "#{AGENTS_DIR} could not be read: #{error.message}"
+    end
+
+    # The text of the file a person named (relative to `from`), checked: a regular file, at most
+    # BYTES, UTF-8 text, YAML, and a map. Problem, said plainly, when it is not.
+    def self.read(path, from)
+      file = File.expand_path(path, from)
+      raise Problem, "factory_file #{path} does not exist on this machine (#{file})" unless File.exist?(file)
+      raise Problem, "factory_file #{path} is not a regular file (#{file})" unless File.file?(file)
+
+      bytes = File.open(file, "rb") { |handle| handle.read(BYTES + 1) }.to_s
+      raise Problem, "factory_file #{path} is over #{BYTES} bytes: not a factory.yml this machine will keep" if bytes.bytesize > BYTES
+
+      text = bytes.dup.force_encoding(Encoding::UTF_8)
+      raise Problem, "factory_file #{path} is not UTF-8 text" unless text.valid_encoding?
+
+      require "yaml"
+      document = begin
+        YAML.safe_load(text)
+      rescue StandardError => error
+        raise Problem, "factory_file #{path} is not YAML this machine reads: #{error.message.lines.first.to_s.strip}"
+      end
+      raise Problem, "factory_file #{path} is not a YAML map: a factory.yml holds its workflows and commands as a map" unless document.is_a?(Hash)
+
+      text
+    rescue SystemCallError, ArgumentError => error # a path Ruby cannot read (a NUL byte, say)
+      raise Problem, "factory_file #{path} could not be read: #{error.message}"
+    end
+
+    # What the copy's `commands:` say `name` runs, or nil when it names none. Nothing else of
+    # the copy is read: no fall back to origin's base branch, nor to this machine's own file.
+    def self.command_in(text, name)
+      require "yaml"
+      document = YAML.safe_load(text)
+      commands = document.is_a?(Hash) ? document["commands"] : nil
+      found = commands.is_a?(Hash) ? commands[name] : nil
+      found.is_a?(String) && !found.strip.empty? ? found : nil
+    rescue StandardError
+      nil
+    end
+
+    # Keeps `text` (and the agent texts, { name => text }, under agents/) as a new copy, readable by
+    # its person alone; its id (32 lowercase hex digits).
+    def keep(text, agents = {})
+      FileUtils.mkdir_p(@root)
+      File.chmod(0o700, @root)
+      id = SecureRandom.hex(16)
+      directory = File.join(@root, id)
+      Dir.mkdir(directory, 0o700)
+      File.open(File.join(directory, FILE), File::WRONLY | File::CREAT | File::EXCL | File::BINARY, 0o600) { |out| out.write(text) }
+      unless agents.empty?
+        Dir.mkdir(File.join(directory, AGENTS_COPY), 0o700)
+        agents.each do |name, body|
+          File.open(File.join(directory, AGENTS_COPY, "#{name}#{AGENT_SUFFIX}"), File::WRONLY | File::CREAT | File::EXCL | File::BINARY, 0o600) { |out| out.write(body) }
+        end
+      end
+      id
+    rescue SystemCallError => error
+      raise Problem, "the copy of factory_file could not be kept under #{@root}: #{error.message}"
+    end
+
+    # The agent texts kept with a copy, { name => text }, sorted by name; {} when it has none.
+    def agents(id)
+      raise Error, "this machine holds no copy #{id}: such a run runs on the machine it was started from" unless ids.include?(id)
+
+      directory = File.join(@root, id, AGENTS_COPY)
+      return {} unless File.directory?(directory)
+
+      Dir.children(directory).sort.to_h do |entry|
+        [ entry.delete_suffix(AGENT_SUFFIX), File.binread(File.join(directory, entry)).force_encoding(Encoding::UTF_8) ]
+      end
+    end
+
+    # The ids of the copies held here, by this store's own listing.
+    def ids
+      return [] unless File.directory?(@root)
+
+      Dir.children(@root).select { |name| name.match?(ID) && File.file?(File.join(@root, name, FILE)) }.sort
+    end
+
+    # The text of a copy held here. Refused, saying so, for an id this machine does not hold.
+    def text(id)
+      raise Error, "this machine holds no copy #{id}: such a run runs on the machine it was started from" unless ids.include?(id)
+
+      File.binread(File.join(@root, id, FILE)).force_encoding(Encoding::UTF_8)
+    rescue SystemCallError
+      raise Error, "this machine holds no copy #{id}: such a run runs on the machine it was started from"
+    end
+
+    def remove(id)
+      FileUtils.rm_rf(File.join(@root, id)) if ids.include?(id)
+    end
+
+    # Removes the copies kept longer than DAYS; how many.
+    def sweep(now = Time.now)
+      old = ids.select do |id|
+        File.mtime(File.join(@root, id, FILE)) < now - DAYS * 24 * 60 * 60
+      rescue SystemCallError
+        false
+      end
+      old.each { |id| remove(id) }
+      old.size
+    end
+  end
+
   # The local MCP server: every message goes to the server with the machine's token,
-  # except the tools answered here.
+  # except the tools answered here. start_run with factory_file is the one message that is
+  # changed on the way: the file is kept (Trials) and Lab is sent its text and id instead.
   class Mcp
     TOOL = {
       "name" => "source",
@@ -1256,6 +1448,8 @@ module Gembani
       @settings = settings
       @server = Server.new(settings.url, settings.token)
       @source = Source.new(@server)
+      @trials = Trials.new
+      @start_dir = Dir.pwd # a factory_file given relative to where this server was started
       @input = input
       @output = output
       @output.sync = true
@@ -1304,7 +1498,10 @@ module Gembani
       return say(id, local(name, message.dig("params", "arguments") || {})) if message["method"] == "tools/call" && LOCAL.include?(name) && id
       return refuse(id, "This machine is not connected to Factory: run `#{PROGRAM} setup` (or set GEMBANI_URL and GEMBANI_TOKEN in #{@settings.file}).") unless @settings.connected?
 
-      response = @server.mcp(line)
+      trial = trial_for(message)
+      response = @server.mcp(trial ? trial[:line] : line)
+      # Lab refused the run, so nothing will use the copy: it is removed. A call that got no answer keeps it.
+      @trials.remove(trial[:id]) if trial && refused?(response)
       return unless id # a notification: nothing to say back
 
       case response.code.to_i
@@ -1316,12 +1513,53 @@ module Gembani
       refuse(id, error.message)
     end
 
+    # start_run with factory_file: the file is read and kept (Trials), with the agent files beside
+    # it, and what Lab is sent is the message with the file replaced by its text, the copy's id and
+    # the agent texts. nil for any other message (passed on exactly as it was). Problem, before
+    # anything is sent or kept, when the file or an agent file is refused.
+    def trial_for(message)
+      return nil unless message["method"] == "tools/call" && message.dig("params", "name") == Trials::START_RUN
+
+      arguments = message.dig("params", "arguments")
+      return nil unless arguments.is_a?(Hash) && arguments.key?(Trials::FACTORY_FILE)
+
+      path = arguments[Trials::FACTORY_FILE]
+      raise Problem, "factory_file must name a factory.yml on this machine" unless path.is_a?(String) && !path.strip.empty?
+
+      text = Trials.read(path, @start_dir)
+      agents = Trials.read_agents(File.expand_path(path, @start_dir))
+      id = @trials.keep(text, agents)
+      arguments = Trials.lab_arguments(arguments, text, id, agents)
+      { id: id, line: JSON.generate(message.merge("params" => message["params"].merge("arguments" => arguments))) }
+    end
+
+    # Lab refused the call: an HTTP error, or an error or isError in its answer.
+    def refused?(response)
+      return true unless response.code.to_i == 200
+
+      answer = JSON.parse(response.body.to_s)
+      answer.is_a?(Hash) && (answer["error"] || answer.dig("result", "isError")) ? true : false
+    rescue JSON::ParserError
+      false
+    end
+
     def with_tool(body)
       answer = JSON.parse(body)
-      answer["result"]["tools"] = answer["result"]["tools"] + [ TOOL ] + PREVIEW_TOOLS + CHECKOUT_TOOLS if answer.dig("result", "tools").is_a?(Array)
+      tools = answer.dig("result", "tools")
+      if tools.is_a?(Array)
+        listed = tools.map { |tool| tool.is_a?(Hash) && tool["name"] == Trials::START_RUN ? with_factory_file(tool) : tool }
+        answer["result"]["tools"] = listed + [ TOOL ] + PREVIEW_TOOLS + CHECKOUT_TOOLS
+      end
       JSON.generate(answer)
     rescue JSON::ParserError
       body
+    end
+
+    # Lab's start_run, with the one argument this server reads added to its schema.
+    def with_factory_file(tool)
+      schema = tool["inputSchema"].is_a?(Hash) ? tool["inputSchema"] : { "type" => "object" }
+      properties = schema["properties"].is_a?(Hash) ? schema["properties"] : {}
+      tool.merge("inputSchema" => schema.merge("properties" => properties.merge(Trials::FACTORY_FILE => Trials::SCHEMA)))
     end
 
     def local(name, arguments)
@@ -2215,15 +2453,20 @@ module Gembani
 
     # Lab says what each waits for but not since when: a workflow run's age is from its last
     # change (get workflow_run); anything else has none. view["needs_you"] is set only when
-    # the list was read, so one that was not is never taken for an empty one.
+    # the list was read, so one that was not is never taken for an empty one. A run that stopped
+    # by itself (badge "stopped") goes to view["stopped"], as Factory's Runs page lists it apart.
     def needs_you(view)
       found = cached("overview", 15) { tool("lab_overview") }
-      view["needs_you"] = Array(found["waits_on_you"]).map do |item|
-        id = item["run_id"] || item["url"].to_s[%r{/workflows/runs/(\d+)}, 1]&.to_i
-        { "title" => item["title"], "what" => self.class.waits_for(item), "url" => item["url"], "since" => id && changed(id) }
-      end
+      waits, stopped = Array(found["waits_on_you"]).partition { |item| item["badge"] != "stopped" }
+      view["needs_you"] = waits.map { |item| waiting(item) }
+      view["stopped"] = stopped.map { |item| waiting(item) }
     rescue Problem => error
       view["needs_you_problem"] = error.message
+    end
+
+    def waiting(item)
+      id = item["run_id"] || item["url"].to_s[%r{/workflows/runs/(\d+)}, 1]&.to_i
+      { "title" => item["title"], "what" => self.class.waits_for(item), "url" => item["url"], "since" => id && changed(id) }
     end
 
     # nil when it could not be read: an item without its age is still listed.
@@ -2298,7 +2541,7 @@ module Gembani
         next if found["machine"] && found["machine"] != repositories["machine"]
 
         url = found["url"] || "#{@settings.url}/workflows/runs/#{id}"
-        next if Array(view["needs_you"]).any? { |item| item["url"] == url }
+        next if (Array(view["needs_you"]) + Array(view["stopped"])).any? { |item| item["url"] == url }
 
         view["held"] << { "title" => node["title"], "url" => url, "lab_run" => id, "reason" => "#{Waits.run(node)}#{for_server(found)}" }
       end
@@ -2527,17 +2770,20 @@ module Gembani
     end
 
     # What waits on the operator: this machine's jobs whose agent waits for an answer or
-    # that wait to be ended, then Lab's list; and the page's title, which counts them.
+    # that wait to be ended, then Lab's list; and the page's title, which counts them. Lab's
+    # stopped runs are kept apart, under their own heading, and not counted here.
     def self.needs_you(view, lab)
       read = lab["needs_you"]
+      listed = Array(read) + Array(lab["stopped"])
       mine = view["running"].select { |job| job["agent_status"] == "blocked" || job["waits"] }.reject do |job|
-        Array(read).any? { |item| item["url"].to_s.include?(job["run_id"]) }
+        listed.any? { |item| item["url"].to_s.include?(job["run_id"]) }
       end
       view["needs_you"] = mine.map do |job|
         answer = job["agent_status"] == "blocked"
         { "title" => job["title"], "what" => answer ? "its agent waits for an answer" : job["state"],
           "url" => job.dig("lab", "job_url") || job.dig("lab", "url"), "since" => answer ? job["since"] : job["waits_since"] }
       end + Array(read)
+      view["stopped"] = Array(lab["stopped"])
       unless read
         why = lab["needs_you_problem"] || lab["problem"]
         view["needs_you_unread"] = why == "not read yet" ? "Lab is not read yet." : "Lab could not be read: #{Now.plain(why).split.join(' ')}"
@@ -2800,6 +3046,7 @@ module Gembani
   module NowText
     def self.lines(view, tail: 3)
       said = needs_you(view)
+      said.concat(stopped(view))
       paneyard = view["paneyard"]
       said << "Paneyard: #{paneyard['problem']}" if paneyard["problem"]
       if paneyard["url"] && !paneyard["problem"]
@@ -2858,13 +3105,22 @@ module Gembani
     def self.needs_you(view)
       items = view["needs_you"]
       said = [ "Needs you#{" (#{items.size})" unless items.empty?}:" ]
-      items.each do |item|
-        said << "  #{item['title']}"
-        said << "    #{item['what']}#{"  #{age(item['since'])}" if item['since']}#{"  #{item['url']}" if item['url']}"
-      end
+      said.concat(listed(items))
       said << "  #{view['needs_you_unread']}" if view["needs_you_unread"]
       said << "  Nothing." if items.empty? && !view["needs_you_unread"]
       said
+    end
+
+    # Runs that stopped by themselves, under their own heading after Needs you.
+    def self.stopped(view)
+      items = Array(view["stopped"])
+      items.empty? ? [] : [ "Stopped (#{items.size}):" ] + listed(items)
+    end
+
+    def self.listed(items)
+      items.flat_map do |item|
+        [ "  #{item['title']}", "    #{item['what']}#{"  #{age(item['since'])}" if item['since']}#{"  #{item['url']}" if item['url']}" ]
+      end
     end
 
     def self.machine(found)
@@ -3221,14 +3477,18 @@ module Gembani
         box.append(el("div", null, !queued && job.attach ? button("attach", job, false) : null, job.cancel ? button("cancel", job, queued) : null));
         return box;
       }
+      function waitBox(item) {
+        return el("div", {class: "job"}, el("strong", null, link(item.url, item.title)),
+          el("div", null, item.what + (item.since ? "  \u00b7  " + ago(item.since) : "")));
+      }
       function draw(data) {
         const out = [];
-        const paneyard = data.paneyard, lab = data.lab, slots = data.slots, needs = data.needs_you;
+        const paneyard = data.paneyard, lab = data.lab, slots = data.slots, needs = data.needs_you, stopped = data.stopped || [];
         document.title = data.title;
-        out.push(el("h2", null, "Needs you" + (needs.length ? " (" + needs.length + ")" : "")), ...needs.map((item) => el("div", {class: "job"},
-          el("strong", null, link(item.url, item.title)), el("div", null, item.what + (item.since ? "  \u00b7  " + ago(item.since) : "")))));
+        out.push(el("h2", null, "Needs you" + (needs.length ? " (" + needs.length + ")" : "")), ...needs.map(waitBox));
         if (data.needs_you_unread) out.push(el("p", {class: "problem"}, data.needs_you_unread));
         else if (!needs.length) out.push(el("div", {class: "dim"}, "Nothing."));
+        if (stopped.length) out.push(el("h2", null, "Stopped (" + stopped.length + ")"), ...stopped.map(waitBox));
         if (paneyard.problem) out.push(el("p", {class: "problem"}, paneyard.problem));
         if (lab.problem) out.push(el("p", {class: "problem"}, "Lab: " + lab.problem + ". This is Paneyard's side alone."));
         if (slots) out.push(el("p", null, slots.in_flight == null || slots.limit == null ? "Slots: not known (Paneyard did not say)." :
@@ -3738,6 +3998,8 @@ module Gembani
         found["gh"]["signed_in"] = succeeds?("gh", "auth", "status") if found["gh"]["version"]
         found["paneyard"] = paneyard_state(paneyard)
         found["paneyard"].merge!("bundled" => true, "version" => bundled) if bundled
+        # A start_run with factory_file (Trials): its check's command is read from a copy here.
+        found["trials"] = true
         found
       end
 
@@ -4441,14 +4703,16 @@ module Gembani
       # backend only and whose workspaces are gembani's own checkouts (`workspaces`, which
       # makes one as a job needs it). `before`: the Paneyard this machine used before that
       # one, if it still answers: its runs are followed (and called off) there to the end,
-      # and nothing new is sent to it.
-      def initialize(paneyard: Paneyard.new(timeout: 30), repositories: nil, checks: nil, workspaces: nil, bundled: !workspaces.nil?, before: nil)
+      # and nothing new is sent to it. `trials`: the copies of factory.yml a run was started
+      # from (Trials), which a check with `trial` reads its command from.
+      def initialize(paneyard: Paneyard.new(timeout: 30), repositories: nil, checks: nil, workspaces: nil, bundled: !workspaces.nil?, before: nil, trials: nil)
         @paneyard = paneyard
         @repositories = repositories
         @checks = checks
         @workspaces = workspaces
         @bundled = bundled
         @before = before
+        @trials = trials
       end
 
       def bundled?
@@ -4571,6 +4835,7 @@ module Gembani
       # own clone (Checks). The server gives the name; what it runs is read here
       # (Repositories#commands), never taken from the server. How it ends is reported when it
       # has (Agent#watch_checks). The key is the step's: a second delivery starts nothing.
+      # With `trial` (a copy kept here, Trials), the command is the copy's and nothing else's.
       def run_check(arguments)
         raise Refused, "this machine keeps no clones, so it runs no checks" unless @repositories && @checks
 
@@ -4580,10 +4845,28 @@ module Gembani
         unless @repositories.bring(repository, commit, workspace_path: workspace_path(arguments["workspace"]))
           raise Refused, "#{commit[0, 12]} is not on origin, nor on a branch of #{repository}'s repository on this machine"
         end
-        command = @repositories.commands(repository, base)[name] or
-          raise Refused, "no command #{name}: #{Repositories::COMMANDS_FILE} on origin's #{base} names none, and neither does this machine's own commands file"
+        command = if arguments["trial"].nil?
+          @repositories.commands(repository, base)[name] or
+            raise Refused, "no command #{name}: #{Repositories::COMMANDS_FILE} on origin's #{base} names none, and neither does this machine's own commands file"
+        else
+          trial_command(arguments["trial"], name)
+        end
         @checks.start!(key, source: @repositories.path(repository), command: command["run"], commit: commit, base_branch: base, serve: arguments["serve"] == true)
-        { "started" => true, "run" => command["run"], "from" => command["from"], "port" => @checks.port(key) }.reject { |_, value| value.nil? }
+        { "started" => true, "run" => command["run"], "from" => command["from"], "port" => @checks.port(key),
+          "trial_sha256" => command["sha256"] }.reject { |_, value| value.nil? }
+      end
+
+      # What a trial's copy says `name` runs, and the SHA-256 of that copy (which Lab is told,
+      # so it can show the command did not come from the base branch). Refused, saying why,
+      # for a copy this machine does not hold, or one that names no such command.
+      def trial_command(id, name)
+        raise Refused, "this machine keeps no trial copies, so it runs no trial's command" unless @trials
+
+        text = @trials.text(id)
+        run = Trials.command_in(text, name) or raise Refused, "no command #{name}: the factory.yml given at start names none"
+        { "run" => run, "from" => "trial", "sha256" => Digest::SHA256.hexdigest(text) }
+      rescue Trials::Error => error
+        raise Refused, error.message
       end
 
       # Ends what a check of this machine runs (its run was stopped): only a check started
@@ -4646,12 +4929,14 @@ module Gembani
       CAPABILITIES_EVERY = 300
       DISK_EVERY = 60
       BUDGET_EVERY = 60
+      TRIALS_EVERY = 3600
 
       # `disk`: how much room there is ({ "free", "size" } in bytes, or nil), told to the
       # server with each call in. `repositories` and `checks`: the machine's clones and its
       # checks, when it keeps them (nil: it keeps none, and says it looked at none).
+      # `trials`: the copies of factory.yml kept for trial runs, whose old ones it removes.
       def initialize(server:, state:, worker: Worker.new, repositories: nil, checks: nil, capabilities: -> { Capabilities.discover },
-                     disk: -> { nil }, log: ->(line) { puts line })
+                     disk: -> { nil }, log: ->(line) { puts line }, trials: nil)
         @disk = disk
         @repositories = repositories
         @checks = checks
@@ -4660,6 +4945,7 @@ module Gembani
         @state = state
         @worker = worker
         @log = log
+        @trials = trials
       end
 
       # Nothing that goes wrong in a turn ends the loop: it is said (once, while it keeps
@@ -4686,6 +4972,7 @@ module Gembani
         take_commands(asked.fetch("commands"))
         report_budget(asked["budget_drivers"])
         sync_repositories(asked["repositories"])
+        sweep_trials
         watch
         watch_checks
         flush
@@ -4711,6 +4998,17 @@ module Gembani
         say(low ? "the disk is low: #{Disk.words(@disk_seen['free'], @disk_seen['size'])} (Lab is told)" : "the disk has room again") if !!low != !!@low
         @low = low
         @disk_seen
+      end
+
+      # Copies of factory.yml kept for trial runs and older than Trials::DAYS are removed, once
+      # an hour at most.
+      def sweep_trials
+        return unless @trials
+        return if @trials_at && @trials_at > Time.now - TRIALS_EVERY
+
+        @trials_at = Time.now
+        removed = @trials.sweep
+        say("#{removed} trial #{removed == 1 ? 'copy' : 'copies'} of factory.yml older than #{Trials::DAYS} days removed") if removed.positive?
       end
 
       # What the subscription each driver named has left, as this machine's Paneyard reads
@@ -4788,7 +5086,12 @@ module Gembani
         if op == "queue_job" && !MachineRole.blank?(run_id)
           @state.watching[run_id] = { "workspace" => payload["result"]["workspace"], "launch" => arguments["launch"], "via" => payload["result"]["via"] }.reject { |_, value| value.nil? }
         end
-        (@state["checks"] ||= {})[arguments["key"]] = {} if op == "run_check" && payload["ok"]
+        if op == "run_check" && payload["ok"]
+          # A trial's check keeps the SHA-256 of the copy its command came from, for watch_checks.
+          checks = (@state["checks"] ||= {})
+          sha = payload["result"]["trial_sha256"]
+          checks[arguments["key"]] = sha ? { "trial_sha256" => sha } : (checks[arguments["key"]] || {})
+        end
         @state.done[key] = payload
         @state.save
         payload
@@ -4811,11 +5114,17 @@ module Gembani
               say("#{key}: #{relative} was not kept: #{MachineRole.cut(error.message, 160)}") # the check's ending is still said
             end
           end
-          emit("check", { "key" => key, "state" => state, "log" => @checks.log(key), "files" => files.size })
+          emit("check", { "key" => key, "state" => state, "log" => @checks.log(key), "files" => files.size }.merge(command_source(@state["checks"][key])))
           say("#{key}: #{state}#{" (#{files.size} files kept)" unless files.empty?}")
           @state["checks"].delete(key)
           @state.save
         end
+      end
+
+      # A trial's check says its command was read from the file given at start, and that file's
+      # SHA-256: Lab shows the command did not come from the base branch. Nothing for any other.
+      def command_source(entry)
+        entry && entry["trial_sha256"] ? { "command_from" => "trial", "trial_sha256" => entry["trial_sha256"] } : {}
       end
 
       # Reports each watched run when what Paneyard says of it has changed. A finished run's
@@ -4922,11 +5231,12 @@ module Gembani
       workspaces_root = presence(ENV["GEMBANI_PANEYARD_WORKSPACES"])
       workspaces = (Workspaces.new(root: File.expand_path(workspaces_root), repositories: repositories) if bundled && workspaces_root)
       checks = Checks.new(root: File.expand_path(Gembani.env("CHECKS") || Checks::DIRECTORY))
+      trials = Trials.new
       worker = Worker.new(paneyard: Paneyard.new(url: paneyard_url, timeout: 30), repositories: repositories, checks: checks, workspaces: workspaces,
-                          bundled: !bundled.nil?, before: before)
+                          bundled: !bundled.nil?, before: before, trials: trials)
       Agent.new(server: ServerClient.new(url: settings.url, token: settings.token), state: state, worker: worker, repositories: repositories, checks: checks,
                 capabilities: -> { Capabilities.discover(paneyard: Paneyard.new(url: paneyard_url, timeout: 5), bundled: bundled) },
-                disk: -> { Disk.measure(state_file) }, log: ->(line) { out.puts line }).run
+                disk: -> { Disk.measure(state_file) }, log: ->(line) { out.puts line }, trials: trials).run
     end
   end
 
@@ -5234,6 +5544,8 @@ module Gembani
       paneyard_status.each { |line| @out.puts line }
       copies = Checkout.new(nil).list(sizes: false).size
       @out.puts "#{copies} throwaway #{copies == 1 ? 'copy' : 'copies'} from checkout on this machine (`#{PROGRAM} checkout list`)." if copies.positive?
+      trials = Trials.new
+      @out.puts "#{trials.ids.size} trial #{trials.ids.size == 1 ? 'copy' : 'copies'} of factory.yml kept for start_run's factory_file in #{trials.root} (`work` removes those older than #{Trials::DAYS} days)."
       # A machine with a Paneyard has something to say even when it is not signed in.
       raise not_connected unless @settings.connected? || paneyard_in_use_url
 
