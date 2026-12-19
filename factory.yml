@@ -9,9 +9,5 @@ commands:
 # These are the workflows Factory runs this project's work through, each naming commands from `commands:` above.
 workflows:
   default:
-    make: build
-    fix: build
-    max_fixes: 3
-    push: true
     then:
     - test
