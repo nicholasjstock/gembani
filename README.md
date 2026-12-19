@@ -165,7 +165,7 @@ repository) is updated with `git pull` instead.
 | `gembani version` | Print the version |
 
 The tools `gembani mcp` answers on your machine are `source`, `preview`, `preview_list`, `preview_stop`, `preview_log`, `checkout`,
-`checkout_list` and `checkout_remove`.
+`checkout_list` and `checkout_remove`. Lab's `start_run` takes one more argument here, `factory_file`: a `factory.yml` on this machine, as it is on disk, to try the run's workflow and commands from without committing it (a copy is kept under `~/.local/share/gembani/trials` and removed by `work` after 14 days).
 
 The source copies are under `~/.local/share/gembani/source`, at each project's base branch. A copy you have
 changed is left as it is.

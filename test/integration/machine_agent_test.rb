@@ -273,7 +273,8 @@ class MachineAgentTest < ClientTest
 
   test "capabilities say each tool, whether gh is signed in, whether Paneyard answers, and gembani's own Paneyard" do
     found = Role::Capabilities.discover(paneyard: paneyard_client, bundled: "c7c99b9af6a5844f2a7f13f971d3ce835cbca39b")
-    assert_equal %w[git gh claude codex paneyard], found.keys
+    assert_equal %w[git gh claude codex paneyard trials], found.keys
+    assert_equal true, found["trials"], "it takes a start_run's factory_file: its checks read a trial's command from a copy here"
     assert_match(/\Agit version/, found["git"]["version"])
     assert_equal({ "answers" => true, "default_backend" => "process", "herdr" => false, "bundled" => true, "version" => "c7c99b9af6a5844f2a7f13f971d3ce835cbca39b" }, found["paneyard"])
     away = Role::Capabilities.paneyard_state(Role::Paneyard.new(url: "http://127.0.0.1:#{free_port}", timeout: 1))

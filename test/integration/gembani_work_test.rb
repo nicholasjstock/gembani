@@ -61,7 +61,7 @@ class GembaniWorkTest < ClientTest
     File.write(File.join(@paneyard_state, "storage", "agent_pid"), "#{agent}\n")
 
     # Lab is named and ignored, once; nothing of it is run or read.
-    assert_equal 1, first[:said].scan("GEMBANI_LAB is set (#{@lab}): it is ignored. gembani 2.8 runs its own machine agent and needs no checkout of Lab").size, first[:said]
+    assert_equal 1, first[:said].scan("GEMBANI_LAB is set (#{@lab}): it is ignored. gembani #{Gembani::VERSION} runs its own machine agent and needs no checkout of Lab").size, first[:said]
     assert_match(/#{Regexp.escape(RbConfig.ruby)} #{Regexp.escape(File.realpath(@client))} machine/, command_of(agent)) if command_of(agent)
     assert_equal File.read(File.join(@factory_state, "work.lock")).strip, first[:thread].pid.to_s, "the lock says who holds it now"
 
