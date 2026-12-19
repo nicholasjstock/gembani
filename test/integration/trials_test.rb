@@ -88,6 +88,101 @@ class TrialsTest < ClientTest
     assert_equal 1, Gembani::Trials.new.ids.size
   end
 
+  AGENT_TEXTS = { "builder" => "Build the change.\n", "reviewer" => "Review it: read the diff, say what is wrong.\n" }.freeze
+
+  test "the agent files beside a factory.yml are sent in workflow_from and kept in its copy, uncommitted" do
+    File.write(File.join(@work, "factory.yml"), FACTORY_YAML)
+    write_agents(@work, AGENT_TEXTS)
+    mcp([ call("start_run", "project" => "sim", "workflow" => "default", "factory_file" => "factory.yml") ])
+
+    source = only(calls).dig("params", "arguments", "workflow_from")
+    assert_equal AGENT_TEXTS, source["agents"], "each agent's name and whole text, beside the factory.yml's text"
+    assert_equal FACTORY_YAML, source["text"]
+    assert_equal AGENT_TEXTS, Gembani::Trials.new.agents(source["machine_trial"]), "the copy keeps them"
+    assert_equal 0o600, File.stat(File.join(@trials, source["machine_trial"], "agents", "builder.md")).mode & 0o777
+    assert_equal 0o700, File.stat(File.join(@trials, source["machine_trial"], "agents")).mode & 0o777
+  end
+
+  test "committed agent files are sent and kept just as uncommitted ones are, and a committed file with local edits is sent as it is on disk" do
+    File.write(File.join(@work, "factory.yml"), FACTORY_YAML)
+    write_agents(@work, AGENT_TEXTS)
+    git("init", "-q")
+    git("add", "-A")
+    git("commit", "-q", "-m", "agents")
+    File.write(File.join(@work, "factory", "agents", "builder.md"), "Edited, not committed.\n")
+
+    mcp([ call("start_run", "project" => "sim", "workflow" => "default", "factory_file" => "factory.yml") ])
+
+    expected = AGENT_TEXTS.merge("builder" => "Edited, not committed.\n")
+    assert_equal expected, only(calls).dig("params", "arguments", "workflow_from", "agents")
+    assert_equal expected, Gembani::Trials.new.agents(Gembani::Trials.new.ids.first)
+  end
+
+  test "factory/agents/README.md is a note and is left out; so is a folder or another file there" do
+    File.write(File.join(@work, "factory.yml"), FACTORY_YAML)
+    write_agents(@work, AGENT_TEXTS.merge("README" => "Notes, not an agent.\n"))
+    Dir.mkdir(File.join(@work, "factory", "agents", "old.md"))
+    File.write(File.join(@work, "factory", "agents", "notes.txt"), "not an agent\n")
+
+    mcp([ call("start_run", "project" => "sim", "workflow" => "default", "factory_file" => "factory.yml") ])
+
+    assert_equal AGENT_TEXTS, only(calls).dig("params", "arguments", "workflow_from", "agents")
+  end
+
+  test "without agent files beside it, nothing is sent for agents and the copy has none; so with only a README.md" do
+    File.write(File.join(@work, "factory.yml"), FACTORY_YAML)
+    mcp([ call("start_run", "project" => "sim", "workflow" => "default", "factory_file" => "factory.yml") ])
+    assert_equal %w[text machine_trial], only(calls).dig("params", "arguments", "workflow_from").keys
+    assert_equal({}, Gembani::Trials.new.agents(Gembani::Trials.new.ids.first))
+
+    write_agents(@work, "README" => "Notes.\n")
+    mcp([ call("start_run", "project" => "sim", "workflow" => "default", "factory_file" => "factory.yml") ])
+    assert_equal %w[text machine_trial], calls.last.dig("params", "arguments", "workflow_from").keys
+  end
+
+  test "a refusal by Lab removes the agent files with the copy, and a run Lab accepts keeps them" do
+    File.write(File.join(@work, "factory.yml"), FACTORY_YAML)
+    write_agents(@work, AGENT_TEXTS)
+    refused = only(mcp([ call("start_run", "workflow" => "refuse", "factory_file" => "factory.yml") ]))
+    assert_equal true, refused.dig("result", "isError")
+    assert_equal [], Gembani::Trials.new.ids, "the copy, agents and all, is removed"
+    assert_equal [], Dir.glob(File.join(@trials, "**", "*.md")), "no agent file left behind"
+
+    mcp([ call("start_run", "workflow" => "default", "factory_file" => "factory.yml") ])
+    id = Gembani::Trials.new.ids.first
+    assert_equal AGENT_TEXTS, Gembani::Trials.new.agents(id)
+  end
+
+  test "agent files over the limits or not text are refused plainly; nothing is sent or kept" do
+    File.write(File.join(@work, "factory.yml"), FACTORY_YAML)
+    {
+      "more than 100 files" => [ -> { write_agents(@work, (1..101).to_h { |n| [ "agent#{n}", "x\n" ] }) }, /holds more than 100 agent files/ ],
+      "over 1,000,000 bytes in all" => [ -> { write_agents(@work, "a" => "x" * 600_000, "b" => "y" * 500_000) }, /over 1000000 bytes in all/ ],
+      "not UTF-8 text" => [ -> { write_agents(@work, "a" => "\xff\xfe bytes\n".b) }, /factory\/agents\/a\.md is not UTF-8 text/ ],
+      "text with a NUL byte" => [ -> { write_agents(@work, "a" => "one\0two\n") }, /factory\/agents\/a\.md is not UTF-8 text/ ]
+    }.each do |why, (make, said)|
+      FileUtils.rm_rf(File.join(@work, "factory"))
+      make.call
+      out = mcp([ call("start_run", "project" => "sim", "factory_file" => "factory.yml") ])
+      assert_match said, only(out).dig("error", "message"), why
+      assert_equal [], calls, "#{why}: nothing was sent to Lab"
+      assert_equal [], Gembani::Trials.new.ids, "#{why}: no copy kept"
+    end
+  end
+
+  test "a symlink under factory/agents that leaves the directory is not followed, and one that stays in it is" do
+    File.write(File.join(@work, "factory.yml"), FACTORY_YAML)
+    write_agents(@work, "builder" => AGENT_TEXTS["builder"])
+    secret = File.join(@sandbox, "outside.md")
+    File.write(secret, "not an agent of this project\n")
+    File.symlink(secret, File.join(@work, "factory", "agents", "leaked.md"))
+    File.symlink(File.join(@work, "factory", "agents", "builder.md"), File.join(@work, "factory", "agents", "alias.md"))
+
+    mcp([ call("start_run", "project" => "sim", "factory_file" => "factory.yml") ])
+
+    assert_equal({ "alias" => AGENT_TEXTS["builder"], "builder" => AGENT_TEXTS["builder"] }, only(calls).dig("params", "arguments", "workflow_from", "agents"))
+  end
+
   test "the listed start_run tool has one more property, factory_file; Lab's other tools are listed as Lab has them" do
     tools = only(mcp([ { jsonrpc: "2.0", id: 1, method: "tools/list" } ])).dig("result", "tools")
     start_run = tools.find { |tool| tool["name"] == "start_run" }
@@ -154,6 +249,19 @@ class TrialsTest < ClientTest
     out, err, status = Open3.capture3(environment, RbConfig.ruby, PROGRAM, "mcp", stdin_data: messages.map { |message| JSON.generate(message) }.join("\n") + "\n", chdir: chdir)
     assert status.success?, err
     out.lines.map { |line| JSON.parse(line) }
+  end
+
+  # The agent files beside a factory.yml under `dir`: factory/agents/<name>.md for each name => text.
+  def write_agents(dir, texts)
+    directory = File.join(dir, "factory", "agents")
+    FileUtils.mkdir_p(directory)
+    texts.each { |name, text| File.binwrite(File.join(directory, "#{name}.md"), text) }
+  end
+
+  # A git command in the work folder, with an identity of its own.
+  def git(*args)
+    out, err, status = Open3.capture3("git", "-C", @work, "-c", "user.name=test", "-c", "user.email=test@example.test", *args)
+    assert status.success?, "git #{args.join(' ')}: #{out}#{err}"
   end
 
   def make_old(store, id)

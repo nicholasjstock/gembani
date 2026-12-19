@@ -1199,12 +1199,24 @@ module Gembani
     LAB_TEXT = "text"
     LAB_ID = "machine_trial"
     SCHEMA = { "type" => "string", "description" => "a factory.yml on this machine, as it is on disk, to try this run's workflow and commands from without committing it" }.freeze
+    # The agent prompts beside it (factory/agents/<name>.md, Lab's FactoryWorkflows::AGENTS_DIR), sent
+    # inside the same workflow_from as `agents: { "<name>": "<text>" }`, only when there are some.
+    LAB_AGENTS = "agents"
 
     DIRECTORY = "~/.local/share/gembani/trials"
     FILE = "factory.yml"
     # A factory.yml longer than this is refused; so is one that is not a YAML map.
     BYTES = 200_000
     DAYS = 14
+    # Where the agent files are, beside the factory.yml (Lab's FactoryWorkflows::AGENTS_DIR), and the
+    # copy's own folder for them. factory/agents/README.md is a note, not an agent: left out.
+    AGENTS_DIR = "factory/agents"
+    AGENTS_COPY = "agents"
+    AGENTS_NOTE = "README.md"
+    AGENT_SUFFIX = ".md"
+    # Lab's RunFiles limits, held here too: at most this many agent files, and this many bytes in all.
+    AGENT_FILES = 100
+    AGENT_BYTES = 1_000_000
     # What an id may look like; the ids kept are only the ones listed (ids), never a path as given.
     ID = /\A[a-z0-9]{1,64}\z/.freeze
 
@@ -1215,9 +1227,49 @@ module Gembani
     end
 
     # The arguments Lab is sent for a start_run that names a file here: the caller's, unchanged,
-    # with factory_file replaced by the trial source (the file's whole text, and the id of its copy).
-    def self.lab_arguments(arguments, text, id)
-      arguments.reject { |name, _| name == FACTORY_FILE }.merge(LAB_SOURCE => { LAB_TEXT => text, LAB_ID => id })
+    # with factory_file replaced by the trial source (the file's whole text, the id of its copy, and
+    # the agent texts when there are any).
+    def self.lab_arguments(arguments, text, id, agents = {})
+      source = { LAB_TEXT => text, LAB_ID => id }
+      source[LAB_AGENTS] = agents unless agents.empty?
+      arguments.reject { |name, _| name == FACTORY_FILE }.merge(LAB_SOURCE => source)
+    end
+
+    # The agent files beside the factory.yml at `file` (an absolute path): every regular file
+    # factory/agents/<name>.md of that directory, except README.md, read whole, as on disk. Returned
+    # as { "<name>" => "<text>" }, sorted by name; {} when there is no such directory or no file.
+    # Refused, saying so, when a file is not text, or the set is over AGENT_FILES files or AGENT_BYTES
+    # bytes in all. A symlink whose target lies outside that directory is not followed: it is skipped.
+    def self.read_agents(file)
+      directory = File.join(File.dirname(file), AGENTS_DIR)
+      return {} unless File.directory?(directory)
+
+      inside = File.realpath(directory)
+      names = Dir.children(directory).sort.select do |entry|
+        next false unless entry.end_with?(AGENT_SUFFIX) && entry != AGENTS_NOTE
+
+        path = File.join(directory, entry)
+        next false unless File.file?(path)
+        next true unless File.symlink?(path)
+
+        target = File.realpath(path) rescue nil
+        target && target.start_with?("#{inside}/")
+      end
+      raise Problem, "#{AGENTS_DIR} holds more than #{AGENT_FILES} agent files: not a set this machine will keep" if names.size > AGENT_FILES
+
+      total = 0
+      names.to_h do |entry|
+        path = File.join(directory, entry)
+        size = File.size(path)
+        raise Problem, "#{AGENTS_DIR} is over #{AGENT_BYTES} bytes in all: not a set this machine will keep" if (total += size) > AGENT_BYTES
+
+        text = File.binread(path).force_encoding(Encoding::UTF_8)
+        raise Problem, "#{AGENTS_DIR}/#{entry} is not UTF-8 text" unless text.valid_encoding? && !text.include?("\0")
+
+        [ entry.delete_suffix(AGENT_SUFFIX), text ]
+      end
+    rescue SystemCallError => error
+      raise Problem, "#{AGENTS_DIR} could not be read: #{error.message}"
     end
 
     # The text of the file a person named (relative to `from`), checked: a regular file, at most
@@ -1258,17 +1310,36 @@ module Gembani
       nil
     end
 
-    # Keeps `text` as a new copy, readable by its person alone; its id (32 lowercase hex digits).
-    def keep(text)
+    # Keeps `text` (and the agent texts, { name => text }, under agents/) as a new copy, readable by
+    # its person alone; its id (32 lowercase hex digits).
+    def keep(text, agents = {})
       FileUtils.mkdir_p(@root)
       File.chmod(0o700, @root)
       id = SecureRandom.hex(16)
       directory = File.join(@root, id)
       Dir.mkdir(directory, 0o700)
       File.open(File.join(directory, FILE), File::WRONLY | File::CREAT | File::EXCL | File::BINARY, 0o600) { |out| out.write(text) }
+      unless agents.empty?
+        Dir.mkdir(File.join(directory, AGENTS_COPY), 0o700)
+        agents.each do |name, body|
+          File.open(File.join(directory, AGENTS_COPY, "#{name}#{AGENT_SUFFIX}"), File::WRONLY | File::CREAT | File::EXCL | File::BINARY, 0o600) { |out| out.write(body) }
+        end
+      end
       id
     rescue SystemCallError => error
       raise Problem, "the copy of factory_file could not be kept under #{@root}: #{error.message}"
+    end
+
+    # The agent texts kept with a copy, { name => text }, sorted by name; {} when it has none.
+    def agents(id)
+      raise Error, "this machine holds no copy #{id}: such a run runs on the machine it was started from" unless ids.include?(id)
+
+      directory = File.join(@root, id, AGENTS_COPY)
+      return {} unless File.directory?(directory)
+
+      Dir.children(directory).sort.to_h do |entry|
+        [ entry.delete_suffix(AGENT_SUFFIX), File.binread(File.join(directory, entry)).force_encoding(Encoding::UTF_8) ]
+      end
     end
 
     # The ids of the copies held here, by this store's own listing.
@@ -1442,9 +1513,10 @@ module Gembani
       refuse(id, error.message)
     end
 
-    # start_run with factory_file: the file is read and kept (Trials), and what Lab is sent is
-    # the message with the file replaced by its text and the copy's id. nil for any other message
-    # (passed on exactly as it was). Problem, before anything is sent, when the file is refused.
+    # start_run with factory_file: the file is read and kept (Trials), with the agent files beside
+    # it, and what Lab is sent is the message with the file replaced by its text, the copy's id and
+    # the agent texts. nil for any other message (passed on exactly as it was). Problem, before
+    # anything is sent or kept, when the file or an agent file is refused.
     def trial_for(message)
       return nil unless message["method"] == "tools/call" && message.dig("params", "name") == Trials::START_RUN
 
@@ -1455,8 +1527,9 @@ module Gembani
       raise Problem, "factory_file must name a factory.yml on this machine" unless path.is_a?(String) && !path.strip.empty?
 
       text = Trials.read(path, @start_dir)
-      id = @trials.keep(text)
-      arguments = Trials.lab_arguments(arguments, text, id)
+      agents = Trials.read_agents(File.expand_path(path, @start_dir))
+      id = @trials.keep(text, agents)
+      arguments = Trials.lab_arguments(arguments, text, id, agents)
       { id: id, line: JSON.generate(message.merge("params" => message["params"].merge("arguments" => arguments))) }
     end
 

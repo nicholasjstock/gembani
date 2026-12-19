@@ -165,7 +165,7 @@ repository) is updated with `git pull` instead.
 | `gembani version` | Print the version |
 
 The tools `gembani mcp` answers on your machine are `source`, `preview`, `preview_list`, `preview_stop`, `preview_log`, `checkout`,
-`checkout_list` and `checkout_remove`. Lab's `start_run` takes one more argument here, `factory_file`: a `factory.yml` on this machine, as it is on disk, to try the run's workflow and commands from without committing it (a copy is kept under `~/.local/share/gembani/trials` and removed by `work` after 14 days).
+`checkout_list` and `checkout_remove`. Lab's `start_run` takes one more argument here, `factory_file`: a `factory.yml` on this machine, as it is on disk, to try the run's workflow and commands from without committing it (a copy is kept under `~/.local/share/gembani/trials` and removed by `work` after 14 days). The agent files beside it, every `factory/agents/<name>.md` in its directory except `README.md`, are read and kept with it the same way, committed or not, and sent to Lab as `workflow_from.agents: { "<name>": "<text>" }` beside the factory.yml's `text` (none sent when there are none). A file that is not UTF-8 text, or more than 100 agent files or 1,000,000 bytes in all, is refused and nothing is sent; a symlink that leaves `factory/agents` is not followed.
 
 The source copies are under `~/.local/share/gembani/source`, at each project's base branch. A copy you have
 changed is left as it is.
