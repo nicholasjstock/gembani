@@ -98,7 +98,7 @@ Or run it from a clone of this repository (`bin/gembani setup https://<factory>`
 ## Try it on a fresh machine
 
 `sandbox/` is a fresh Ubuntu 24.04 machine in Docker (Ruby, git, curl, CA certificates, timezone data, tar and
-the Claude CLI; no `gh`), pinned so it builds the same each time, to see what a new person sees:
+the Claude CLI and `gh`), pinned so it builds the same each time, to see what a new person sees:
 
 ```sh
 sandbox/sandbox build      # WITH_CLAUDE=0 sandbox/sandbox build leaves the Claude CLI out
@@ -118,15 +118,28 @@ Inside, install and set up as above, with `$GEMBANI_URL` (default https://factor
 script/record-setup            # --factory URL, --out DIR (default ./recording), --dry-run
 ```
 
-This writes `recording/gembani-setup.mp4` and `.gif`: a new machine installs gembani, runs `gembani setup` and
-`gembani status`. It needs only Docker (on a Mac, `brew install colima docker && colima start`); vhs runs in its
-own image. When it prints **WAITING FOR YOUR APPROVAL**, open the address it gives and approve the code within 10
-minutes. The wait is left out of the video. It exits non-zero unless the machine ended up signed in, and then signs
-it out and removes it itself.
+This writes `recording/gembani-setup.mp4` and `.gif`: a new person's first minutes on a fresh machine, signed in
+for real, in this order: install gembani; `gh auth login --web` and `gh auth setup-git` (GitHub); Claude's own
+sign-in (`claude auth login`); `gembani setup --no-browser`, which now clones the private projects;
+`gembani status`; and one short `claude -p` asking what Factory projects Claude sees through the gembani MCP. It
+needs only Docker (on a Mac, `brew install colima docker && colima start`); vhs runs in its own image.
 
-The machine has no Claude CLI (`WITH_CLAUDE=1` adds it) and no GitHub access, so setup says which private projects
-it could not clone, and the video shows that. It also shows your project names and, in `status`, the load, memory
-and disk of the computer Docker runs on: watch it before you publish it. `--dry-run` stops once the code is shown.
+Three approvals wait for you, each up to 10 minutes, each left out of the video (it is hidden while you wait). The
+script prints **WAITING FOR YOUR APPROVAL** with what to do:
+
+- **GitHub**: open https://github.com/login/device and enter the code shown. Leaves a GitHub CLI token on the machine.
+- **Claude**: open the address shown, sign in, and paste the code the page gives into the script's terminal. It is
+  not echoed, and reaches the machine without going on camera or into any log. Leaves a Claude login on the machine.
+- **Factory**: open the address shown and approve the code. Leaves a registered machine (`fresh-machine`).
+
+`WITH_CLAUDE=0` records without Claude (no CLI, no second approval, no final `claude -p`). The script exits
+non-zero unless the machine ended signed in to Factory and GitHub (`gh auth status`) and Claude. Whatever happens it
+then runs `gembani logout`, `gh auth logout` and `claude auth logout` on the machine and removes it. GitHub's and
+Claude's tokens are only removed from that throwaway machine: to have them gone at once, revoke GitHub under
+Settings > Applications > Authorized OAuth Apps > GitHub CLI, and Claude in its account settings.
+
+The video shows your project names and, in `status`, the load, memory and disk of the computer Docker runs on:
+watch it before you publish it. `--dry-run` stops once GitHub's code is shown, with nothing to approve.
 
 ## Update
 

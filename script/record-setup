@@ -7,8 +7,9 @@ usage() {
 usage: script/record-setup [--factory URL] [--out DIR] [--dry-run]
   --factory URL  the Factory server (default https://factory.gembani.com)
   --out DIR      where the video goes (default ./recording)
-  --dry-run      stop once the sign-in code is shown: nothing to approve
-WITH_CLAUDE=1 records on a machine that already has the Claude CLI.
+  --dry-run      stop once the first code (GitHub's) is shown: nothing to approve
+Three sign-ins wait for you: GitHub and Factory (approve a code in your browser) and Claude (paste back the code
+its page gives). WITH_CLAUDE=0 records without Claude (the machine has no Claude CLI).
 USAGE
 }
 
@@ -37,9 +38,12 @@ image=gembani-record-machine
 recorder_image=gembani-record-vhs
 machine=gembani-record-$$
 recorder=gembani-recorder-$$
+claude=${WITH_CLAUDE:-1}
 tmp=$(mktemp -d)
 started=
 runner=
+reader=
+tty_state=
 
 cleanup() {
   trap - EXIT INT TERM
@@ -50,9 +54,22 @@ cleanup() {
       docker exec "$machine" gembani logout ||
         echo "It could not sign out: revoke the machine fresh-machine on $url's Machines page." >&2
     fi
+    echo "Signing GitHub out of the throwaway machine (gh auth logout)..."
+    docker exec "$machine" gh auth logout --hostname github.com >/dev/null 2>&1 ||
+      echo "GitHub: nothing to sign out, or it could not (revoke it as below)." >&2
+    if [ "$claude" != 0 ]; then
+      echo "Signing Claude out of the throwaway machine (claude auth logout)..."
+      docker exec "$machine" claude auth logout >/dev/null 2>&1 ||
+        echo "Claude: nothing to sign out, or it could not (revoke it as below)." >&2
+    fi
     docker rm -f "$machine" >/dev/null 2>&1 || true
     echo "The throwaway machine is removed."
+    echo "GitHub's and Claude's tokens are only removed from the throwaway machine. To have them gone at once:"
+    echo "  GitHub: Settings > Applications > Authorized OAuth Apps > GitHub CLI > Revoke"
+    echo "  Claude: your account settings on claude.ai"
   fi
+  [ -z "$reader" ] || kill "$reader" 2>/dev/null || true
+  [ -z "$tty_state" ] || stty "$tty_state" </dev/tty 2>/dev/null || true
   rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -60,10 +77,15 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 echo "Building the fresh machine and the recorder..."
-docker build -q --build-arg "WITH_CLAUDE=${WITH_CLAUDE:-0}" -t "$image" "$sandbox" >/dev/null
+docker build -q --build-arg "WITH_CLAUDE=$claude" -t "$image" "$sandbox" >/dev/null
 docker build -q -t "$recorder_image" - < "$sandbox/recorder.Dockerfile" >/dev/null
 
-sed -e "s|@FACTORY@|$url|g" -e "s|@MACHINE@|$machine|g" -e "s|@WAIT@|10m|g" "$sandbox/setup.tape" > "$tmp/setup.tape"
+# The script gives up on each approval after 10 minutes; the tape waits a minute longer, so the script speaks first.
+sed -e "s|@FACTORY@|$url|g" -e "s|@MACHINE@|$machine|g" -e "s|@WAIT@|11m|g" "$sandbox/setup.tape" > "$tmp/setup.tape"
+if [ "$claude" = 0 ]; then
+  sed '/^# claude:/,/^# end claude/d' "$tmp/setup.tape" > "$tmp/plain.tape"
+  mv "$tmp/plain.tape" "$tmp/setup.tape"
+fi
 if [ -n "$dry" ]; then
   sed '/^# approval:/,$d' "$tmp/setup.tape" > "$tmp/dry.tape"
   mv "$tmp/dry.tape" "$tmp/setup.tape"
@@ -84,23 +106,77 @@ session() {
   docker exec "$machine" cat /tmp/session.log 2>/dev/null | tr -d '\r' || true
 }
 
+wait_secs=600
+gh_code=
+claude_url=
+claude_done=
 code=
+timed_out=
+mark=0
+expire() { # what ran out: stop the recording with a plain message
+  echo "Nobody finished the $1 sign-in within 10 minutes: stopping. Run the script again when you are ready." >&2
+  docker kill "$recorder" >/dev/null 2>&1 || true
+  timed_out=1
+}
 while kill -0 "$runner" 2>/dev/null; do
   said=$(session)
-  if [ -z "$code" ]; then
-    code=$(printf '%s\n' "$said" | sed -n 's/.*approve the code \([^ ]*\) (for .*/\1/p' | head -n 1)
-    if [ -n "$code" ]; then
-      page=$(printf '%s\n' "$said" | sed -n '/To sign this machine in, open/,/approve the code/s/^ *\(http[^ ]*\).*/\1/p' | head -n 1)
+  now=$(date +%s)
+  # 1. GitHub: a one-time code to approve at github.com/login/device.
+  if [ -z "$gh_code" ]; then
+    gh_code=$(printf '%s\n' "$said" | sed -n 's/.*one-time code: \([A-Z0-9-]*\).*/\1/p' | head -n 1)
+    if [ -n "$gh_code" ]; then
+      mark=$now
       if [ -n "$dry" ]; then
-        echo "The code is shown ($code): the dry run stops here."
+        echo "The code is shown ($gh_code): the dry run stops here."
       else
-        printf '\n>>> WAITING FOR YOUR APPROVAL (up to 10 minutes)\n>>> Open %s\n>>> sign in with GitHub and approve the code %s\n\n' "$page" "$code"
+        printf '\n>>> WAITING FOR YOUR APPROVAL: GitHub (up to 10 minutes)\n>>> Open https://github.com/login/device\n>>> and enter the code %s\n\n' "$gh_code"
       fi
     fi
+  elif [ -z "$dry" ]; then
+    case $said in
+      *"Logged in as"*) ;;
+      *) [ $((now - mark)) -le $wait_secs ] || { expire GitHub; break; } ;;
+    esac
+    # 2. Claude: a page to open, and the code it gives pasted back here.
+    if [ "$claude" != 0 ] && [ -z "$claude_url" ]; then
+      claude_url=$(docker exec "$machine" cat /tmp/claude-login.url 2>/dev/null | tr -d '\r' | head -n 1 || true)
+      if [ -n "$claude_url" ]; then
+        mark=$now
+        printf '\n>>> WAITING FOR YOUR APPROVAL: Claude (up to 10 minutes)\n>>> Open %s\n>>> sign in, then paste the code the page gives you here and press Enter (it is not shown as you type):\n' "$claude_url"
+        tty_state=$(stty -g </dev/tty 2>/dev/null || true)
+        [ -z "$tty_state" ] || stty -echo </dev/tty 2>/dev/null || true
+        # Straight into the machine's login: never in a file here, an argument, the session log or the video.
+        ( IFS= read -r pasted </dev/tty &&
+          printf '%s\n' "$pasted" | docker exec -i "$machine" sh -c 'umask 077; cat > /tmp/claude-login.code' ) &
+        reader=$!
+      fi
+    elif [ -n "$claude_url" ] && [ -z "$claude_done" ]; then
+      case $said in
+        *"Claude is signed in"*|*"Claude sign-in failed"*)
+          claude_done=1
+          [ -z "$reader" ] || kill "$reader" 2>/dev/null || true
+          reader=
+          [ -z "$tty_state" ] || { stty "$tty_state" </dev/tty 2>/dev/null || true; tty_state=; }
+          echo ;;
+        *) [ $((now - mark)) -le $wait_secs ] || { expire Claude; break; } ;;
+      esac
+    fi
+    # 3. Factory: a code to approve on its own page.
+    if [ -z "$code" ]; then
+      code=$(printf '%s\n' "$said" | sed -n 's/.*approve the code \([^ ]*\) (for .*/\1/p' | head -n 1)
+      if [ -n "$code" ]; then
+        mark=$now
+        page=$(printf '%s\n' "$said" | sed -n '/To sign this machine in, open/,/approve the code/s/^ *\(http[^ ]*\).*/\1/p' | head -n 1)
+        printf '\n>>> WAITING FOR YOUR APPROVAL: Factory (up to 10 minutes)\n>>> Open %s\n>>> sign in with GitHub and approve the code %s\n\n' "$page" "$code"
+      fi
+    else
+      case $said in
+        *"use Factory from Claude now"*|*"Setup is not finished"*) ;;
+        *"Nobody approved the code in time"*) docker kill "$recorder" >/dev/null 2>&1 || true; break ;;
+        *) [ $((now - mark)) -le $wait_secs ] || { expire Factory; break; } ;;
+      esac
+    fi
   fi
-  case $said in
-    *"Nobody approved the code in time"*) docker kill "$recorder" >/dev/null 2>&1 || true; break ;;
-  esac
   sleep 2
 done
 
@@ -116,12 +192,17 @@ fail() {
   exit 1
 }
 
+[ -z "$timed_out" ] || exit 1
 [ "$status" = 0 ] || fail "The recording did not finish (vhs exited $status)."
-[ -n "$code" ] || fail "No sign-in code was shown."
+[ -n "$gh_code" ] || fail "No GitHub code was shown."
 name=gembani-setup
 if [ -n "$dry" ]; then
   name=gembani-setup-dry-run
 else
+  docker exec "$machine" gh auth status >/dev/null 2>&1 || fail "Setup did not finish: the machine is not signed in to GitHub (gh auth status)."
+  if [ "$claude" != 0 ]; then
+    docker exec "$machine" claude auth status >/dev/null 2>&1 || fail "Setup did not finish: Claude is not signed in on the machine."
+  fi
   now=$(docker exec "$machine" gembani status 2>&1) || fail "Setup did not finish: gembani status failed: $now"
   case $now in
     *"This machine can: use Factory from Claude"*) ;;
@@ -133,5 +214,5 @@ docker cp "$recorder:/vhs/out.mp4" "$out/$name.mp4"
 docker cp "$recorder:/vhs/out.gif" "$out/$name.gif"
 echo "Wrote $out/$name.mp4 and $out/$name.gif"
 case $(session) in
-  *"Setup is not finished"*) echo "Note: signed in, but setup said some projects were not cloned (the fresh machine has no GitHub access); the video shows it." ;;
+  *"Setup is not finished"*) echo "Note: signed in, but setup said some projects were not cloned ; the video shows which." ;;
 esac

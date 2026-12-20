@@ -7,12 +7,13 @@ ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 TZ=Etc/UTC
 RUN sed -i -E "s#http://[a-z.]+/(ubuntu|ubuntu-ports)/?\$#https://snapshot.ubuntu.com/ubuntu/$SNAPSHOT/#" /etc/apt/sources.list.d/ubuntu.sources \
     && apt-get -o Acquire::https::Verify-Peer=false update \
     && apt-get -o Acquire::https::Verify-Peer=false install -y --no-install-recommends \
-      ruby=1:3.2~ubuntu1 git=1:2.43.0-1ubuntu7.5 curl=8.5.0-2ubuntu10.16 \
+      ruby=1:3.2~ubuntu1 git=1:2.43.0-1ubuntu7.5 curl=8.5.0-2ubuntu10.16 gh=2.45.0-1ubuntu0.3 \
       ca-certificates=20261130ubuntu0.24.04.1 tzdata=2026f-0ubuntu0.24.04.1 \
       tar xz-utils sudo less vim-tiny procps \
     && rm -rf /var/lib/apt/lists/*
 RUN userdel -r ubuntu 2>/dev/null || true; \
     useradd -m -s /bin/bash tester && echo 'tester ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/tester
+COPY --chmod=755 claude-login /usr/local/bin/claude-login
 USER tester
 WORKDIR /home/tester
 ARG WITH_CLAUDE=1
