@@ -42,6 +42,8 @@ class FactoryPreviewTest < ClientTest
     @base = commit("main", "factory.yml" => FACTORY_YML.to_yaml, "serve.rb" => STUB, "version.txt" => "base")
     @projects = [ { name: "sim", origin: @origin, base_branch: "main", branches: [] } ]
     @reported = []
+    @runs = {} # what `get workflow_run` answers, by id; one not here is not this person's to see
+    @pushes = {} # the push endpoint's answer, by result id
     @server = FakeServer.new { |*request| answer(*request) }
     @file = File.join(@sandbox, "machine.env")
     @previews = File.join(@sandbox, "previews")
@@ -156,7 +158,124 @@ class FactoryPreviewTest < ClientTest
     assert_equal 1, @seen_mcp.to_i, "only tools/list went to the server"
   end
 
+  test "a run is served at its latest complete result (else its latest result), a result by id at its own commit, both from the base branch's services" do
+    made = commit("lab/pr-a", "version.txt" => "as made")
+    fixed = commit("lab/pr-a", "version.txt" => "fixed")
+    commit("lab/pr-a", "version.txt" => "later work, in no result")
+    run_has(310, result(511, "make", made), result(512, "complete", fixed))
+    run_has(311, result(520, "make", made, "2026-12-16T10:00:00Z"), result(521, "review", fixed, "2026-12-16T11:00:00Z"), state: "running")
+
+    said = factory("preview", "run", "310", "site")
+    assert_equal "fixed", Net::HTTP.get(URI(said.lines.last.strip.sub("localhost", "127.0.0.1")))
+    record = JSON.parse(File.read(File.join(@previews, "sim-run-310-site", "preview.json")))
+    assert_equal [ fixed, 310, 512, "set-up-here\n" ], record.values_at("commit", "run_id", "result_id") + [ File.read(File.join(record["copy"], "setup.txt")) ]
+    assert_equal({ "project" => "sim", "service" => "site", "commit" => fixed, "port" => record["port"], "run_id" => 310, "result_id" => 512 },
+      only(@reported.last).reject { |key, _| key == "started_at" })
+    assert_match "sim-run-310-site: sim run 310's result (result 512) (site) at #{fixed[0, 12]}", factory("preview", "list")
+    assert_no_match(/MOVED|head moved|not known/, factory("preview", "list"))
+
+    # No complete result yet: its latest.
+    assert_equal "fixed", Net::HTTP.get(URI(factory("preview", "sim", "run", "#311", "site").lines.last.strip.sub("localhost", "127.0.0.1")))
+    assert_equal 521, JSON.parse(File.read(File.join(@previews, "sim-run-311-site", "preview.json")))["result_id"]
+
+    # One result by id, the project said by the result alone (it spans one repository).
+    said = factory("preview", "result", "511", "site")
+    assert_equal "as made", Net::HTTP.get(URI(said.lines.last.strip.sub("localhost", "127.0.0.1")))
+    assert_equal made, JSON.parse(File.read(File.join(@previews, "sim-result-511-site", "preview.json")))["commit"]
+    said, status = Open3.capture2e(@client_env, "ruby", program, "preview", "run", "310", "make")
+    assert_not status.success?
+  end
+
+  test "the same run again is already up at the same commit, and starts again where a newer result is" do
+    first = commit("lab/pr-b", "version.txt" => "first")
+    run_has(320, result(530, "complete", first))
+    factory("preview", "run", "320", "site")
+    old = JSON.parse(File.read(File.join(@previews, "sim-run-320-site", "preview.json")))
+    assert_match "Already up at #{first[0, 12]}", factory("preview", "run", "320", "site")
+
+    second = commit("lab/pr-b", "version.txt" => "second")
+    run_has(320, result(531, "complete", second))
+    said = factory("preview", "run", "320", "site")
+    assert_match "is at #{first[0, 12]} and the head is now #{second[0, 12]}: starting it again there", said
+    assert_not alive?(old["pid"])
+    assert_equal "second", Net::HTTP.get(URI(said.lines.last.strip.sub("localhost", "127.0.0.1")))
+    assert_equal [ "sim-run-320-site" ], Dir.glob(File.join(@previews, "*", "preview.json")).map { |file| File.basename(File.dirname(file)) }
+  end
+
+  test "a commit not on GitHub yet is asked to be pushed, waited for, then fetched and served exactly; over MCP too" do
+    sha = unpushed("as made")
+    run_has(330, result(540, "complete", sha))
+    count = 0
+    @pushes[540] = lambda do
+      count += 1
+      git_in(@work, "push", "--quiet", "origin", "#{sha}:refs/factory/work/lab/pr-x") if count == 3
+      { result: 540, run: 330, state: count < 3 ? "asked" : "on_origin", why: "waiting for laptop",
+        repositories: { "sim" => { "commit" => sha, "branch" => "lab/pr-x" } } }
+    end
+    said = factory("preview", "run", "330", "site")
+    assert_match "Asked Factory to have result 540 pushed: waiting for laptop", said
+    assert_equal 1, said.scan("Asked Factory").size
+    assert_equal "as made", Net::HTTP.get(URI(said.lines.last.strip.sub("localhost", "127.0.0.1")))
+    assert_equal sha, JSON.parse(File.read(File.join(@previews, "sim-run-330-site", "preview.json")))["commit"]
+    assert_equal "", `git -C #{@origin} for-each-ref refs/heads/lab`.strip, "GitHub has no branch of it"
+
+    started = mcp({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "preview", arguments: { target: "run 330", service: "site" } } }).first
+    assert_equal [ "already up", 330, 540 ], started.dig("result", "structuredContent").values_at("state", "run_id", "result_id")
+    tool = mcp({ jsonrpc: "2.0", id: 1, method: "tools/list" }).first.dig("result", "tools").find { |each| each["name"] == "preview" }
+    assert_match "`run 310`", tool["description"]
+    assert_match "`result 512`", tool["description"]
+    assert_equal %w[target], tool.dig("inputSchema", "required")
+  end
+
+  test "work Factory does not show, or cannot have pushed, is refused in plain words and starts nothing" do
+    sha = unpushed("never there")
+    run_has(340, result(550, "complete", sha))
+    @pushes[550] = -> { { result: 550, run: 340, state: "unavailable", why: "the machine that has it is away", repositories: {} } }
+
+    said, status = Open3.capture2e(@client_env, "ruby", program, "preview", "run", "99", "site")
+    assert_not status.success?
+    assert_match "Factory does not show you run 99: Couldn't find WorkflowRun", said
+    said, status = Open3.capture2e(@client_env, "ruby", program, "preview", "run", "340", "site")
+    assert_not status.success?
+    assert_match "Factory cannot have it pushed: the machine that has it is away", said
+    said, status = Open3.capture2e(@client_env, "ruby", program, "preview", "run", "340", "site")
+    assert_match "could not be fetched from GitHub", said
+    refused = mcp({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "preview", arguments: { target: "run 99", service: "site" } } }).first
+    assert refused.dig("result", "isError")
+    assert_equal [], Dir.glob(File.join(@previews, "*", "preview.json"))
+  end
+
+  test "a PR and a branch whose names look like nothing of work are served as before" do
+    head = commit("run-like", "version.txt" => "a branch")
+    pull_request(12, head)
+    assert_equal "a branch", Net::HTTP.get(URI(factory("preview", "sim", "run-like", "site").lines.last.strip.sub("localhost", "127.0.0.1")))
+    assert_equal "a branch", Net::HTTP.get(URI(factory("preview", "sim", "12", "site").lines.last.strip.sub("localhost", "127.0.0.1")))
+    assert_equal [ "sim-pr-12-site", "sim-run-like-site" ], Dir.glob(File.join(@previews, "*", "preview.json")).map { |file| File.basename(File.dirname(file)) }.sort
+    assert_nil JSON.parse(File.read(File.join(@previews, "sim-pr-12-site", "preview.json")))["result_id"]
+  end
+
   private
+
+  def result(id, name, sha, at = "2026-12-16T12:00:00Z")
+    { "id" => id, "name" => name, "revisions" => { "sim" => sha }, "at" => at }
+  end
+
+  def run_has(id, *results, state: "done")
+    @runs[id] = { "run_id" => id, "state" => state, "results" => results }
+  end
+
+  def git_in(directory, *arguments)
+    system("git", "-C", directory, *arguments, exception: true)
+  end
+
+  # A commit made on this "other machine" and not on GitHub.
+  def unpushed(text)
+    git_in(@work, "checkout", "--quiet", "--detach", "origin/main")
+    File.write(File.join(@work, "version.txt"), text)
+    git_in(@work, "add", "-A")
+    git_in(@work, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "--quiet", "-m", "unpushed")
+    `git -C #{@work} rev-parse HEAD`.strip
+  end
 
   def program = PROGRAM
 
@@ -201,6 +320,22 @@ class FactoryPreviewTest < ClientTest
 
     case "#{method} #{path}"
     when "GET /machine/repositories" then [ 200, { machine: "laptop", repositories: @projects } ]
+    when "POST /mcp"
+      unless JSON.parse(body)["method"] == "tools/call"
+        @seen_mcp = @seen_mcp.to_i + 1
+        return [ 200, { jsonrpc: "2.0", id: JSON.parse(body)["id"], result: { tools: [ { name: "get" } ] } } ]
+      end
+
+      arguments = JSON.parse(body).dig("params", "arguments")
+      return [ 200, { jsonrpc: "2.0", id: 1, result: { structuredContent: { work: @runs.keys.map { |id| { run_id: id } } } } } ] if arguments["kind"] == "work_graph"
+      return [ 200, { jsonrpc: "2.0", id: 1, result: { structuredContent: { work: [] } } } ] if arguments["kind"] == "done"
+
+      run = @runs[arguments["run_id"]]
+      return [ 200, { jsonrpc: "2.0", id: 1, result: { content: [ { type: "text", text: "Couldn't find WorkflowRun with 'id'=#{arguments['run_id']}" } ], isError: true } } ] unless arguments["kind"] == "workflow_run" && run
+
+      [ 200, { jsonrpc: "2.0", id: 1, result: { structuredContent: run } } ]
+    when %r{\APOST /machine/results/(\d+)/push\z}
+      @pushes[$1.to_i] ? [ 200, @pushes[$1.to_i].call ] : [ 404, "" ]
     when "POST /machine/previews"
       @reported << JSON.parse(body)["previews"]
       [ 200, { machine: "laptop", previews: 1 } ]

@@ -64,7 +64,7 @@ only once the work is proposed, since a PR needs one, and from then on both are 
 The agent's transcript, screen and prompt never leave the machine. The server gets the job's state, its report and
 handoff, and the files a job or check saved. To see what jobs are doing, use `gembani status` or `gembani dashboard`
 on the machine. `gembani preview` runs a repository's `services:` from `factory.yml` on your own machine at a PR's
-head; it is not part of a workflow, and the server runs nothing for it.
+head, a branch's or a run's work (`gembani preview run 310`); it is not part of a workflow, and the server runs nothing for it.
 
 One piece of work, end to end:
 
@@ -156,6 +156,7 @@ repository) is updated with `git pull` instead.
 | `gembani sync [--watch]` | Bring the source copies up to date now (`--watch`: keep doing it) |
 | `gembani mcp` | The local MCP server Claude Code runs (stdin/stdout) |
 | `gembani preview <project> <pr-number\|branch> [service]` | Serve a PR or branch here and print its `http://localhost:<port>` address (`--timeout SECONDS`) |
+| `gembani preview [project] run <number> [service]` / `result <id> [service]` | The same of Factory's work, as `checkout run` / `checkout result` say it: a run's latest result as a whole (else its latest result), or one result, at its exact commit, published to GitHub or not (Factory is asked to have it pushed). Asked again after the run left a newer result, it starts again there |
 | `gembani preview list` | What is being previewed, and whether its head has moved |
 | `gembani preview stop [id\|all]` | Stop one: its processes and its copy (the log stays) |
 | `gembani preview log <id>` | The end of its log (`--lines N`) |
@@ -185,7 +186,9 @@ services:
     run: bin/rails server -p "$FACTORY_PORT"
 ```
 
-It runs the PR's code on your machine, as you: preview only changes you would run yourself.
+It runs the PR's (or the run's) code on your machine, as you: preview only changes you would run yourself. The services
+are still read from the base branch, never from the run's commit. `project` is only needed for a run or a result that
+spans several repositories. The `preview` tool takes the same targets (`run 310`, `result 512`) as `checkout`.
 
 ### Source, preview or checkout
 

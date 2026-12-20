@@ -9,7 +9,7 @@
 # machine's own git credentials and kept at GitHub's base branch: an agent session reads
 # real files, and the server never hands out code. `mcp` passes each MCP message on
 # to the server with this machine's token, which the session never holds, and adds one
-# tool of its own, `source`, answered here from those copies. `preview` serves a PR or branch
+# tool of its own, `source`, answered here from those copies. `preview` serves a PR, branch or Factory's work
 # here, for this machine's person, from the project's factory.yml `services:` (Preview, below),
 # and its MCP tools are answered here too, as are checkout's (Checkout, below): a throwaway
 # copy of a change for the person's agent to run.
@@ -46,7 +46,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.10"
+  VERSION = "2.11"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -78,10 +78,14 @@ module Gembani
                                    (--watch: keep doing so, for a machine with no session open)
       #{PROGRAM} mcp                  the local MCP server an agent session is connected to (stdin/stdout)
       #{PROGRAM} preview <project> <pr-number|branch> [service]
-                                   serve a PR or branch on this machine, from the project's factory.yml
-                                   `services:`, and print its http://localhost:<port> address
-                                   (--timeout SECONDS to wait for it to answer; the same again after
-                                   its head moved starts it again there)
+      #{PROGRAM} preview [project] run <number> [service]
+      #{PROGRAM} preview [project] result <id> [service]
+                                   serve a PR, a branch, or Factory's work (a run's result, as `checkout run`
+                                   says it; or one result), published or not, on this machine, from the
+                                   project's factory.yml `services:` on its base branch, and print its
+                                   http://localhost:<port> address (--timeout SECONDS to wait for it to
+                                   answer; the same again after its head moved, or the run left a newer
+                                   result, starts it again there)
       #{PROGRAM} preview list         what is being previewed here, and whether its head has moved since
       #{PROGRAM} preview stop [id|all]  stop one: everything it started, and its copy of the project
       #{PROGRAM} preview log <id>     the end of its log (--lines N)
@@ -557,10 +561,12 @@ module Gembani
 
     attr_reader :root
 
-    def initialize(server, source, settings)
+    # factory: Lab, to look up a run's or a result's work, as checkout does.
+    def initialize(server, source, settings, factory = nil)
       @server = server
       @source = source
       @settings = settings
+      @factory = factory
       @root = File.expand_path(Gembani.env("PREVIEWS") || "~/.local/share/gembani/previews")
     end
 
@@ -568,13 +574,28 @@ module Gembani
     # branch and service at an older head is stopped and started again at the new one.
     # `said` hears each step as it happens.
     def start(project, target, service = nil, wait: WAIT_SECONDS, said: nil)
-      clone = clone_of(project)
-      services = services_in(clone)
-      service = pick(services, service, clone)
-      ref, label = ref_of(target)
+      asked = Work.parse([ project, target ].map(&:to_s).reject(&:empty?).join(" "))
+      work = nil
+      if asked
+        raise Problem, "A run or a result needs this machine connected to Factory: run `#{PROGRAM} setup`." unless @factory && @settings.connected?
+        raise Problem, "Say a run or a result alone (`run 310`, `result 512`): preview takes no step." if asked[:step]
+
+        work, what, clones = Checkout.new(@source, @factory, said: said || ->(_) {}, again: ->(id) { "#{PROGRAM} preview result #{id}" })
+          .located(asked, only: true, latest: true)
+        clone, origin, head, ref = clones.first
+        label = asked[:run] ? "run-#{asked[:run]}" : "result-#{asked[:result]}"
+        say(said, "#{clone['project']}: #{what}")
+        services = services_in(clone)
+        service = pick(services, service, clone)
+      else
+        clone = clone_of(project)
+        services = services_in(clone)
+        service = pick(services, service, clone)
+        ref, label = ref_of(target)
+        origin = git(clone["path"], "remote", "get-url", "origin").strip
+        head = head_of(origin, ref) or raise Problem, "#{label} is not on origin (#{ref})."
+      end
       id = [ clone["project"], label, service ].join("-").gsub(/[^\w.-]+/, "-")
-      origin = git(clone["path"], "remote", "get-url", "origin").strip
-      head = head_of(origin, ref) or raise Problem, "#{label} is not on origin (#{ref})."
       if (now = record(id))
         return now.merge("state" => "already up") if alive?(now) && now["commit"] == head
 
@@ -607,6 +628,7 @@ module Gembani
       Process.detach(pid)
       entry = { "id" => id, "project" => clone["project"], "target" => label, "ref" => ref, "service" => service, "commit" => head,
         "port" => port, "url" => "http://localhost:#{port}", "pid" => pid, "started_at" => Time.now.utc.iso8601, "origin" => origin, "copy" => copy, "log" => log }
+      entry.merge!(work.slice("run_id", "result_id", "result_name")) if work
       entry["pull_request"] = ref[%r{\Arefs/pull/(\d+)/head\z}, 1].to_i if ref.start_with?("refs/pull/")
       entry["branch"] = ref.sub(%r{\Arefs/heads/}, "") if ref.start_with?("refs/heads/")
       File.write(File.join(directory, "preview.json"), JSON.pretty_generate(entry))
@@ -624,7 +646,7 @@ module Gembani
       Dir.glob(File.join(root, "*", "preview.json")).sort.map do |file|
         entry = JSON.parse(File.read(file))
         entry["running"] = alive?(entry)
-        if look
+        if look && !entry["result_id"] # a run's or a result's commit is exact: no head on GitHub to move
           now = begin
             head_of(entry["origin"], entry["ref"])
           rescue Problem
@@ -651,7 +673,10 @@ module Gembani
 
     # One preview in a line, as `list` and the MCP tool say it.
     def self.line(entry)
-      what = entry["pull_request"] ? "PR ##{entry['pull_request']}" : "branch #{entry['branch']}"
+      what = if entry["result_id"] then "run #{entry['run_id']}'s #{entry['result_name'] == 'complete' ? 'result' : entry['result_name']} (result #{entry['result_id']})"
+      elsif entry["pull_request"] then "PR ##{entry['pull_request']}"
+      else "branch #{entry['branch']}"
+      end
       state = if !entry["running"] then " STOPPED: its process ended (the log says why: #{PROGRAM} preview log #{entry['id']})"
       elsif entry["moved_to"] then " MOVED: the head is now #{entry['moved_to'][0, 12]}; `#{PROGRAM} preview #{entry['project']} #{entry['pull_request'] || entry['branch']} #{entry['service']}` starts it again there"
       elsif entry["head_unknown"] then " (whether the head moved is not known: origin could not be asked)"
@@ -673,7 +698,7 @@ module Gembani
       return unless @settings.connected?
 
       shown = list(look: false).select { |entry| entry["running"] }.map do |entry|
-        entry.select { |key, _| %w[project service commit port started_at pull_request branch].include?(key) }
+        entry.select { |key, _| %w[project service commit port started_at pull_request branch run_id result_id].include?(key) }
       end
       @server.post("/machine/previews", "previews" => shown)
     rescue Problem
@@ -787,17 +812,19 @@ module Gembani
     end
 
     # { "run_id", "result_id", "result_name", "result_at", "revisions" => { repository => commit }, "note" }
-    def find(asked)
-      asked[:run] ? of_run(asked[:run].to_i, asked[:step]) : by_id(asked[:result].to_i)
+    # latest: a run asked for without a step gives its latest result when it has no complete one yet.
+    def find(asked, latest: false)
+      asked[:run] ? of_run(asked[:run].to_i, asked[:step], latest) : by_id(asked[:result].to_i)
     end
 
     private
 
-    def of_run(id, step)
+    def of_run(id, step, latest = false)
       run = read(id)
       results = Array(run["results"])
       name = step || "complete"
       found = results.find { |result| result["name"] == name }
+      found ||= results.each_with_index.max_by { |result, at| [ result["at"].to_s, at ] }&.first if latest && !step
       unless found
         have = results.map { |result| result["name"] == "complete" ? "complete (`run #{id}`)" : "#{result['name']} (`run #{id} #{result['name']}`)" }
         have = have.empty? ? "It has no result yet." : "It has: #{have.join(', ')}."
@@ -898,7 +925,9 @@ module Gembani
     attr_reader :root
 
     # said: told what is being waited for, while it is.
-    def initialize(source, factory = nil, said: ->(_) {})
+    # again: how the person asks again for a result (what a push not made in time says).
+    def initialize(source, factory = nil, said: ->(_) {}, again: ->(id) { "#{PROGRAM} checkout result #{id}" })
+      @again = again
       @source = source
       @factory = factory
       @said = said
@@ -924,7 +953,29 @@ module Gembani
     # own; every one is seen to be on GitHub (asked to be pushed there when it is not)
     # before the first is made, and all or none are.
     def make_work(asked)
-      work = Work.new(@factory, @source, list(sizes: false)).find(asked)
+      work, what, clones = located(asked)
+      spans = work["revisions"].keys
+      FileUtils.mkdir_p(root)
+      facts = work.slice("run_id", "result_id", "result_name", "result_at", "note")
+      facts = facts.merge("target" => asked[:run] ? [ "run #{asked[:run]}", asked[:step] ].compact.join(" ") : "result #{asked[:result]}",
+        "resolved_from" => what, "repositories" => spans)
+      made = []
+      begin
+        clones.each { |clone, origin, commit, ref| made << copy(clone, origin, ref, commit, facts, label: "result-#{work['result_id']}") }
+      ensure
+        made.each { |entry| discard(entry["id"]) } if made.size < clones.size
+      end
+      return made.first if made.size == 1
+
+      facts.merge("checkouts" => made)
+    end
+
+    # What a run's or a result's work is, and where each of its repositories' commits can be
+    # fetched from GitHub: [ work, what, [ [clone, origin, commit, ref to fetch] ] ]. Every
+    # commit is seen to be there (asked to be pushed when it is not) before any is returned.
+    # only: just one repository is wanted (asked[:project], or the only one the work spans).
+    def located(asked, only: false, latest: false)
+      work = Work.new(@factory, @source, list(sizes: false)).find(asked, latest: latest)
       spans = work["revisions"].keys
       name = work["result_name"] == "complete" ? "result" : work["result_name"]
       what = "run #{work['run_id']}'s #{name} (result #{work['result_id']})"
@@ -932,6 +983,10 @@ module Gembani
         raise Problem, "#{what} is not of #{asked[:project]}: it is of #{spans.join(', ')}."
       end
 
+      if only
+        project = asked[:project] || (spans.size == 1 ? spans.first : raise(Problem, "#{what} is of #{spans.join(', ')}: say which project."))
+        work = work.merge("revisions" => work["revisions"].slice(project))
+      end
       missing = {}
       clones = work["revisions"].map do |repository, commit|
         clone = clone_of(repository)
@@ -953,20 +1008,9 @@ module Gembani
           each[3] = on_branch!(origin, branches[repository], commit, "#{what} of #{repository}")
         end
       end
-      FileUtils.mkdir_p(root)
-      facts = work.slice("run_id", "result_id", "result_name", "result_at", "note")
-      facts = facts.merge("target" => asked[:run] ? [ "run #{asked[:run]}", asked[:step] ].compact.join(" ") : "result #{asked[:result]}",
-        "resolved_from" => what, "repositories" => spans)
-      made = []
-      begin
-        clones.each { |clone, origin, commit, ref| made << copy(clone, origin, ref, commit, facts, label: "result-#{work['result_id']}") }
-      ensure
-        made.each { |entry| discard(entry["id"]) } if made.size < clones.size
-      end
-      return made.first if made.size == 1
-
-      facts.merge("checkouts" => made)
+      [ work, what, clones ]
     end
+    public :located
 
     # Has the server get a result's missing commits pushed, by whichever machine has them
     # (this one pushes nothing), and waits a while. { repository => the branch } once the
@@ -1004,7 +1048,7 @@ module Gembani
         sleep([ PUSH_EVERY, wait / 4, left ].min)
       end
       raise Problem, "#{refusal} #{told}. Not pushed after #{wait.round} seconds, so no copy was made. It can be asked for again: " \
-        "`#{PROGRAM} checkout result #{id}`."
+        "`#{@again.call(id)}`."
     end
 
     # The ref to fetch for `commit`: the branch the server named, once GitHub's is seen to
@@ -1396,14 +1440,17 @@ module Gembani
     # Previews, answered here too: they run on this machine, for its person to look at.
     PREVIEW_TOOLS = [
       { "name" => "preview",
-        "description" => "Serve a PR or branch ON THIS MACHINE for the person here to look at, and give its http://localhost address: a copy of " \
-          "the project at the PR's head on GitHub (or the branch's), the service's setup run in it, the service started on a free port " \
+        "description" => "Serve a PR, a branch or Factory's work ON THIS MACHINE for the person here to look at, and give its http://localhost address: a copy of " \
+          "the project at the PR's head on GitHub (or the branch's, or the exact commit of a run's or a result's work), the service's setup run in it, the service started on a free port " \
           "($FACTORY_PORT). The services are the project's factory.yml `services:` on origin's base branch. Asked again after the head " \
           "moved, it starts it again there; at the same head it says it is already up. Free (no job, no model), and it never reaches " \
-          "the server's machines. Open one when the person asks to see a change; tell them the url. project, target (a PR number or a " \
-          "branch), service (needed when the project has several), timeout (seconds to wait for it to answer, default 120).",
-        "inputSchema" => { "type" => "object", "required" => %w[project target], "properties" => {
-          "project" => { "type" => "string" }, "target" => { "type" => "string", "description" => "A GitHub PR number, or a branch on origin." },
+          "the server's machines. Open one when the person asks to see a change; tell them the url. project, target (a PR number, a " \
+          "branch, or Factory's work as checkout says it: `run 310`, its latest result as a whole (else its latest result), or `result 512`, " \
+          "published to GitHub or not: when its commit is not there yet Factory is asked to have it pushed and the call waits up to about a " \
+          "minute; asked again for the run after it left a newer result it starts again there, at the same commit it is already up; project " \
+          "then only when the work spans several repositories), service (needed when the project has several), timeout (seconds to wait for it to answer, default 120).",
+        "inputSchema" => { "type" => "object", "required" => %w[target], "properties" => {
+          "project" => { "type" => "string" }, "target" => { "type" => "string", "description" => "A GitHub PR number, a branch on origin, `run <number>` or `result <id>`." },
           "service" => { "type" => "string" }, "timeout" => { "type" => "number" } } } },
       { "name" => "preview_list",
         "description" => "The previews running on this machine: project, PR or branch, service, commit, url, since, whether it still runs, " \
@@ -1570,7 +1617,7 @@ module Gembani
     def local(name, arguments)
       return source(arguments) if name == TOOL["name"]
 
-      previews = Preview.new(@server, @source, @settings) if name.start_with?("preview")
+      previews = Preview.new(@server, @source, @settings, Lab.new(@settings, wait: 30)) if name.start_with?("preview")
       checkouts = Checkout.new(@source, Lab.new(@settings, wait: 30))
       result = case name
       when "checkout"
@@ -5789,7 +5836,7 @@ module Gembani
     def preview
       raise not_connected unless @settings.connected?
 
-      previews = Preview.new(server, Source.new(server), @settings)
+      previews = Preview.new(server, Source.new(server), @settings, Lab.new(@settings, wait: 30))
       words = @arguments.drop(1).each_with_index.reject { |word, at| word.start_with?("--") || %w[--timeout --lines].include?(@arguments[at]) }.map(&:first)
       case words.first
       when "list"
@@ -5801,11 +5848,14 @@ module Gembani
       when "log"
         @out.puts previews.log(words[1], (option("--lines") || 100).to_i)
       when nil
-        raise Problem, "Usage: #{PROGRAM} preview <project> <pr-number|branch> [service] | list | stop [id|all] | log <id>"
+        raise Problem, "Usage: #{PROGRAM} preview <project> <pr-number|branch|run <number>|result <id>> [service] | list | stop [id|all] | log <id>"
       else
-        raise Problem, "Usage: #{PROGRAM} preview <project> <pr-number|branch> [service]" unless words[1]
+        # `run 310 [service]` and `result 512 [service]` as checkout says them, after a project or not.
+        at = words[0].match?(/\A(run|result)\z/i) ? 0 : (words[1].to_s.match?(/\A(run|result)\z/i) ? 1 : nil)
+        project, target, service = at ? [ at.zero? ? nil : words[0], words[at..at + 1].join(" "), words[at + 2] ] : words.first(3)
+        raise Problem, "Usage: #{PROGRAM} preview <project> <pr-number|branch|run <number>|result <id>> [service]" unless target && !words[at.to_i + 1].nil?
 
-        entry = previews.start(words[0], words[1], words[2], wait: (option("--timeout") || Preview::WAIT_SECONDS).to_f,
+        entry = previews.start(project, target, service, wait: (option("--timeout") || Preview::WAIT_SECONDS).to_f,
           said: ->(text) { @out.puts(text); @out.flush })
         @out.puts entry["state"] == "already up" ? "Already up at #{entry['commit'][0, 12]} (the head): #{entry['id']}." : "Up: #{entry['id']} at #{entry['commit'][0, 12]}, its log in #{entry['log']}. Stop it with `#{PROGRAM} preview stop #{entry['id']}`."
         @out.puts entry["url"]
