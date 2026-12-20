@@ -202,6 +202,88 @@ class MachineClonesTest < ClientTest
     assert_equal @start, git(@remote, "rev-parse", "refs/heads/main")
   end
 
+  test "asked to keep a run's work beside the branches, push_branch pushes it under refs/factory/work/ and makes no branch; never forced there either" do
+    synced
+    job = commit_on(@checkout, "paneyard/job-1", { "job.txt" => "work" })
+    machine = worker
+    hidden = push("lab/pr-greet-1234", job).merge("work_ref" => true)
+    assert_equal({ "pushed" => job }, machine.execute("push_branch", hidden))
+    assert_equal job, git(@remote, "rev-parse", "refs/factory/work/lab/pr-greet-1234")
+    assert_equal [ "main" ], remote_branches, "no branch for anybody to see"
+    assert_equal({ "pushed" => job }, machine.execute("push_branch", hidden), "again is the same")
+
+    later = commit_on(@checkout, "paneyard/job-2", { "more.txt" => "more" }, from: job)
+    machine.execute("push_branch", hidden.merge("commit" => later))
+    assert_equal later, git(@remote, "rev-parse", "refs/factory/work/lab/pr-greet-1234"), "moved forward"
+    diverged = commit_on(@checkout, "paneyard/other", { "b.txt" => "b" })
+    error = assert_raises(Role::Worker::Refused) { machine.execute("push_branch", hidden.merge("commit" => diverged)) }
+    assert_match "has commits this one lacks (#{later[0, 12]}); it is not forced over", error.message
+    assert_equal later, git(@remote, "rev-parse", "refs/factory/work/lab/pr-greet-1234")
+
+    [ "main", "feature", "lab/pr-../x" ].each do |branch|
+      error = assert_raises(Role::Worker::Refused) { machine.execute("push_branch", push(branch, job).merge("work_ref" => true)) }
+      assert_match "is not one of Lab's own PR branches", error.message
+    end
+    assert_equal "", git(@remote, "for-each-ref", "refs/factory/work/main", "refs/factory/work/feature")
+    assert_equal [ "main" ], remote_branches
+  end
+
+  test "where origin has the branch too (it has a PR), work kept beside the branches moves both, and neither when either would be forced" do
+    synced
+    job = commit_on(@checkout, "paneyard/job-1", { "job.txt" => "work" })
+    git(@checkout, "push", "--quiet", "origin", "#{job}:refs/heads/lab/pr-greet-1234") # proposed: a PR needs a branch
+    later = commit_on(@checkout, "paneyard/job-2", { "more.txt" => "more" }, from: job)
+    machine = worker
+    machine.execute("push_branch", push("lab/pr-greet-1234", later).merge("work_ref" => true))
+    assert_equal [ later, later ], [ "refs/heads/lab/pr-greet-1234", "refs/factory/work/lab/pr-greet-1234" ].map { |ref| git(@remote, "rev-parse", ref) }
+
+    # Somebody pushes to the PR's branch: the work does not follow from it any more, and nothing moves.
+    theirs = commit_on(@checkout, "theirs", { "theirs.txt" => "t" }, from: later)
+    git(@checkout, "push", "--quiet", "origin", "#{theirs}:refs/heads/lab/pr-greet-1234")
+    mine = commit_on(@checkout, "paneyard/job-3", { "mine.txt" => "m" }, from: later)
+    error = assert_raises(Role::Worker::Refused) { machine.execute("push_branch", push("lab/pr-greet-1234", mine).merge("work_ref" => true)) }
+    assert_match "has commits this one lacks (#{theirs[0, 12]})", error.message
+    assert_equal later, git(@remote, "rev-parse", "refs/factory/work/lab/pr-greet-1234"), "the work ref did not move ahead of a branch that refused"
+  end
+
+  test "add_to_branch on work kept beside the branches starts from where origin's work ref stands, and pushes there" do
+    synced
+    one = commit_on(@checkout, "paneyard/one", { "one.txt" => "1" })
+    machine = worker
+    hidden = ->(commit, label) { add("lab/pr-both-1234", commit, label: label).merge("work_ref" => true) }
+    assert_equal({ "head" => one }, machine.execute("add_to_branch", hidden.call(one, "piece one")))
+    git(@checkout, "branch", "--quiet", "-D", "paneyard/one") # only origin's work ref holds it now
+    two = commit_on(@checkout, "paneyard/two", { "two.txt" => "2" }, from: @start)
+    head = machine.execute("add_to_branch", hidden.call(two, "piece two"))["head"]
+    clone = File.join(@clones, "sim.git")
+    assert_equal [ one, two ], git(clone, "rev-list", "--parents", "-n1", head).split.drop(1), "merged onto the work origin had"
+    assert_equal head, git(@remote, "rev-parse", "refs/factory/work/lab/pr-both-1234")
+    assert_equal [ "main" ], remote_branches
+
+    other = commit_on(@checkout, "paneyard/three", { "one.txt" => "not 1" }, from: @start)
+    assert_equal [ "conflict" ], machine.execute("add_to_branch", hidden.call(other, "piece three")).keys
+    assert_equal head, git(@remote, "rev-parse", "refs/factory/work/lab/pr-both-1234"), "a conflict pushes nothing"
+  end
+
+  test "the machine says where work kept beside the branches stands, under its branch's name; origin's branch of that name is said where there is one" do
+    @server.repositories = [ wanted(branches: [ "lab/pr-one-abcd", "lab/pr-two-abcd" ]) ]
+    machine = agent
+    machine.turn
+    work = commit_on(@checkout, "w", { "w.txt" => "w" })
+    git(@checkout, "push", "--quiet", "origin", "#{work}:refs/factory/work/lab/pr-one-abcd", "#{work}:refs/factory/work/lab/pr-two-abcd",
+        "#{work}:refs/factory/work/main", "#{@start}:refs/heads/lab/pr-two-abcd")
+    machine.turn
+    assert_equal({ "main" => @start, "lab/pr-one-abcd" => work, "lab/pr-two-abcd" => @start }, last_refs)
+    clone = File.join(@clones, "sim.git")
+    assert_equal work, git(clone, "rev-parse", "refs/factory/origin-work/lab/pr-one-abcd"), "fetched, beside origin's branches"
+    assert_equal "", git(clone, "for-each-ref", "refs/heads"), "no branch of the clone"
+
+    git(@remote, "update-ref", "-d", "refs/factory/work/lab/pr-one-abcd")
+    machine.turn
+    assert_equal({ "main" => @start, "lab/pr-two-abcd" => @start }, last_refs, "gone from origin: said no more")
+    assert_equal "", git(clone, "for-each-ref", "refs/factory/origin-work/lab/pr-one-abcd"), "and pruned here"
+  end
+
   test "add_to_branch starts the branch where it is told, fast-forwards it, merges without a working tree, and pushes" do
     synced
     one = commit_on(@checkout, "paneyard/one", { "one.txt" => "1" })
