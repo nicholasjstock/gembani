@@ -46,7 +46,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.9"
+  VERSION = "2.10"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -1014,18 +1014,23 @@ module Gembani
         raise Problem, "#{what}: Factory says it is on GitHub but names no lab/pr-* branch for it, so no copy was made."
       end
 
-      ref = "refs/heads/#{branch}"
-      begin
-        Dir.mktmpdir("gembani-look") do |directory|
-          git(directory, "init", "--quiet", "--bare")
-          git(directory, "fetch", "--quiet", "--no-tags", "--filter=tree:0", origin, ref)
-          git(directory, "merge-base", "--is-ancestor", commit, "FETCH_HEAD")
+      # Its work ref first (where a run's work is kept, beside the branches), then the branch of that name.
+      refs = [ "#{MachineRole::Repositories::WORK}/#{branch}", "refs/heads/#{branch}" ]
+      failure = nil
+      refs.each do |ref|
+        begin
+          Dir.mktmpdir("gembani-look") do |directory|
+            git(directory, "init", "--quiet", "--bare")
+            git(directory, "fetch", "--quiet", "--no-tags", "--filter=tree:0", origin, ref)
+            git(directory, "merge-base", "--is-ancestor", commit, "FETCH_HEAD")
+          end
+          return ref
+        rescue Problem => error
+          failure = error
         end
-      rescue Problem => error
-        raise Problem, "#{what}: Factory says its commit #{commit} is on GitHub's #{branch}, but that branch could not be fetched " \
-          "holding it, so no copy was made (#{error.message.strip.delete_suffix(':')})."
       end
-      ref
+      raise Problem, "#{what}: Factory says its commit #{commit} is on GitHub's #{branch}, but that branch could not be fetched " \
+        "holding it, so no copy was made (#{failure.message.strip.delete_suffix(':')})."
     end
 
     # Fetched by its name into an empty repository: a clone here may still hold a commit
@@ -4097,6 +4102,8 @@ module Gembani
         found["paneyard"].merge!("bundled" => true, "version" => bundled) if bundled
         # A start_run with factory_file (Trials): its check's command is read from a copy here.
         found["trials"] = true
+        # push_branch and add_to_branch take `work_ref`: a run's work kept on origin beside its branches (Repositories::WORK).
+        found["work_refs"] = true
         found
       end
 
@@ -4186,6 +4193,12 @@ module Gembani
       NAME = /\A[A-Za-z0-9][\w.-]{0,99}\z/.freeze
       COMMIT = /\A\h{40,64}\z/.freeze
       OWN_BRANCH = %r{\Alab/pr-[\w.-]{1,150}\z}.freeze
+      # Where a run's work is on origin when the server asks for it there (`work_ref`): its lab/pr-* name under a
+      # namespace no branch list shows and no clone fetches by itself. The branch of that name (refs/heads) is then
+      # on origin only while somebody made it one (a PR needs a branch), and is kept in step while it is there.
+      WORK = "refs/factory/work"
+      # Where this clone keeps what origin has under WORK, beside refs/remotes/origin/.
+      WORK_HERE = "refs/factory/origin-work"
       COMMAND_NAME = /\A[\w.-]{1,60}\z/.freeze
       DIRECTORY = "~/.local/share/factory/repos"
       LOCAL_COMMANDS = "~/.config/factory/commands.yml"
@@ -4235,7 +4248,7 @@ module Gembani
         return true if has?(name, commit)
 
         directory = path(name)
-        git(directory, "fetch", "--quiet", "--prune", "--no-tags", "origin")
+        fetch_origin(directory)
         return true if has?(name, commit)
 
         Array(workspace_path).select { |each| !MachineRole.blank?(each) && File.directory?(each) }.each do |each|
@@ -4289,7 +4302,11 @@ module Gembani
       # publish commits that are only on the local base branch of the repository the job
       # worked in: those are the developer's, not the run's. Returns the commit origin's
       # branch is at. A push git says failed, though origin's branch is at `commit`, succeeded.
-      def push!(name, branch:, commit:, base_branch:, workspace_path: nil)
+      #
+      # `work_ref`: the server asks for the work to be kept at WORK/<branch>, where no branch list shows it. It is
+      # pushed there, and to the branch as well only when origin already has that branch (it has a PR, or is from
+      # before work was kept this way). Without it, to the branch, as ever.
+      def push!(name, branch:, commit:, base_branch:, workspace_path: nil, work_ref: false)
         directory = own_branch!(name, branch, base_branch)
         refresh(directory, workspace_path)
         raise Error, "#{commit.to_s[0, 12]} is not on origin, nor on a branch of #{name}'s repository on this machine" unless has?(name, commit)
@@ -4305,16 +4322,22 @@ module Gembani
           end
         end
 
-        there = git(directory, "ls-remote", "--heads", "origin", "refs/heads/#{branch}").split.first
-        return commit if there == commit
-        if there && !ancestor?(directory, there, commit)
+        has = origin_refs(directory, branch)
+        heads = "refs/heads/#{branch}"
+        to = work_ref ? [ (heads if has[heads]), "#{WORK}/#{branch}" ].compact : [ heads ]
+        # Every one is looked at before any is pushed: a push that would be refused moves nothing.
+        to.each do |ref|
+          there = has[ref]
+          next unless there && there != commit && !ancestor?(directory, there, commit)
+
           raise Error, "origin's #{branch} has commits this one lacks (#{there[0, 12]}); it is not forced over"
         end
-
-        begin
-          git(directory, "push", "--quiet", "--no-follow-tags", "origin", "#{commit}:refs/heads/#{branch}")
-        rescue Error => failure
-          raise failure unless landed?(directory, branch, commit) # git can fail after the ref moved
+        to.reject { |ref| has[ref] == commit }.each do |ref|
+          begin
+            git(directory, "push", "--quiet", "--no-follow-tags", "origin", "#{commit}:#{ref}")
+          rescue Error => failure
+            raise failure unless landed?(directory, ref, commit) # git can fail after the ref moved
+          end
         end
         commit
       end
@@ -4324,12 +4347,12 @@ module Gembani
       # repository the job worked in has it when that is further on, or new at `start`. A
       # conflict changes nothing and is the answer: { "conflict" => files }. Otherwise
       # { "head" => commit }, pushed.
-      def add!(name, branch:, commit:, start:, base_branch:, label:, workspace_path: nil)
+      def add!(name, branch:, commit:, start:, base_branch:, label:, workspace_path: nil, work_ref: false)
         directory = own_branch!(name, branch, base_branch)
         refresh(directory, workspace_path)
         raise Error, "#{commit.to_s[0, 12]} is not on origin, nor on a branch of #{name}'s repository on this machine" unless has?(name, commit)
 
-        there = commit_of(directory, "refs/remotes/origin/#{branch}")
+        there = origin_head(directory, branch)
         here = commit_of(directory, "refs/factory/workspace/#{branch}")
         head = here && (there.nil? || ancestor?(directory, there, here)) ? here : there
         head ||= start.to_s if has?(name, start)
@@ -4348,7 +4371,7 @@ module Gembani
 
           git(directory, "commit-tree", tree, "-p", head, "-p", commit, "-m", "Merge #{MachineRole.cut(label.to_s.gsub(/\s+/, ' ').strip, 200)}").strip
         end
-        { "head" => push!(name, branch: branch, commit: made, base_branch: base_branch, workspace_path: workspace_path) }
+        { "head" => push!(name, branch: branch, commit: made, base_branch: base_branch, workspace_path: workspace_path, work_ref: work_ref) }
       end
 
       # When each clone was last brought into step with origin without trouble:
@@ -4367,15 +4390,36 @@ module Gembani
         path(name)
       end
 
-      # Whether origin's branch is at `commit` now; false when origin cannot be asked.
-      def landed?(directory, branch, commit)
-        git(directory, "ls-remote", "--heads", "origin", "refs/heads/#{branch}").split.first == commit
+      # Whether origin's `ref` is at `commit` now; false when origin cannot be asked.
+      def landed?(directory, ref, commit)
+        git(directory, "ls-remote", "origin", ref).lines.map(&:split).find { |_, name| name == ref }&.first == commit
       rescue Error
         false
       end
 
+      # Origin's branches, and the work it keeps beside them (WORK), into this clone.
+      def fetch_origin(directory)
+        git(directory, "fetch", "--quiet", "--prune", "--no-tags", "origin", "+refs/heads/*:refs/remotes/origin/*", "+#{WORK}/*:#{WORK_HERE}/*")
+      end
+
+      # Where origin has one of Lab's own branches, as last fetched: its branch, its work ref, or the one further on
+      # when it has both (a branch somebody pushed to leads; a push that got to only one of them is not lost).
+      def origin_head(directory, branch)
+        branch_at = commit_of(directory, "refs/remotes/origin/#{branch}")
+        work_at = commit_of(directory, "#{WORK_HERE}/#{branch}")
+        return branch_at || work_at unless branch_at && work_at
+
+        ancestor?(directory, branch_at, work_at) ? work_at : branch_at
+      end
+
+      # Origin's refs for a branch now, asked of origin: { ref => commit } for its branch and its work ref, those it has.
+      def origin_refs(directory, branch)
+        wanted = [ "refs/heads/#{branch}", "#{WORK}/#{branch}" ]
+        git(directory, "ls-remote", "origin", *wanted).lines.map(&:split).select { |_, ref| wanted.include?(ref) }.map { |sha, ref| [ ref, sha ] }.to_h
+      end
+
       def refresh(directory, workspace_path)
-        git(directory, "fetch", "--quiet", "--prune", "--no-tags", "origin")
+        fetch_origin(directory)
         Array(workspace_path).reverse.select { |each| !MachineRole.blank?(each) && File.directory?(each) }.each do |each| # the first one's branches win
           git(directory, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", each, "+refs/heads/*:refs/factory/workspace/*")
         end
@@ -4432,17 +4476,17 @@ module Gembani
         name, origin, base = repository.values_at("name", "origin", "base_branch")
         directory = path(name)
         ensure_clone(directory, origin.to_s)
-        heads = git(directory, "ls-remote", "--heads", "origin").lines.map do |line|
-          sha, ref = line.split
-          [ ref.to_s.sub(%r{\Arefs/heads/}, ""), sha ]
-        end.to_h
-        digest = Digest::SHA256.hexdigest(JSON.generate(heads.sort))
+        listed = git(directory, "ls-remote", "origin", "refs/heads/*", "#{WORK}/*").lines.map(&:split)
+        heads = listed.select { |_, ref| ref.to_s.start_with?("refs/heads/") }.map { |sha, ref| [ ref.sub(%r{\Arefs/heads/}, ""), sha ] }.to_h
+        # Work kept beside the branches: said under its branch's name where origin has no branch of that name.
+        work = listed.select { |_, ref| ref.to_s.start_with?("#{WORK}/") }.map { |sha, ref| [ ref.delete_prefix("#{WORK}/"), sha ] }.to_h
+        digest = Digest::SHA256.hexdigest(JSON.generate([ heads.sort, work.sort ]))
         if digest != entry["heads"]
-          git(directory, "fetch", "--quiet", "--prune", "--no-tags", "origin")
+          fetch_origin(directory)
           entry["heads"] = digest
         end
         asked = [ base, *Array(repository["branches"]) ].map(&:to_s)
-        heads.slice(*asked)
+        work.select { |branch, _| branch.match?(OWN_BRANCH) }.merge(heads).slice(*asked)
       end
 
       def ensure_clone(directory, origin)
@@ -4981,7 +5025,8 @@ module Gembani
         raise Refused, "this machine keeps no clones, so it pushes nothing" unless @repositories
 
         repository, base, branch, commit = arguments.values_at("repository", "base_branch", "branch", "commit").map(&:to_s)
-        { "pushed" => @repositories.push!(repository, branch: branch, commit: commit, base_branch: base, workspace_path: workspace_path(arguments["workspace"])) }
+        { "pushed" => @repositories.push!(repository, branch: branch, commit: commit, base_branch: base, workspace_path: workspace_path(arguments["workspace"]),
+                                                      work_ref: arguments["work_ref"] == true) }
       end
 
       # Brings a change into a run's own PR branch, in this machine's clone, and pushes it. A
@@ -4991,7 +5036,7 @@ module Gembani
 
         repository, base, branch, commit, start, label = arguments.values_at("repository", "base_branch", "branch", "commit", "start", "label").map(&:to_s)
         @repositories.add!(repository, branch: branch, commit: commit, start: start, base_branch: base, label: label,
-                                       workspace_path: workspace_path(arguments["workspace"]))
+                                       workspace_path: workspace_path(arguments["workspace"]), work_ref: arguments["work_ref"] == true)
       end
 
       # Where Paneyard has the workspace's repository on this machine, or nil; with gembani's

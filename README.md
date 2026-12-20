@@ -56,6 +56,11 @@ Code moves through GitHub, not through the server. The machine agent keeps its o
 a job starts from origin's base branch, and only the run's own `lab/pr-*` branch is pushed, never forced, never the
 base. Your own checkouts are not touched.
 
+Where the server asks for it (`work_ref` on a push), a run's work is kept on GitHub beside the branches, at
+`refs/factory/work/lab/pr-*`: no branch list shows it and no clone fetches it by itself, and every machine reaches it
+by that name. The rules are the same there (the run's own name only, never forced). A branch of that name is on GitHub
+only once the work is proposed, since a PR needs one, and from then on both are moved together.
+
 The agent's transcript, screen and prompt never leave the machine. The server gets the job's state, its report and
 handoff, and the files a job or check saved. To see what jobs are doing, use `gembani status` or `gembani dashboard`
 on the machine. `gembani preview` runs a repository's `services:` from `factory.yml` on your own machine at a PR's
