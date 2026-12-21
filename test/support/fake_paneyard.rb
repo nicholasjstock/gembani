@@ -67,6 +67,8 @@ module FakePaneyardOrigin
             File.write(File.join(storage, "calls.jsonl"), JSON.generate([ name, call.dig("params", "arguments") ]) + "\\n", mode: "a")
             run = name == "get_run" && File.join(storage, "runs", "\#{File.basename(call.dig('params', 'arguments', 'runId').to_s)}.json")
             found = run && File.file?(run) ? JSON.parse(File.read(run)) : {}
+            listed = File.join(storage, "list_runs.json")
+            found = JSON.parse(File.read(listed)) if name == "list_runs" && File.file?(listed)
             answer = JSON.generate("jsonrpc" => "2.0", "id" => call["id"], "result" => { "content" => [], "structuredContent" => found })
           else
             answer = "ok"

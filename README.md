@@ -325,7 +325,8 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
   with state, port and job slots of its own and no herdr, beside the machine agent, and starts each again when
   it ends. It is separate from the operator's own Paneyard, which is never read or changed: jobs already queued or running there are followed to the end, and new ones go to
   gembani's. `gembani work --own-paneyard` (kept as `GEMBANI_PANEYARD=own`) uses the machine's own instead. `status` says which
-  version runs and whether it answers; `update` moves gembani and its Paneyard together.
+  version runs and whether it answers; `update` moves gembani and its Paneyard together, and (2.13) leaves the Paneyard running while a job is queued or
+  running in it, saying so: the restart then waits for you (`update` again, or restart `work`, once they ended).
 - **The skill** (2.5). The server serves a skill at `/client/skills/gembani`: how an agent works with Factory.
   `setup` and `skill` install it for Claude Code, and for Codex where Codex is; `update` refreshes it. A copy
   you changed or made is left as it is. The skill's text is in the Factory server's repository (Lab), not in this one.

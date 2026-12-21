@@ -215,6 +215,42 @@ class GembaniPaneyardTest < ClientTest
     assert_match "Also installed, no longer used: #{File.join(@versions, @first)}", client("status")
   end
 
+  test "update does not restart a Paneyard that has a job queued or running, and does once none is" do
+    File.write(@file, "GEMBANI_PANEYARD=bundled\n", mode: "a")
+    File.write(@client, File.read(@client).sub(/VERSION = "[^"]+"/, 'VERSION = "2.3"'))
+    start_work
+    wait_for(/Paneyard #{@first[0, 12]} answers/)
+    storage = File.join(@state, "storage")
+    running_at = JSON.parse(File.read(File.join(@state, "running.json")))["pid"]
+    File.write(File.join(storage, "list_runs.json"), JSON.generate("capacity" => { "limit" => 3, "in_flight" => 1 }, "runs" => [ { "runId" => "run-1", "status" => "running" } ]))
+    second = paneyard_commit("two")
+    served = File.join(@sandbox, "served", "gembani")
+    FileUtils.mkdir_p(File.dirname(served))
+    pin(served, second)
+    unit = File.join(@home, ".config/systemd/user/gembani-work.service")
+    FileUtils.mkdir_p(File.dirname(unit))
+    File.write(unit, "# Written by `gembani work --install`\n")
+    tools = File.join(@sandbox, "tools")
+    FileUtils.mkdir_p(tools)
+    calls = File.join(@sandbox, "systemctl-calls")
+    File.write(File.join(tools, "systemctl"), "#!/bin/sh\necho \"$*\" >> #{calls}\n", perm: 0o755)
+    @served = File.read(served)
+
+    said = client("update", "PATH" => "#{tools}:#{ENV['PATH']}")
+    assert_match "Updated gembani from 2.3 to #{Gembani::VERSION}", said
+    assert_match "Installing Paneyard #{second[0, 12]}", said, "the new one is installed all the same"
+    assert_match "1 job queued or running in the Paneyard that runs now (#{@first[0, 12]}): it is not restarted", said
+    assert_no_match "Started `gembani work` again", said
+    assert_not File.exist?(calls), "the service was not restarted"
+    assert_equal running_at, JSON.parse(File.read(File.join(@state, "running.json")))["pid"], "the Paneyard with the job was left as it is"
+    assert_equal 1, Process.kill(0, -running_at), "its process group is alive"
+
+    File.write(File.join(storage, "list_runs.json"), JSON.generate("capacity" => { "limit" => 3, "in_flight" => 0 }, "runs" => []))
+    said = client("update", "PATH" => "#{tools}:#{ENV['PATH']}")
+    assert_match "Started `gembani work` again (#{unit})", said
+    assert_equal [ "--user restart gembani-work.service" ], File.readlines(calls, chomp: true)
+  end
+
   test "the pin is a full commit of nicholasjstock/paneyard, and a machine that runs no jobs is not moved by update" do
     pinned = File.read(PROGRAM)[/^\s*PANEYARD_COMMIT = "([^"]+)"/, 1]
     assert_match(/\A\h{40}\z/, pinned)
