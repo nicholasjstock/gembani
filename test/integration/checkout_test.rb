@@ -231,6 +231,19 @@ class CheckoutTest < ClientTest
     assert_equal [], Dir.children(@checkouts)
   end
 
+  test "a commit pushed beside the branches (refs/factory/work/) and on no branch is fetched from there and checked out exactly" do
+    sha = unpushed("kept beside the branches")
+    run_has(24, result(84, "complete", sim: sha))
+    asked = push_answers(84, sim: sha) do |count|
+      git(@work, "push", "--quiet", "origin", "#{sha}:refs/factory/work/lab/pr-x") if count == 1
+      "on_origin"
+    end
+    path = checkout_work("run", "24")
+    assert_equal [ sha, "kept beside the branches" ], [ git(path, "rev-parse", "HEAD"), File.read(File.join(path, "version.txt")) ]
+    assert_equal "", git(@origin, "for-each-ref", "refs/heads/lab/pr-x"), "GitHub has no branch of it"
+    assert_operator asked.call, :>=, 1
+  end
+
   test "a commit not on GitHub is asked to be pushed, waited for, and checked out exactly, not the branch's head" do
     sha, later = unpushed("as made"), nil
     run_has(20, result(80, "complete", sim: sha))
