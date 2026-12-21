@@ -395,6 +395,73 @@ class MachineClonesTest < ClientTest
     assert_equal 1, @paneyard.queued.size
   end
 
+  test "queue_job's inputs' files are fetched from the server beside the checkouts, verified, read-only, and one already there is not fetched twice" do
+    synced
+    binary = (0..255).to_a.pack("C*") * 300
+    files = [ taken(512, "make-512", "notes/a.txt" => "one\n", "out.bin" => binary), taken(513, "tests-513", "empty" => "") ]
+    arguments = job("lab-1", nil).merge("inputs" => { "key" => "run-7", "checkouts" => [ { "repository" => "sim", "commit" => @start, "workspace" => "sim" } ], "files" => files })
+    arguments["queue_arguments"]["instructions"] = "Read {{LAB_INPUTS}}/make-512/notes/a.txt."
+    worker.execute("queue_job", arguments)
+
+    directory = File.join(@clones, "inputs", "run-7")
+    assert_equal "Read #{directory}/make-512/notes/a.txt.", only(@paneyard.queued)["instructions"]
+    assert_equal "one\n", File.read(File.join(directory, "make-512", "notes", "a.txt"))
+    assert_equal binary, File.binread(File.join(directory, "make-512", "out.bin"))
+    assert_equal "", File.read(File.join(directory, "tests-513", "empty"))
+    assert File.directory?(File.join(directory, "sim-#{@start[0, 12]}", ".git")), "beside the checkout"
+    %w[make-512/notes/a.txt make-512/out.bin tests-513/empty].each { |path| assert_equal 0o444, File.stat(File.join(directory, path)).mode & 0o777, path }
+    assert_empty Dir.glob(File.join(directory, "**", "*.partial"))
+    asked = @server.requests.select { |request| request["method"] == "GET" }
+    assert_equal [ "/machine/results/512/files?path=notes%2Fa.txt", "/machine/results/512/files?path=out.bin", "/machine/results/513/files?path=empty" ], asked.map { |request| request["path"] }
+    assert_equal [ "Bearer #{FakeFactory::TOKEN}" ], asked.map { |request| request["headers"]["authorization"] }.uniq
+
+    # Another job of the same run, and one file changed on the server since: only that one is fetched.
+    files[0] = taken(512, "make-512", "notes/a.txt" => "one\n", "out.bin" => "newer")
+    files_only = job("lab-2", nil).merge("inputs" => { "key" => "run-7", "files" => files })
+    files_only["queue_arguments"]["instructions"] = "In {{LAB_INPUTS}}."
+    worker.execute("queue_job", files_only)
+    assert_equal "In #{directory}.", @paneyard.queued.last["instructions"], "the placeholder is the inputs directory with files alone"
+    assert_equal [ 1, 2, 1 ], [ "notes/a.txt", "out.bin", "empty" ].map { |path| @server.fetched(path) }
+    assert_equal "newer", File.read(File.join(directory, "make-512", "out.bin"))
+  end
+
+  test "a file of the inputs that does not match, is missing, or has an unsafe path queues nothing, and the refusal names it and says why" do
+    synced
+    directory = File.join(@clones, "inputs", "run-7")
+    outside = File.join(@sandbox, "outside")
+    FileUtils.mkdir_p(outside)
+    good = taken(512, "make-512", "a.txt" => "one\n")
+    wrong = taken(512, "make-512", "b.txt" => "two\n").tap { |entry| entry["files"][0]["sha256"] = "0" * 64 }
+    short = taken(512, "make-512", "c.txt" => "three\n").tap { |entry| entry["files"][0]["bytes"] = 2 }
+    missing = taken(512, "make-512", "d.txt" => "four\n").tap { @server.result_files.delete([ 512, "d.txt" ]) }
+    refuse = lambda do |files, words|
+      error = assert_raises(Role::Worker::Refused) { worker.execute("queue_job", job("lab-1", nil).merge("inputs" => { "key" => "run-7", "files" => files })) }
+      assert_match words, error.message
+    end
+
+    refuse.call([ good, wrong ], /\Aresult 512's file b\.txt is not what was said: its SHA-256 is #{Digest::SHA256.hexdigest("two\n")}, not 0{64}\z/)
+    assert_not File.exist?(File.join(directory, "make-512", "b.txt")), "what did not match is not put in place"
+    refuse.call([ short ], /\Aresult 512's file c\.txt is not what was said: more than its 2 bytes came\z/)
+    refuse.call([ missing ], /\Aresult 512's file d\.txt could not be fetched: result 512 has no file d\.txt\z/)
+    assert_empty Dir.glob(File.join(directory, "**", "*.partial"))
+
+    before = @server.requests.size
+    [ "../x", "/etc/passwd", "a//b", "a/./b", "a/..", "", "a/" ].each do |path|
+      refuse.call([ good, { "result" => 512, "directory" => "make-512", "files" => [ { "path" => path, "bytes" => 1, "sha256" => "0" * 64 } ] } ], /is not a relative path inside the inputs/)
+    end
+    [ "..", ".", "a/b", "", nil ].each do |name|
+      refuse.call([ { "result" => 512, "directory" => name, "files" => [] } ], /directory .* is not one path segment/)
+    end
+    refuse.call([ { "result" => "512; rm -rf", "directory" => "x", "files" => [] } ], /is not a result's id/)
+    assert_equal before, @server.requests.size, "an unsafe path is refused before anything is fetched"
+
+    # A symlink in the inputs directory is not followed out of it.
+    File.symlink(outside, File.join(directory, "linked"))
+    refuse.call([ taken(514, "linked", "e.txt" => "five\n") ], /\Aresult 514's file e\.txt would go through a symlink \(#{Regexp.escape(directory)}\/linked\), out of the inputs directory\z/)
+    assert_empty Dir.children(outside)
+    assert_empty @paneyard.queued, "never queued with part of its inputs"
+  end
+
   test "push_branch and add_to_branch come from the server as commands and go back as results; one refused is said, and nothing happened" do
     synced
     job_commit = commit_on(@checkout, "paneyard/job-1", { "job.txt" => "work" })
@@ -447,7 +514,15 @@ class MachineClonesTest < ClientTest
   end
 
   def worker
-    Role::Worker.new(paneyard: paneyard_client, repositories: repositories)
+    Role::Worker.new(paneyard: paneyard_client, repositories: repositories,
+                     server: Role::ServerClient.new(url: @server.url, token: FakeFactory::TOKEN, timeout: 5))
+  end
+
+  # What `files` says of one result's files, as the server holds them (FakeFactory#result_files).
+  def taken(result, directory, files)
+    files.each { |path, bytes| @server.result_files[[ result, path ]] = bytes }
+    { "result" => result, "directory" => directory,
+      "files" => files.map { |path, bytes| { "path" => path, "bytes" => bytes.bytesize, "sha256" => Digest::SHA256.hexdigest(bytes) } } }
   end
 
   def bundled_worker(before: nil)

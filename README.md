@@ -254,6 +254,46 @@ pushes with your git credentials), curl and tar (to install gembani's own Paneya
 (`/usr/share/zoneinfo`; on a minimal server or container, `sudo apt install tzdata`), and the coding
 agents the jobs run (`claude`, `codex`) on the PATH; `gh` signed in is reported to the server where it is.
 
+### Running jobs: 2.12, the files of the results a job or a check takes
+
+A result of a run is commits and files (what a command left in `$FACTORY_OUT`, what a job left as artifacts). Files
+went up from a machine already (`POST /machine/artifacts`, `POST /machine/check_artifacts`); from 2.12 the machine
+agent also brings them down, for a later job or check that takes the result. This is the wire, as the server must
+speak it:
+
+- **The capability.** The agent reports `capabilities.input_files: true` (in its `machine` event). The server sends
+  `files` only to a machine that says so; an older agent ignores the key.
+- **What the server sends.** `queue_job`'s `arguments.inputs` (`key`, `checkouts`) may also hold `files`, and
+  `run_check`'s `arguments` may hold `inputs` with `key` and `files` (a check's `checkouts` are not read). `key` is the
+  run's, `run-<number>`, for both. `files` is a list, one entry per result taken, plain data and never a command:
+
+  ```json
+  { "result": 512, "directory": "make-512",
+    "files": [ { "path": "notes/a.txt", "bytes": 4, "sha256": "<64 lowercase hex>" } ] }
+  ```
+
+  `result` is a positive integer, `bytes` a non-negative integer, `directory` one path segment the server chose.
+- **What the agent asks.** For each file, `GET /machine/results/<result>/files?path=<path>` (the path URL-encoded as
+  a form value) with `Authorization: Bearer <the machine's token>`, as its other calls. The answer is `200` with the
+  file's bytes as the body and `X-Sha256`; anything else is a refusal, whose JSON `error` is passed on in the agent's
+  words. A server that does not answer (or answers 5xx) is asked 3 times.
+- **Where they go.** `<inputs directory>/<directory>/<path>`, where the inputs directory is the run's own
+  (`<repos>/inputs/<key>`, beside any checkouts). `directory` and every `path` are checked before anything is
+  fetched: relative, no empty, `.` or `..` segment; one that fails is refused, not cleaned up. Nothing is written
+  through a symlink. A file is written to `<its place>.partial`, a piece at a time, and moved into place only when its
+  size and SHA-256 are what `files` said (what is verified is what was written, not the `X-Sha256` header); it is
+  made read-only (`0444`). A file already there with that size and SHA-256 is not fetched again.
+- **How the job or check is told.** A job: `{{LAB_INPUTS}}` in its instructions is replaced with the inputs
+  directory, whether the inputs hold checkouts, files or both. A check: its command is given `$FACTORY_IN`, the inputs
+  directory, beside `$FACTORY_OUT`, and only when the check has `inputs`.
+- **All or nothing.** If any file cannot be fetched or does not match, nothing is queued or run: the command's
+  `command_result` is `"ok": false, "class": "refused"`, as for any job or check that could not start, and its
+  `error` names the file and why, for example `result 512's file b.txt is not what was said: its SHA-256 is ..., not
+  ...`, `result 512's file d.txt could not be fetched: <the server's error>`, or `result 512's file "../x" is not a
+  relative path inside the inputs (no empty, . or .. segment)`. Files that were verified before the one that failed
+  stay in the inputs directory.
+- **How long it is kept.** As an inputs directory with checkouts: the agent makes it and does not remove it.
+
 ### Running jobs: 2.8, the machine agent is gembani's own
 
 `gembani work` runs gembani's own Paneyard and gembani's own machine agent, each started again when it ends.

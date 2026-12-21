@@ -273,7 +273,8 @@ class MachineAgentTest < ClientTest
 
   test "capabilities say each tool, whether gh is signed in, whether Paneyard answers, and gembani's own Paneyard" do
     found = Role::Capabilities.discover(paneyard: paneyard_client, bundled: "c7c99b9af6a5844f2a7f13f971d3ce835cbca39b")
-    assert_equal %w[git gh claude codex paneyard trials work_refs], found.keys
+    assert_equal %w[git gh claude codex paneyard trials work_refs input_files], found.keys
+    assert_equal true, found["input_files"], "queue_job's and run_check's inputs take files: the files of the results taken are fetched here"
     assert_equal true, found["work_refs"], "push_branch and add_to_branch take work_ref: a run's work kept beside origin's branches"
     assert_equal true, found["trials"], "it takes a start_run's factory_file: its checks read a trial's command from a copy here"
     assert_match(/\Agit version/, found["git"]["version"])

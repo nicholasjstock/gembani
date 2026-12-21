@@ -9,8 +9,8 @@ require "securerandom"
 require "uri"
 
 # One request at a time. The block is given (method, path, headers, body) and returns
-# [ status, content type, body ], or nil to hang up without answering (an answer lost on
-# the way back).
+# [ status, content type, body ] (and, fourth, more headers), or nil to hang up without
+# answering (an answer lost on the way back).
 class TinyHttp
   attr_reader :url
 
@@ -50,23 +50,25 @@ class TinyHttp
     end
     body = client.read(headers["content-length"].to_i).to_s
     method, path = request_line.split(" ")
-    status, type, said = @answer.call(method, path, headers, body)
+    status, type, said, more = @answer.call(method, path, headers, body)
     return if status.nil?
 
     said = said.to_s.b
-    client.write("HTTP/1.1 #{status}\r\nContent-Type: #{type}\r\nContent-Length: #{said.bytesize}\r\nConnection: close\r\n\r\n".b + said)
+    more = more.to_h.map { |name, value| "#{name}: #{value}\r\n" }.join
+    client.write("HTTP/1.1 #{status}\r\nContent-Type: #{type}\r\nContent-Length: #{said.bytesize}\r\n#{more}Connection: close\r\n\r\n".b + said)
   end
 end
 
 # The Factory server as a machine sees it: POST /machine/commands, /machine/events,
-# /machine/artifacts and /machine/check_artifacts, each with the machine's token. A
+# /machine/artifacts and /machine/check_artifacts, and GET /machine/results/<id>/files (the
+# files of a result, `result_files`: { [ id, path ] => bytes }), each with the machine's token. A
 # command is handed out until an event says how it went; each event is taken once, by its
 # number, as the server's MachineEvents takes them.
 class FakeFactory
   TOKEN = "fm_test_machine"
 
   attr_reader :requests, :events, :uploads, :claims
-  attr_accessor :commands, :budget_drivers, :repositories
+  attr_accessor :commands, :budget_drivers, :repositories, :result_files
   # `down`: it answers 503 to everything. `deaf` (an event kind): events of that kind are
   # taken, and the answer is lost on the way back.
   attr_accessor :down, :deaf
@@ -81,6 +83,7 @@ class FakeFactory
     @commands = []
     @budget_drivers = []
     @repositories = []
+    @result_files = {}
     @http = TinyHttp.new { |*request| answer(*request) }
   end
 
@@ -135,9 +138,19 @@ class FakeFactory
       @uploads << query.merge("bytes" => body, "route" => route)
       [ "204 No Content", "text/plain", "" ]
     else
+      if method == "GET" && (result = route[%r{\A/machine/results/(\d+)/files\z}, 1])
+        bytes = result_files[[ result.to_i, query["path"] ]] or return json(404, "error" => "result #{result} has no file #{query['path']}")
+        return [ "200 OK", "application/octet-stream", bytes, { "X-Sha256" => Digest::SHA256.hexdigest(bytes) } ]
+      end
       json(404, "error" => "no such page")
     end
   end
+
+  # How many times a result's file was asked for.
+  def fetched(path)
+    requests.count { |request| request["method"] == "GET" && request["path"].include?("path=#{URI.encode_www_form_component(path)}") }
+  end
+  public :fetched
 
   def json(status, value)
     [ "#{status} X", "application/json", JSON.generate(value) ]
