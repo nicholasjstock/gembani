@@ -306,6 +306,49 @@ class MachineChecksTest < ClientTest
     assert_not File.exist?(File.join(@checks_root, "check-step-4")), "nothing was started"
   end
 
+  test "a check's inputs' files are fetched, verified and read-only, and its command is given $FACTORY_IN; without inputs it has none" do
+    publish("commands" => { "tests" => 'echo "in=${FACTORY_IN:-none}"; test -z "$FACTORY_IN" || cat "$FACTORY_IN/make-512/notes/a.txt"' })
+    machine = agent
+    machine.turn
+    @server.result_files[[ 512, "notes/a.txt" ]] = "from-the-result\n"
+    files = [ { "result" => 512, "directory" => "make-512", "files" => [ { "path" => "notes/a.txt", "bytes" => 16, "sha256" => Digest::SHA256.hexdigest("from-the-result\n") } ] } ]
+    @server.add_command("check-step-1", "run_check", check_arguments(@start, key: "check-step-1").merge("inputs" => { "key" => "run-7", "files" => files }))
+    @server.add_command("check-step-2", "run_check", check_arguments(@start, key: "check-step-2"))
+    ended = settle(machine, "check-step-1")
+    plain = settle(machine, "check-step-2")
+
+    directory = File.join(@clones, "inputs", "run-7")
+    assert_equal "passed", ended["state"], ended["log"]
+    assert_match "in=#{directory}\nfrom-the-result\n", ended["log"]
+    assert_equal 0o444, File.stat(File.join(directory, "make-512", "notes", "a.txt")).mode & 0o777
+    assert_match "in=none", plain["log"], "only a check with inputs has $FACTORY_IN"
+
+    # Another check of the run takes the same file: it is there, and is not fetched again.
+    @server.add_command("check-step-3", "run_check", check_arguments(@start, key: "check-step-3").merge("inputs" => { "key" => "run-7", "files" => files }))
+    assert_match "from-the-result", settle(machine, "check-step-3")["log"]
+    assert_equal 1, @server.fetched("notes/a.txt")
+  end
+
+  test "a check whose inputs' file does not match, is missing, or has an unsafe path is not started, and the refusal names the file and says why" do
+    publish("commands" => { "tests" => "echo ran" })
+    machine = agent
+    machine.turn
+    @server.result_files[[ 512, "a.txt" ]] = "one\n"
+    file = ->(path, sha256: Digest::SHA256.hexdigest("one\n")) { [ { "result" => 512, "directory" => "make-512", "files" => [ { "path" => path, "bytes" => 4, "sha256" => sha256 } ] } ] }
+    { "check-step-1" => file.call("a.txt", sha256: "f" * 64), "check-step-2" => file.call("gone.txt"), "check-step-3" => file.call("../../a.txt") }.each do |key, files|
+      @server.add_command(key, "run_check", check_arguments(@start, key: key).merge("inputs" => { "key" => "run-7", "files" => files }))
+    end
+    machine.turn
+
+    said = @server.results.select { |result| result["key"].start_with?("check-step-") }.map { |result| result.values_at("ok", "class", "error") }
+    assert_equal [ false, "refused", "result 512's file a.txt is not what was said: its SHA-256 is #{Digest::SHA256.hexdigest("one\n")}, not #{'f' * 64}" ], said[0]
+    assert_equal [ false, "refused", "result 512's file gone.txt could not be fetched: result 512 has no file gone.txt" ], said[1]
+    assert_equal [ false, "refused", "result 512's file \"../../a.txt\" is not a relative path inside the inputs (no empty, . or .. segment)" ], said[2]
+    assert_empty Dir.glob(File.join(@checks_root, "check-step-*")), "nothing was started"
+    assert_empty Dir.glob(File.join(@clones, "inputs", "**", "*")).select { |path| File.file?(path) }, "and no file is left in place"
+    assert_not @server.kinds.include?("check")
+  end
+
   private
 
   def check_arguments(commit, name: "tests", key: "check-step-1")
@@ -329,14 +372,16 @@ class MachineChecksTest < ClientTest
   end
 
   def worker
-    Role::Worker.new(paneyard: Role::Paneyard.new(url: @paneyard.url, timeout: 5), repositories: repositories, checks: checks, trials: trials)
+    Role::Worker.new(paneyard: Role::Paneyard.new(url: @paneyard.url, timeout: 5), repositories: repositories, checks: checks, trials: trials,
+                     server: Role::ServerClient.new(url: @server.url, token: FakeFactory::TOKEN, timeout: 5))
   end
 
   def agent
     state = Role::State.new(@state_file)
     kept = Role::Repositories.new(root: @clones, state: state, every: 0, local_commands: @local)
-    Role::Agent.new(server: Role::ServerClient.new(url: @server.url, token: FakeFactory::TOKEN, timeout: 5), state: state,
-                    worker: Role::Worker.new(paneyard: Role::Paneyard.new(url: @paneyard.url, timeout: 5), repositories: kept, checks: checks, trials: trials),
+    server = Role::ServerClient.new(url: @server.url, token: FakeFactory::TOKEN, timeout: 5)
+    Role::Agent.new(server: server, state: state,
+                    worker: Role::Worker.new(paneyard: Role::Paneyard.new(url: @paneyard.url, timeout: 5), repositories: kept, checks: checks, trials: trials, server: server),
                     repositories: kept, checks: checks, capabilities: -> { {} }, disk: -> { nil }, log: ->(line) { @said << line }, trials: trials)
   end
 

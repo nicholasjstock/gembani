@@ -46,7 +46,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.11"
+  VERSION = "2.12"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -3776,7 +3776,7 @@ module Gembani
       hash.reject { |key, _| keys.include?(key) }
     end
 
-    # The server, as the agent reaches it: four calls, each with the machine's token and
+    # The server, as the agent reaches it: five calls, each with the machine's token and
     # nothing else (no version header: bin/machine sent none, and the server answers a
     # request without one). The machine always dials out; the server never calls it.
     class ServerClient
@@ -3810,6 +3810,24 @@ module Gembani
       # One file a check's command left behind, kept with its step.
       def upload_check(key, path, bytes, sha256)
         post("/machine/check_artifacts?#{URI.encode_www_form(key: key, path: path)}", bytes, "application/octet-stream", "X-Sha256" => sha256)
+      end
+
+      # One file of a result a job or a check here takes: its bytes, given to the block a piece
+      # at a time (never held whole). Returns the X-Sha256 the server said with them.
+      def result_file(result, path)
+        uri = URI("#{@url}/machine/results/#{Integer(result)}/files?#{URI.encode_www_form(path: path)}")
+        request = Net::HTTP::Get.new(uri, { "Authorization" => "Bearer #{@token}" })
+        Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", open_timeout: 5, read_timeout: @timeout) do |http|
+          http.request(request) do |response|
+            next answer(response) unless response.code.to_i == 200 # the server's refusal, in its own words
+
+            response.read_body { |piece| yield piece }
+            return response["X-Sha256"]
+          end
+        end
+        raise Refused, "the server answered without the file"
+      rescue SystemCallError, SocketError, Timeout::Error, EOFError, IOError, OpenSSL::SSL::SSLError => error
+        raise Unreachable, "#{@url} did not answer: #{error.message}"
       end
 
       private
@@ -4151,6 +4169,8 @@ module Gembani
         found["trials"] = true
         # push_branch and add_to_branch take `work_ref`: a run's work kept on origin beside its branches (Repositories::WORK).
         found["work_refs"] = true
+        # queue_job's and run_check's `inputs` take `files`: the files of the results taken, fetched here (InputFiles).
+        found["input_files"] = true
         found
       end
 
@@ -4715,6 +4735,116 @@ module Gembani
       end
     end
 
+    # The files of the results a job or a check takes (what a command left in $FACTORY_OUT, what
+    # a job left as artifacts), brought down beside any checkouts: the server says which
+    # (`files`, plain data: a result, a directory name, and each file's path, size and
+    # SHA-256), the machine asks for each (ServerClient#result_file) and keeps one only when
+    # it is what was said. All of them, or Error naming the file and why.
+    module InputFiles
+      class Error < StandardError; end
+
+      SHA256 = /\A[0-9a-f]{64}\z/.freeze
+      ATTEMPTS = 3
+
+      # What `files` asks for, each checked before anything is fetched:
+      # [ { "result", "path" (as said), "target", "bytes", "sha256" } ].
+      def self.plan(files, root)
+        raise Error, "the inputs' files are not a list" unless files.nil? || files.is_a?(Array)
+
+        Array(files).flat_map do |entry|
+          entry = entry.is_a?(Hash) ? entry : {}
+          result, directory = entry.values_at("result", "directory")
+          raise Error, "#{result.inspect} is not a result's id" unless result.is_a?(Integer) && result.positive?
+          raise Error, "result #{result}'s directory #{directory.inspect} is not one path segment" unless segments(directory)&.size == 1
+          raise Error, "result #{result}'s files are not a list" unless entry["files"].is_a?(Array)
+
+          entry["files"].map do |file|
+            file = file.is_a?(Hash) ? file : {}
+            path, bytes, sha256 = file.values_at("path", "bytes", "sha256")
+            said = "result #{result}'s file #{path.inspect}"
+            raise Error, "#{said} is not a relative path inside the inputs (no empty, . or .. segment)" unless segments(path)
+            raise Error, "#{said} has no size and SHA-256" unless bytes.is_a?(Integer) && bytes >= 0 && sha256.is_a?(String) && sha256.match?(SHA256)
+
+            { "result" => result, "path" => path, "target" => File.join(root, directory, path), "bytes" => bytes, "sha256" => sha256 }
+          end
+        end
+      end
+
+      # The segments of a path as an upload's is taken on the server, or nil: relative, and
+      # no segment empty, "." or "..". Never cleaned up into something else.
+      def self.segments(path)
+        return nil unless path.is_a?(String) && !path.empty? && !path.include?("\0")
+
+        found = path.split("/", -1)
+        found if found.none? { |segment| segment.empty? || segment == "." || segment == ".." }
+      end
+
+      # Every file of `files` under `root`, read-only. One already there with the right
+      # SHA-256 is not asked for again.
+      def self.fetch!(server, files, root)
+        plan(files, root).each do |file|
+          said = "result #{file['result']}'s file #{file['path']}"
+          inside!(file["target"], root, said)
+          next File.chmod(0o444, file["target"]) if same?(file["target"], file)
+
+          FileUtils.mkdir_p(File.dirname(file["target"]))
+          partial = "#{file['target']}.partial"
+          begin
+            download(server, file, partial, said)
+            File.chmod(0o444, partial)
+            File.rename(partial, file["target"])
+          ensure
+            FileUtils.rm_f(partial)
+          end
+        end
+      rescue SystemCallError => error
+        raise Error, "the inputs' files could not be written: #{error.message}"
+      end
+
+      # No symlink on the way from the inputs directory to the file, nor in its place:
+      # nothing is written, or read, through one.
+      def self.inside!(target, root, said)
+        at = root
+        target.delete_prefix("#{root}/").split("/").each do |segment|
+          at = File.join(at, segment)
+          raise Error, "#{said} would go through a symlink (#{at}), out of the inputs directory" if File.symlink?(at)
+        end
+        raise Error, "#{said} has a directory in its place" if File.directory?(target)
+      end
+
+      def self.same?(target, file)
+        File.file?(target) && File.size(target) == file["bytes"] && Digest::SHA256.file(target).hexdigest == file["sha256"]
+      end
+
+      # To `partial`, a piece at a time, and kept only when its size and SHA-256 are what was said.
+      def self.download(server, file, partial, said)
+        attempt = 0
+        begin
+          attempt += 1
+          digest = Digest::SHA256.new
+          size = 0
+          File.open(partial, "wb") do |out|
+            server.result_file(file["result"], file["path"]) do |piece|
+              size += piece.bytesize
+              raise Error, "#{said} is not what was said: more than its #{file['bytes']} bytes came" if size > file["bytes"]
+
+              digest << piece
+              out.write(piece)
+            end
+          end
+        rescue ServerClient::Unreachable => error
+          retry if attempt < ATTEMPTS
+          raise Error, "#{said} could not be fetched: #{error.message}"
+        rescue ServerClient::Refused => error
+          raise Error, "#{said} could not be fetched: #{error.message}"
+        end
+        raise Error, "#{said} is not what was said: #{size} bytes came, not #{file['bytes']}" unless size == file["bytes"]
+        return if digest.hexdigest == file["sha256"]
+
+        raise Error, "#{said} is not what was said: its SHA-256 is #{digest.hexdigest}, not #{file['sha256']}"
+      end
+    end
+
     # A repository's named command run on a commit, on this machine (Lab's MachineRole::Checks
     # and what it used of CheckCommand): in a scratch clone of the machine's own clone (`git
     # clone --shared`, which only reads it), checked out at that commit, in a process group of
@@ -4724,7 +4854,8 @@ module Gembani
     #
     # Each check is a directory under the root, by the key the server gave it: the command, the
     # script around it, its log, its pid files, and $FACTORY_OUT, whose files go up with how it
-    # ended. A check that serves (`serve: true`, the last piece of a run) is given $FACTORY_PORT
+    # ended. A check that takes files of earlier results is given $FACTORY_IN, the directory
+    # they are in (read-only). A check that serves (`serve: true`, the last piece of a run) is given $FACTORY_PORT
     # and kept up until the server says its run was stopped (stop!), a day at most. That is a
     # run's own server, on the run's machine: previews (Preview, `gembani preview`) are a
     # person's, are kept elsewhere and share nothing with it.
@@ -4764,8 +4895,9 @@ module Gembani
         File.exist?(file(key, "pid")) || File.exist?(file(key, "status"))
       end
 
-      # `source`: the machine's clone holding `commit`.
-      def start!(key, source:, command:, commit:, base_branch:, serve: false)
+      # `source`: the machine's clone holding `commit`. `inputs`: the directory of the files it
+      # takes ($FACTORY_IN), when it takes any.
+      def start!(key, source:, command:, commit:, base_branch:, serve: false, inputs: nil)
         directory = directory(key)
         FileUtils.mkdir_p(directory)
         FileUtils.rm_f([ file(key, "status"), file(key, "log"), file(key, "pid"), file(key, "port"), file(key, "command.pid") ])
@@ -4787,7 +4919,7 @@ module Gembani
         FileUtils.rm_rf(file(key, "out"))
         own = ENV.keys.grep(OWN_SETTINGS).map { |name| [ name, nil ] }.to_h
         port = port(key)
-        environment = own.merge("REPO" => source, "BASE" => base_branch, "COMMIT" => commit, "FACTORY_OUT" => file(key, "out"),
+        environment = own.merge("REPO" => source, "BASE" => base_branch, "COMMIT" => commit, "FACTORY_OUT" => file(key, "out"), "FACTORY_IN" => inputs,
                                 "GIT_TERMINAL_PROMPT" => "0", "RAILS_ENV" => nil, "FACTORY_PORT" => port && port.to_s)
         pid = Process.spawn(environment, "sh", file(key, "run.sh"), chdir: directory, pgroup: true,
                             in: File::NULL, out: [ file(key, "log"), "a" ], err: [ :child, :out ])
@@ -4892,9 +5024,12 @@ module Gembani
       # makes one as a job needs it). `before`: the Paneyard this machine used before that
       # one, if it still answers: its runs are followed (and called off) there to the end,
       # and nothing new is sent to it. `trials`: the copies of factory.yml a run was started
-      # from (Trials), which a check with `trial` reads its command from.
-      def initialize(paneyard: Paneyard.new(timeout: 30), repositories: nil, checks: nil, workspaces: nil, bundled: !workspaces.nil?, before: nil, trials: nil)
+      # from (Trials), which a check with `trial` reads its command from. `server`: where the
+      # files of the results a job or a check takes are fetched from (ServerClient).
+      def initialize(paneyard: Paneyard.new(timeout: 30), repositories: nil, checks: nil, workspaces: nil, bundled: !workspaces.nil?, before: nil, trials: nil,
+                     server: nil)
         @paneyard = paneyard
+        @server = server
         @repositories = repositories
         @checks = checks
         @workspaces = workspaces
@@ -4911,7 +5046,7 @@ module Gembani
         raise Refused, "this machine does not know how to #{op.to_s.inspect}; it knows #{OPS.join(', ')}" unless OPS.include?(op)
 
         send(op, arguments.to_h)
-      rescue Paneyard::Unreachable, Paneyard::ToolError, Repositories::Error, Checks::Error => error
+      rescue Paneyard::Unreachable, Paneyard::ToolError, Repositories::Error, Checks::Error, InputFiles::Error => error
         raise Refused, error.message
       rescue Paneyard::NoAnswer => error
         raise NoAnswer, error.message
@@ -4942,7 +5077,9 @@ module Gembani
         # With the brief files where this machine's Paneyard takes them.
         queue_arguments = @paneyard.with_brief(arguments.fetch("queue_arguments").to_h, arguments["brief"]).merge("clientKey" => key)
         if (inputs = arguments["inputs"]) # after the brief, whose instructions name the checkouts too
-          queue_arguments["instructions"] = queue_arguments["instructions"].to_s.gsub(InputCheckouts::PLACEHOLDER, reference_checkouts(inputs.to_h))
+          directory = reference_checkouts(inputs.to_h)
+          input_files(inputs.to_h, directory) # all of them, or nothing is queued
+          queue_arguments["instructions"] = queue_arguments["instructions"].to_s.gsub(InputCheckouts::PLACEHOLDER, directory)
         end
         prepare_workspace(arguments, queue_arguments) if bundled?
         attempt = 0
@@ -4975,12 +5112,7 @@ module Gembani
       # this machine's own clones under its own directory. The server names a repository and
       # a commit, never a path. Returns the directory they are in.
       def reference_checkouts(inputs)
-        raise Refused, "this machine keeps no clones, so it has none of the other project's work to give the job" unless @repositories
-
-        key = inputs["key"].to_s
-        raise Refused, "#{key.inspect} is not a run's key" unless key.match?(/\Arun-\d+\z/)
-
-        directory = @repositories.inputs_directory(key)
+        directory = inputs_directory(inputs)
         Array(inputs["checkouts"]).each do |checkout|
           name, commit, workspace = checkout.to_h.values_at("repository", "commit", "workspace")
           unless name.to_s.match?(Repositories::NAME) && commit.to_s.match?(Repositories::COMMIT)
@@ -4992,6 +5124,26 @@ module Gembani
           InputCheckouts.clone!(@repositories.path(name), commit, File.join(directory, InputCheckouts.directory_name(name, commit)))
         end
         directory
+      end
+
+      # A run's own inputs directory on this machine, by the key the server gave it.
+      def inputs_directory(inputs)
+        raise Refused, "this machine keeps no clones, so it has none of the other project's work to give the job" unless @repositories
+
+        key = inputs["key"].to_s
+        raise Refused, "#{key.inspect} is not a run's key" unless key.match?(/\Arun-\d+\z/)
+
+        @repositories.inputs_directory(key)
+      end
+
+      # The files of the results taken (inputs' `files`), fetched from the server into
+      # `directory`, each verified and read-only (InputFiles). Refused, naming the file and
+      # why, when one cannot be had: nothing is then queued or run.
+      def input_files(inputs, directory)
+        return if MachineRole.blank?(inputs["files"])
+        raise Refused, "this machine's agent was given no server to fetch the inputs' files from" unless @server
+
+        InputFiles.fetch!(@server, inputs["files"], directory)
       end
 
       def paneyard_of(via)
@@ -5039,7 +5191,12 @@ module Gembani
         else
           trial_command(arguments["trial"], name)
         end
-        @checks.start!(key, source: @repositories.path(repository), command: command["run"], commit: commit, base_branch: base, serve: arguments["serve"] == true)
+        if (inputs = arguments["inputs"]) # the files of the results it takes (no checkouts): all of them, or it is not started
+          taken = inputs_directory(inputs.to_h)
+          input_files(inputs.to_h, taken)
+        end
+        @checks.start!(key, source: @repositories.path(repository), command: command["run"], commit: commit, base_branch: base, serve: arguments["serve"] == true,
+                            inputs: taken)
         { "started" => true, "run" => command["run"], "from" => command["from"], "port" => @checks.port(key),
           "trial_sha256" => command["sha256"] }.reject { |_, value| value.nil? }
       end
@@ -5421,9 +5578,10 @@ module Gembani
       workspaces = (Workspaces.new(root: File.expand_path(workspaces_root), repositories: repositories) if bundled && workspaces_root)
       checks = Checks.new(root: File.expand_path(Gembani.env("CHECKS") || Checks::DIRECTORY))
       trials = Trials.new
+      server = ServerClient.new(url: settings.url, token: settings.token)
       worker = Worker.new(paneyard: Paneyard.new(url: paneyard_url, timeout: 30), repositories: repositories, checks: checks, workspaces: workspaces,
-                          bundled: !bundled.nil?, before: before, trials: trials)
-      Agent.new(server: ServerClient.new(url: settings.url, token: settings.token), state: state, worker: worker, repositories: repositories, checks: checks,
+                          bundled: !bundled.nil?, before: before, trials: trials, server: server)
+      Agent.new(server: server, state: state, worker: worker, repositories: repositories, checks: checks,
                 capabilities: -> { Capabilities.discover(paneyard: Paneyard.new(url: paneyard_url, timeout: 5), bundled: bundled) },
                 disk: -> { Disk.measure(state_file) }, log: ->(line) { out.puts line }, trials: trials).run
     end
