@@ -46,11 +46,11 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.12"
+  VERSION = "2.13"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
-  PANEYARD_COMMIT = "c7c99b9af6a5844f2a7f13f971d3ce835cbca39b"
+  PANEYARD_COMMIT = "651414a2498a8616deb0b02d0b2936b0923be34d"
 
   USAGE = <<~TEXT
     #{PROGRAM} #{VERSION}: use Factory from this machine.
@@ -5864,6 +5864,15 @@ module Gembani
       running = own.running
       return if !replaced && running && running["commit"] == File.read(target)[/^\s*PANEYARD_COMMIT = "(\h+)"/, 1]
 
+      # A restart ends the Paneyard's server for a while (its migration, its start): a job
+      # running then loses its calls to it. So it waits until no job is queued or running.
+      jobs = jobs_in_flight(running)
+      if jobs.positive?
+        @out.puts "#{jobs} job#{'s' if jobs != 1} queued or running in the Paneyard that runs now (#{running['commit'].to_s[0, 12]}): it is not restarted, so they end where they are. " \
+          "Run `#{PROGRAM} update` again once they have ended, or restart `#{PROGRAM} work` then; it then runs #{PROGRAM} #{newer} and its Paneyard."
+        return
+      end
+
       unit = service
       if File.exist?(unit.path)
         run_service_commands(unit.restart_commands)
@@ -6225,6 +6234,17 @@ module Gembani
       lines << "  It cannot start here: #{OwnPaneyard::NO_ZONEINFO}." unless OwnPaneyard.zoneinfo?
       own.others.each { |at| lines << "  Also installed, no longer used: #{own.checkout(at)} (remove it once no job of it runs)." }
       lines
+    end
+
+    # Jobs queued or running in the Paneyard `running` (OwnPaneyard#running) says is up: what
+    # list_runs counts as in flight (its capacity) or lists as active. 0 when it does not answer.
+    def jobs_in_flight(running)
+      return 0 unless running && running["url"]
+
+      found = MachineRole::Paneyard.new(url: running["url"], timeout: 10).call("list_runs", {})
+      [ found.dig("capacity", "in_flight").to_i, Array(found["runs"]).size ].max
+    rescue MachineRole::Paneyard::Error
+      0
     end
 
     # `work --prepare`: the pinned Paneyard installed, nothing started (what `update` runs with the new program).
