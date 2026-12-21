@@ -3744,10 +3744,20 @@ module Gembani
   #   as: `bin/gembani version` writes the file again and says the version it now runs, and
   #   moving runs `bin/gembani work` again.
   class Movement
+    # `paneyard`: gembani's own Paneyard that `work` runs beside the agent (MachineRole::Paneyard),
+    # which moving stops and starts again; nil when `work` runs none.
+    attr_accessor :paneyard
+
     def initialize(program: File.realpath(__FILE__), running: VERSION, server: nil)
       @program = program
       @running = running
       @server = server
+    end
+
+    # Jobs queued or running in that Paneyard, the agent's or not: moving waits for none, as
+    # `update` does before it restarts it. 0 with no Paneyard, or one that does not answer.
+    def busy
+      @paneyard ? @paneyard.in_flight : 0
     end
 
     # The newer version's number, or nil (none, or it could not be asked: tried again later).
@@ -4094,6 +4104,15 @@ module Gembani
 
       def list_runs(workspace:, limit: 30)
         call("list_runs", workspace: workspace, includeFinished: true, limit: limit).fetch("runs")
+      end
+
+      # Jobs queued or running here: what list_runs counts as in flight (its capacity) or lists
+      # as active. 0 when it does not answer.
+      def in_flight
+        found = call("list_runs", {})
+        [ found.dig("capacity", "in_flight").to_i, Array(found["runs"]).size ].max
+      rescue Error
+        0
       end
 
       # Every registered workspace, as list_workspaces answers.
@@ -5455,6 +5474,15 @@ module Gembani
       def ready_to_move
         return unless @moving && @state.watching.empty? && (@state["checks"] || {}).empty? && @state.outbox.empty?
 
+        # Moving restarts gembani's own Paneyard: not while a job is queued or running there, one
+        # this agent does not follow included (queued by hand, or by an agent before it).
+        busy = @movement.busy
+        if busy.positive?
+          say("#{busy} job#{'s' if busy != 1} queued or running in Paneyard: it moves once they have ended") unless busy == @busy_said
+          @busy_said = busy
+          return
+        end
+
         say("nothing runs: moving to gembani #{@moving}")
         @move_ready = true
       end
@@ -5706,6 +5734,7 @@ module Gembani
       checks = Checks.new(root: File.expand_path(Gembani.env("CHECKS") || Checks::DIRECTORY))
       trials = Trials.new
       server = ServerClient.new(url: settings.url, token: settings.token)
+      movement.paneyard = Paneyard.new(url: paneyard_url, timeout: 10) if movement && bundled && paneyard_url
       worker = Worker.new(paneyard: Paneyard.new(url: paneyard_url, timeout: 30), repositories: repositories, checks: checks, workspaces: workspaces,
                           bundled: !bundled.nil?, before: before, trials: trials, server: server)
       Agent.new(server: server, state: state, worker: worker, repositories: repositories, checks: checks,
@@ -6357,10 +6386,7 @@ module Gembani
     def jobs_in_flight(running)
       return 0 unless running && running["url"]
 
-      found = MachineRole::Paneyard.new(url: running["url"], timeout: 10).call("list_runs", {})
-      [ found.dig("capacity", "in_flight").to_i, Array(found["runs"]).size ].max
-    rescue MachineRole::Paneyard::Error
-      0
+      MachineRole::Paneyard.new(url: running["url"], timeout: 10).in_flight
     end
 
     # `work --prepare`: the pinned Paneyard installed, nothing started (what `update` runs with the new program).

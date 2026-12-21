@@ -24,10 +24,29 @@ class MachineAgentTest < ClientTest
     @paneyard.stop
   end
 
-  Newer = Struct.new(:found) do
+  # `busy`: jobs queued or running in gembani's own Paneyard (Movement#busy).
+  Newer = Struct.new(:found, :busy) do
     def newer
       found
     end
+
+    def busy
+      self[:busy].to_i
+    end
+  end
+
+  test "a newer gembani found while gembani's own Paneyard has a job queued or running, one this agent does not follow, waits until it has none" do
+    newer = Newer.new("9.9", 1)
+    moving = agent(movement: newer)
+    claims = @server.claims.size
+    moving.turn
+    moving.turn
+    assert_equal claims, @server.claims.size, "it takes nothing new meanwhile"
+    assert_nil moving.instance_variable_get(:@move_ready), "a job is in Paneyard: moving would restart it"
+    assert_equal 1, @said.count { |line| line.include?("1 job queued or running in Paneyard: it moves once they have ended") }, "said once"
+
+    newer.busy = 0
+    assert_equal :move, moving.run(interval: 0)
   end
 
   test "a newer gembani found while a job runs takes nothing new and moves once the job has ended; found while idle it moves at once" do
