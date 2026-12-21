@@ -1,0 +1,55 @@
+#!/usr/bin/env ruby
+# Claude CLI sign-in on a machine with no browser (the recording's step 3). `claude auth login` prints a URL and
+# asks "Paste code here if prompted >". This runs it in its own terminal, writes the URL to /tmp/claude-login.url
+# for script/record-setup, and when script/record-setup puts the code the page gave into /tmp/claude-login.code
+# it types it in and shows none of Claude's output after that: the code is on neither the screen nor the log.
+require "pty"
+require "io/console"
+
+CODE = "/tmp/claude-login.code".freeze
+URL = "/tmp/claude-login.url".freeze
+File.delete(CODE) if File.exist?(CODE)
+File.delete(URL) if File.exist?(URL)
+seen = +""
+sent = false
+status = nil
+
+PTY.spawn("claude", "auth", "login") do |reader, writer, pid|
+  reader.winsize = [ 50, 4000 ] # wide, so Claude does not break the URL
+  loop do
+    if !sent && File.exist?(CODE)
+      code = File.read(CODE).strip
+      File.delete(CODE)
+      sleep 0.5
+      writer.write("#{code}\r")
+      code = nil
+      sent = true
+      puts "\nThe code was typed in; waiting for Claude to accept it..."
+    end
+    next unless IO.select([ reader ], nil, nil, 0.5)
+    chunk = begin
+      reader.read_nonblock(4096)
+    rescue IO::WaitReadable
+      next
+    rescue EOFError, Errno::EIO
+      break
+    end
+    next if sent
+    $stdout.write(chunk)
+    $stdout.flush
+    seen << chunk
+    next if File.exist?(URL)
+    plain = seen.gsub(/\e\][^\a\e]*(?:\a|\e\\)/, "").gsub(/\e\[[0-9;?]*[A-Za-z]/, "")
+    if (found = plain[%r{https://\S*oauth/authorize\S*}])
+      File.write(URL, found + "\n")
+    end
+  end
+  _, status = Process.wait2(pid)
+end
+
+if status&.success?
+  puts "Claude is signed in."
+else
+  puts "Claude sign-in failed."
+  exit 1
+end
