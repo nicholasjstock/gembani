@@ -105,6 +105,76 @@ class GembaniWorkTest < ClientTest
     assert_equal 1, @server.events.count { |event| event["kind"] == "job" }
   end
 
+  test "an installed work finds the server's newer gembani while a job runs, takes nothing new, and moves once it has ended: same pid, lock and pid file kept" do
+    served = File.join(@sandbox, "served")
+    pin(served, @commit)
+    @server.client = File.read(served)
+    File.write(@client, File.read(@client).sub(/^  VERSION = "[^"]+"/, '  VERSION = "0.1"'))
+    FileUtils.mkdir_p(@factory_state)
+    File.write(File.join(@factory_state, "machine.json"), JSON.generate(
+      "seq" => 0, "outbox" => [], "done" => {},
+      "watching" => { RUN => { "workspace" => "sim", "launch" => "lab-old", "via" => "bundled", "digest" => "0" * 64 } }
+    ))
+    FileUtils.mkdir_p(File.join(@paneyard_state, "storage", "runs"))
+    record = File.join(@paneyard_state, "storage", "runs", "#{RUN}.json")
+    File.write(record, JSON.generate("runId" => RUN, "status" => "running", "session" => { "live" => true }, "checkpoints" => []))
+
+    first = start
+    wait_for(first, /gembani #{Regexp.escape(Gembani::VERSION)} is there \(this is 0\.1\): taking no new work/)
+    pid = first[:thread].pid
+    sleep 3
+    assert_not_includes first[:said], "moving to gembani", "a job runs: it waits"
+    assert_match(/VERSION = "0\.1"/, File.read(@client))
+    assert_equal pid.to_s, File.read(File.join(@factory_state, "work.lock")).strip
+    claims = @server.claims.size
+    sleep 3
+    assert_equal claims, @server.claims.size, "nothing new is asked for meanwhile"
+    capabilities = @server.events.select { |event| event["kind"] == "machine" }.last.dig("payload", "capabilities", "gembani")
+    assert_equal({ "version" => "0.1", "moving_to" => Gembani::VERSION }, capabilities)
+    old_agent = agent_pid
+
+    File.write(record, JSON.generate("runId" => RUN, "status" => "completed", "session" => { "live" => false, "outcome" => "done" }, "checkpoints" => []))
+    wait_for(first, /Starting again: .*#{Regexp.escape(@client)} work/)
+    wait_until { first[:said].scan("machine: serving").size == 2 }
+    assert_match(/VERSION = "#{Regexp.escape(Gembani::VERSION)}"/, File.read(@client))
+    assert first[:thread].alive?, first[:said]
+    assert_equal pid.to_s, File.read(File.join(@factory_state, "work.lock")).strip, "the lock is held by the same process, again"
+    new_agent = agent_pid(not_equal: old_agent)
+    assert_equal new_agent.to_s, File.read(File.join(@factory_state, "machine.pid")).strip
+    assert_equal 1, @server.events.count { |event| event["kind"] == "job" && event.dig("payload", "run", "status") == "completed" }, "the job's end was said once, before the move"
+    said, status = Open3.capture2e(@env, RbConfig.ruby, @client, "work")
+    assert_not status.success?, said
+    assert_match "Another `gembani work` (process #{pid}) already runs", said
+    wait_until { @server.events.select { |event| event["kind"] == "machine" }.last.dig("payload", "capabilities", "gembani") == { "version" => Gembani::VERSION } }
+  end
+
+  test "an installed work that is idle moves to the server's newer gembani at once" do
+    served = File.join(@sandbox, "served")
+    pin(served, @commit)
+    @server.client = File.read(served)
+    File.write(@client, File.read(@client).sub(/^  VERSION = "[^"]+"/, '  VERSION = "0.1"'))
+    first = start
+    wait_for(first, /Starting again: /)
+    wait_until { first[:said].scan("machine: serving").size == 2 }
+    assert_match(/VERSION = "#{Regexp.escape(Gembani::VERSION)}"/, File.read(@client))
+    assert_equal first[:thread].pid.to_s, File.read(File.join(@factory_state, "work.lock")).strip
+    sleep 2
+    assert_equal 1, first[:said].scan("Starting again").size, "the newer one does not move again"
+  end
+
+  test "on Lab's machine the program it was started as is Lab's bin/gembani: its version is the one asked, and it is what runs again" do
+    root = File.join(@sandbox, "labroot")
+    FileUtils.mkdir_p([ File.join(root, "bin"), File.join(root, "tmp/client") ])
+    File.write(File.join(root, "bin/gembani"), "#!/usr/bin/env ruby\nputs ARGV == [ 'version' ] ? '99.0' : 'wrong'\n", perm: 0o755)
+    program = File.join(root, "tmp/client/gembani")
+    File.write(program, "# the client Lab wrote\n", perm: 0o755)
+    movement = Gembani::Movement.new(program: program, running: Gembani::VERSION)
+    assert_equal "99.0", movement.newer
+    assert_equal [ RbConfig.ruby, File.join(root, "bin/gembani"), "work" ], movement.command([ "work" ])
+    assert_nil Gembani::Movement.new(program: program, running: "99.0").newer, "the same version is not newer"
+    assert_nil Gembani::Movement.new(program: program, running: "100.0").newer
+  end
+
   test "the program reads nothing of Lab: no file outside itself is loaded, and GEMBANI_LAB only for the note that it is ignored" do
     source = File.read(PROGRAM)
     assert_empty source.scan(/^\s*(?:require_relative|load|autoload)\s*\(?\s*["'A-Z_a-z].*$/).reject { |line| line.match?(/\bload\s*(?:=|&&)/) }, "one file: nothing beside it is loaded"
