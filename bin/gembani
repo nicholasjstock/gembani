@@ -46,7 +46,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.13"
+  VERSION = "2.14"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -1571,15 +1571,88 @@ module Gembani
       response = @server.mcp(trial ? trial[:line] : line)
       # Lab refused the run, so nothing will use the copy: it is removed. A call that got no answer keeps it.
       @trials.remove(trial[:id]) if trial && refused?(response)
-      return unless id # a notification: nothing to say back
+      unless id # a notification: nothing to say back
+        notify_tools_changed if look_for_update
+        return
+      end
 
       case response.code.to_i
-      when 200 then @output.puts(message["method"] == "tools/list" ? with_tool(response.body.to_s.strip) : response.body.to_s.strip)
+      when 200
+        body = response.body.to_s.strip
+        if message["method"] == "tools/list"
+          @tools_digest = Digest::SHA256.hexdigest(body)
+          body = with_tool(body)
+        end
+        body = connected(message, body) if message["method"] == "initialize"
+        changed = look_for_update
+        body = with_update_notice(body) if message["method"] == "tools/call" && @update_notice
+        @output.puts(body)
+        notify_tools_changed if changed
       when 401 then refuse(id, Server::REFUSED)
       else refuse(id, Server.said(response).empty? ? "Factory answered #{response.code}." : Server.said(response))
       end
     rescue Problem => error
       refuse(id, error.message)
+    end
+
+    # What the session connected to (Factory's version as initialize answered it, serverInfo.version,
+    # and a digest of the tools it was given), and how it is told when Factory has changed: the
+    # server is asked initialize again (a message it already answers) at most once a minute, on a
+    # call that is being relayed anyway.
+    UPDATE_CHECK_SECONDS = 60
+
+    def connected(message, body)
+      answer = JSON.parse(body)
+      return body unless answer.is_a?(Hash) && answer["result"].is_a?(Hash)
+
+      @initialize_params = message["params"]
+      @connected_version = answer.dig("result", "serverInfo", "version")&.to_s
+      @known_version = @connected_version
+      @update_notice = nil
+      @last_check = Time.now
+      @tools_digest = nil
+      capabilities = answer["result"]["capabilities"].is_a?(Hash) ? answer["result"]["capabilities"] : {}
+      tools = capabilities["tools"].is_a?(Hash) ? capabilities["tools"] : {}
+      answer["result"]["capabilities"] = capabilities.merge("tools" => tools.merge("listChanged" => true))
+      JSON.generate(answer)
+    rescue JSON::ParserError
+      body
+    end
+
+    # True once for each change of version. Quiet about anything it cannot ask or read.
+    def look_for_update
+      return false unless @connected_version && Time.now - @last_check >= (Gembani.env("UPDATE_CHECK_SECONDS") || UPDATE_CHECK_SECONDS).to_f
+
+      @last_check = Time.now
+      params = @initialize_params.is_a?(Hash) ? @initialize_params : { "protocolVersion" => "2025-03-26", "capabilities" => {}, "clientInfo" => { "name" => PROGRAM } }
+      response = @server.mcp(JSON.generate("jsonrpc" => "2.0", "id" => "#{PROGRAM}-version", "method" => "initialize", "params" => params))
+      return false unless response.code.to_i == 200
+
+      now = JSON.parse(response.body.to_s).dig("result", "serverInfo", "version")&.to_s
+      return false if now.nil? || now == @known_version
+
+      @known_version = now
+      @update_notice = "Factory was updated since this session connected (#{@connected_version} → #{now}). Your tool list and instructions may be stale: reconnect (in Claude Code, /mcp) to read the current ones."
+      true
+    rescue Problem, JSON::ParserError, NoMethodError
+      false
+    end
+
+    def notify_tools_changed
+      @output.puts(JSON.generate("jsonrpc" => "2.0", "method" => "notifications/tools/list_changed"))
+    end
+
+    # The line goes in as one more text item after the server's own content, once.
+    def with_update_notice(body)
+      answer = JSON.parse(body)
+      content = answer.dig("result", "content")
+      return body unless content.is_a?(Array)
+
+      answer["result"]["content"] = content + [ { "type" => "text", "text" => @update_notice } ]
+      @update_notice = nil
+      JSON.generate(answer)
+    rescue JSON::ParserError
+      body
     end
 
     # start_run with factory_file: the file is read and kept (Trials), with the agent files beside
