@@ -256,7 +256,7 @@ class MachineAgentTest < ClientTest
   end
 
   test "the server can name only the fixed operations; those that need the machine's clones are refused, as a machine with none refuses them" do
-    assert_equal %w[queue_job cancel_job run_check stop_check push_branch add_to_branch], Role::Worker::OPS
+    assert_equal %w[queue_job cancel_job run_check stop_check push_branch add_to_branch open_pr ready_pr retarget_pr merge_pr], Role::Worker::OPS
     @server.add_command("x-1", "rm_rf", { "path" => "/" })
     @server.add_command("x-2", "run_check", { "key" => "c", "repository" => "sim", "name" => "tests", "commit" => "a" * 40 })
     @server.add_command("x-3", "stop_check", { "key" => "c" })
@@ -266,7 +266,7 @@ class MachineAgentTest < ClientTest
     agent.turn
     errors = @server.results.map { |result| [ result["ok"], result["class"], result["error"] ] }
     assert_equal [
-      [ false, "refused", "this machine does not know how to \"rm_rf\"; it knows queue_job, cancel_job, run_check, stop_check, push_branch, add_to_branch" ],
+      [ false, "refused", "this machine does not know how to \"rm_rf\"; it knows queue_job, cancel_job, run_check, stop_check, push_branch, add_to_branch, open_pr, ready_pr, retarget_pr, merge_pr" ],
       [ false, "refused", "this machine keeps no clones, so it runs no checks" ],
       [ false, "refused", "this machine runs no checks" ],
       [ false, "refused", "this machine keeps no clones, so it pushes nothing" ],
@@ -329,7 +329,7 @@ class MachineAgentTest < ClientTest
 
   test "capabilities say each tool, whether gh is signed in, whether Paneyard answers, and gembani's own Paneyard" do
     found = Role::Capabilities.discover(paneyard: paneyard_client, bundled: "c7c99b9af6a5844f2a7f13f971d3ce835cbca39b")
-    assert_equal %w[git gh claude codex paneyard trials gembani work_refs input_files check_output], found.keys
+    assert_equal %w[git gh claude codex paneyard trials gembani work_refs input_files check_output pull_requests], found.keys
     assert_equal true, found["input_files"], "queue_job's and run_check's inputs take files: the files of the results taken are fetched here"
     assert_equal true, found["check_output"], "a check's whole output goes up as a file"
     assert_equal true, found["work_refs"], "push_branch and add_to_branch take work_ref: a run's work kept beside origin's branches"

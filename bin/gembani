@@ -46,7 +46,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.16"
+  VERSION = "2.17"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -4372,6 +4372,8 @@ module Gembani
       def discover(paneyard: Paneyard.new(timeout: 5), bundled: MachineRole.presence(ENV["GEMBANI_PANEYARD_BUNDLED"]))
         found = TOOLS.map { |name, command| [ name, { "version" => first_line(*command) } ] }.to_h
         found["gh"]["signed_in"] = succeeds?("gh", "auth", "status") if found["gh"]["version"]
+        # The GitHub login `gh` is signed in as here (nil: none). The server sends a person's PR operations only to a machine whose login is theirs.
+        found["gh"]["login"] = (first_line(*PullRequests::LOGIN) if found["gh"]["signed_in"]) if found["gh"]["version"]
         found["paneyard"] = paneyard_state(paneyard)
         found["paneyard"].merge!("bundled" => true, "version" => bundled) if bundled
         # A start_run with factory_file (Trials): its check's command is read from a copy here.
@@ -4384,6 +4386,8 @@ module Gembani
         found["input_files"] = true
         # A check's whole output goes up as a file (Checks::OUTPUT) before its `check` event, which names it as `output_file`.
         found["check_output"] = true
+        # open_pr, ready_pr, retarget_pr and merge_pr: a person's PRs written with this machine's own `gh` login (PullRequests).
+        found["pull_requests"] = true
         found
       end
 
@@ -5243,11 +5247,169 @@ module Gembani
       end
     end
 
+    # A person's pull requests, written from their own machine with its own `gh` login (as
+    # push_branch pushes with its own git credentials), so GitHub judges and names that person,
+    # not the server's operator. Four operations, each given plain data: the server names a
+    # repository, a branch, a number, a commit, and never anything to run. `gh` is run against
+    # `-R owner/name` from no checkout (the root directory), with GH_PROMPT_DISABLED. Each write
+    # is tried once, nothing is forced (no --admin, --auto, squash, rebase or branch deletion),
+    # and what GitHub refuses is said in its own words.
+    #
+    # What each answers (the `result` of its `command_result` event):
+    #   open_pr      { "number", "url", "opened" (false: one was open for that head already), "base", "draft" }
+    #   ready_pr     { "number", "url", "ready" => true }
+    #   retarget_pr  { "number", "url", "base", "retargeted" (false: it was against that base already) }
+    #   merge_pr     { "number", "url", "merged" => true, "merge_commit", "already" => true when it was merged at that head before }
+    class PullRequests
+      # Nothing was written.
+      class Refused < StandardError; end
+      # A write was sent and `gh` did not end in time: it may have happened.
+      class NoAnswer < StandardError; end
+
+      REPOSITORY = %r{\A[A-Za-z0-9][A-Za-z0-9-]{0,38}/[\w.-]{1,100}\z}.freeze
+      ENVIRONMENT = { "GH_PROMPT_DISABLED" => "1" }.freeze
+      LOGIN = %w[gh api user --jq .login].freeze
+      FIELDS = "number,url,state,isDraft,baseRefName,headRefName,headRefOid,mergeCommit"
+      TIMEOUT = 120
+      WORDS = 500
+
+      def initialize(timeout: TIMEOUT)
+        @timeout = timeout
+      end
+
+      # Opens the PR of a run's own branch (`head`, lab/pr-* only) against `base`. One already
+      # open for that head is the answer, and no second is opened.
+      def open_pr(arguments)
+        repository = repository(arguments)
+        head, base, title, body = arguments.values_at("head", "base", "title", "body")
+        raise Refused, "#{head.inspect} is not a run's own branch (lab/pr-*): no PR is opened for any other" unless head.is_a?(String) && head.match?(Repositories::OWN_BRANCH)
+        raise Refused, "#{base.inspect} is not a base branch for #{head}" unless branch?(base) && base != head
+        raise Refused, "the PR has no title" if !title.is_a?(String) || MachineRole.blank?(title)
+        raise Refused, "the PR's body is not text" unless body.is_a?(String)
+        raise Refused, "draft is #{arguments['draft'].inspect}, not true or false" unless [ nil, true, false ].include?(arguments["draft"])
+
+        open = JSON.parse(gh("pr", "list", "-R", repository, "--head", head, "--state", "open", "--json", FIELDS)).find { |each| each["headRefName"] == head }
+        return said(open).merge("opened" => false, "base" => open["baseRefName"], "draft" => open["isDraft"]) if open
+
+        draft = arguments["draft"] == true
+        out = gh("pr", "create", "-R", repository, "--head", head, "--base", base, "--title", title, "--body", body, *("--draft" if draft), write: true)
+        url = out[%r{https?://\S+/pull/\d+}] or raise NoAnswer, "gh pr create ended well without naming the PR: #{MachineRole.cut(out.strip, WORDS)}"
+        { "number" => url[/\d+\z/].to_i, "url" => url, "opened" => true, "base" => base, "draft" => draft }
+      rescue JSON::ParserError, NoMethodError, TypeError => error
+        raise Refused, "gh pr list answered something unreadable: #{error.message}"
+      end
+
+      def ready_pr(arguments)
+        repository = repository(arguments)
+        pr = view(repository, number(arguments))
+        gh("pr", "ready", pr["number"].to_s, "-R", repository, write: true)
+        said(pr).merge("ready" => true)
+      end
+
+      # Only a PR that is open against another base is changed.
+      def retarget_pr(arguments)
+        repository = repository(arguments)
+        base = arguments["base"]
+        raise Refused, "#{base.inspect} is not a base branch" unless branch?(base)
+
+        pr = view(repository, number(arguments))
+        raise Refused, "##{pr['number']} is #{pr['state'].to_s.downcase}, not open: its base stays #{pr['baseRefName']}" unless pr["state"] == "OPEN"
+        return said(pr).merge("base" => base, "retargeted" => false) if pr["baseRefName"] == base
+
+        gh("pr", "edit", pr["number"].to_s, "-R", repository, "--base", base, write: true)
+        said(pr).merge("base" => base, "retargeted" => true)
+      end
+
+      # A merge commit of exactly `head` (the full commit), never a squash or a rebase: refused
+      # when the PR's head is another commit, here and again by GitHub (--match-head-commit).
+      # One already merged at that head is the answer, and nothing is merged twice.
+      def merge_pr(arguments)
+        repository = repository(arguments)
+        head = arguments["head"]
+        raise Refused, "#{head.inspect} is not a full commit" unless head.is_a?(String) && head.match?(Repositories::COMMIT)
+
+        pr = view(repository, number(arguments))
+        if pr["headRefOid"] != head
+          raise Refused, "the head has moved: ##{pr['number']} is at #{pr['headRefOid']}, not #{head}; nothing was merged"
+        end
+        return merged(pr).merge("already" => true) if pr["state"] == "MERGED"
+
+        gh("pr", "merge", pr["number"].to_s, "-R", repository, "--merge", "--match-head-commit", head, write: true)
+        begin
+          merged(view(repository, pr["number"]))
+        rescue Refused # it was merged; only the reading of its merge commit failed
+          merged(pr)
+        end
+      end
+
+      private
+
+      def repository(arguments)
+        repository = arguments["repository"]
+        raise Refused, "#{repository.inspect} is not a GitHub repository (owner/name)" unless repository.is_a?(String) && repository.match?(REPOSITORY)
+
+        repository
+      end
+
+      def number(arguments)
+        number = arguments["number"]
+        raise Refused, "#{number.inspect} is not a PR's number" unless number.is_a?(Integer) && number.positive?
+
+        number
+      end
+
+      def branch?(name)
+        name.is_a?(String) && !name.start_with?("-") && system("git", "check-ref-format", "--branch", name, out: File::NULL, err: File::NULL)
+      end
+
+      def view(repository, number)
+        pr = JSON.parse(gh("pr", "view", number.to_s, "-R", repository, "--json", FIELDS))
+        raise Refused, "gh pr view answered something that is not ##{number}" unless pr.is_a?(Hash) && pr["number"] == number
+
+        pr
+      rescue JSON::ParserError => error
+        raise Refused, "gh pr view answered something unreadable: #{error.message}"
+      end
+
+      def said(pr)
+        { "number" => pr["number"], "url" => pr["url"] }
+      end
+
+      def merged(pr)
+        said(pr).merge("merged" => true, "merge_commit" => pr["mergeCommit"].is_a?(Hash) ? pr["mergeCommit"]["oid"] : nil)
+      end
+
+      # `gh` once, with this machine's own login. `write`: it changes something on GitHub, so one
+      # that does not end in time may have (NoAnswer); a read that does not has done nothing.
+      def gh(*arguments, write: false)
+        what = "gh #{arguments.first(2).join(' ')}"
+        Open3.popen3(ENVIRONMENT, "gh", *arguments, chdir: "/", pgroup: true) do |input, output, error, waiting|
+          input.close
+          readers = [ output, error ].map { |io| Thread.new { MachineRole.utf8(io.read).scrub } }
+          unless waiting.join(@timeout)
+            begin
+              Process.kill("KILL", -waiting.pid)
+            rescue SystemCallError
+              nil
+            end
+            readers.each { |reader| reader.join(1) || reader.kill } # before its pipes are closed under them
+            raise (write ? NoAnswer : Refused), "#{what} did not end in #{@timeout} seconds#{': it may have happened' if write}"
+          end
+          out, err = readers.map(&:value)
+          raise Refused, "#{what}: #{MachineRole.cut(MachineRole.presence(err.strip) || out.strip, WORDS)}" unless waiting.value.success?
+
+          out
+        end
+      rescue SystemCallError => error
+        raise Refused, "#{what} could not be run: #{error.message}"
+      end
+    end
+
     # Does what the server asks, with this machine's own Paneyard. The set is fixed and each
     # takes plain data: the server can name one of these, and never a command of its own.
     # The names are the server's (MachineCommand#op): none is added or renamed here.
     class Worker
-      OPS = %w[queue_job cancel_job run_check stop_check push_branch add_to_branch].freeze
+      OPS = %w[queue_job cancel_job run_check stop_check push_branch add_to_branch open_pr ready_pr retarget_pr merge_pr].freeze
 
       # Nothing happened here.
       class Refused < StandardError; end
@@ -5272,8 +5434,10 @@ module Gembani
       # and nothing new is sent to it. `trials`: the copies of factory.yml a run was started
       # from (Trials), which a check with `trial` reads its command from. `server`: where the
       # files of the results a job or a check takes are fetched from (ServerClient).
+      # `pull_requests`: how it writes a person's PRs with this machine's `gh` (PullRequests).
       def initialize(paneyard: Paneyard.new(timeout: 30), repositories: nil, checks: nil, workspaces: nil, bundled: !workspaces.nil?, before: nil, trials: nil,
-                     server: nil)
+                     server: nil, pull_requests: PullRequests.new)
+        @pull_requests = pull_requests
         @paneyard = paneyard
         @server = server
         @repositories = repositories
@@ -5292,9 +5456,9 @@ module Gembani
         raise Refused, "this machine does not know how to #{op.to_s.inspect}; it knows #{OPS.join(', ')}" unless OPS.include?(op)
 
         send(op, arguments.to_h)
-      rescue Paneyard::Unreachable, Paneyard::ToolError, Repositories::Error, Checks::Error, InputFiles::Error => error
+      rescue Paneyard::Unreachable, Paneyard::ToolError, Repositories::Error, Checks::Error, InputFiles::Error, PullRequests::Refused => error
         raise Refused, error.message
-      rescue Paneyard::NoAnswer => error
+      rescue Paneyard::NoAnswer, PullRequests::NoAnswer => error
         raise NoAnswer, error.message
       end
 
@@ -5487,6 +5651,12 @@ module Gembani
         repository, base, branch, commit, start, label = arguments.values_at("repository", "base_branch", "branch", "commit", "start", "label").map(&:to_s)
         @repositories.add!(repository, branch: branch, commit: commit, start: start, base_branch: base, label: label,
                                        workspace_path: workspace_path(arguments["workspace"]), work_ref: arguments["work_ref"] == true)
+      end
+
+      # A person's PR opened, made ready, retargeted or merged with this machine's own `gh`
+      # login (PullRequests), once: handed out again, the answer kept is said again (Agent).
+      %w[open_pr ready_pr retarget_pr merge_pr].each do |op|
+        define_method(op) { |arguments| @pull_requests.public_send(op, arguments) }
       end
 
       # Where Paneyard has the workspace's repository on this machine, or nil; with gembani's
