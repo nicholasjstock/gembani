@@ -11,3 +11,14 @@ workflows:
   default:
     then:
     - test
+  # DANGEROUS: these two merge on GitHub with nobody's yes. Only for work the operator chose, by name, to let
+  # through unattended (a plan left to run overnight, say); every other run goes through a workflow with an ask.
+  # dangerous-merge takes finished results (a run's result, and the result of an earlier dangerous-merge run
+  # once merged, so it starts from main as it then is), combines them, tests, proposes and merges.
+  dangerous-merge:
+    description: "DANGEROUS, only on the operator's word: takes finished results, combines them, tests, proposes and merges on GitHub without asking."
+    then: [combine, test, propose, merge]
+  # dangerous-make makes the change it is asked for, tests it, proposes and merges it without asking.
+  dangerous-make:
+    description: "DANGEROUS, only on the operator's word: makes the change, tests it, proposes and merges it on GitHub without asking."
+    then: [test, propose, merge]
