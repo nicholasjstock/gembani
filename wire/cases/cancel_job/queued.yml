@@ -1,0 +1,28 @@
+says: a job still in Paneyard's queue is taken out of it
+since: "2.17"
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  paneyard:
+    runs: { run-1: { status: queued } }
+command:
+  op: cancel_job
+  arguments: { run_id: run-1, workspace: sim }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        said: Taken out of Paneyard's queue before it started.
+leaves:
+  origin: {}
+  github: []
+  paneyard:
+  - call: cancel_run
+    arguments:
+      runId: run-1
+      workspace: sim

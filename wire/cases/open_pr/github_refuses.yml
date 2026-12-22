@@ -1,0 +1,26 @@
+says: what GitHub refuses is said in its own words, and nothing is opened
+since: "2.17"
+needs: [pull_requests]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    merged: { parent: change, files: { "merge.txt": "m\n" } }
+  origin:
+    sim: { main: base, lab/pr-greet: change }
+  github: { prs: [], fails: { "pr create": "GraphQL: Resource not accessible (createPullRequest)" } }
+command:
+  op: open_pr
+  arguments: { repository: acme/sim, head: lab/pr-greet, base: main, title: Greet people, body: Says hello., draft: false }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: 'gh pr create: gh: GraphQL: Resource not accessible (createPullRequest)'
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

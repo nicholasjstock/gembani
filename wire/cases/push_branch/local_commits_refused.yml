@@ -1,0 +1,27 @@
+says: commits that are only on the developer's own base branch are not published with the run's
+since: "2.17"
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    other: { parent: base, files: { "other.txt": "no\n" } }
+    local: { parent: base, files: { "local.txt": "mine\n" } }
+    work: { parent: local, files: { "work.txt": "the job\n" } }
+  origin:
+    sim: { main: base }
+  workspace: { main: local, paneyard/job-1: work }
+command:
+  op: push_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: lab/pr-greet, commit: work }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: it would publish 1 commit that is only on this machine's local main (local local). Push main yourself, or start the work from origin's main.
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

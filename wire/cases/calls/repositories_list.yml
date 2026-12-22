@@ -1,0 +1,20 @@
+says: a machine asks the server which repositories it is to keep, with its token and the version it is
+kind: call
+since: "2.17"
+world: { signed_in: true }
+run: { argv: [sync] }
+calls:
+  - request:
+      method: GET
+      path: /machine/repositories
+      headers: { authorization: Bearer fm_example, x-gembani-client: $client_version }
+      body: null
+    answer: { status: 200, body: { machine: example-machine, repositories: [] } }
+then:
+  exit: 0
+  output: 'No projects yet: the server names those your GitHub account can write to.
+
+    '
+  settings:
+    GEMBANI_URL: "<server>"
+    GEMBANI_TOKEN: fm_example

@@ -1,0 +1,24 @@
+says: stopping a check this machine never started stops nothing
+since: "2.17"
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+  workspace: { paneyard/job-1: change }
+  origin:
+    sim: { main: base }
+command:
+  op: stop_check
+  arguments: { key: $key }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        stopped: false
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

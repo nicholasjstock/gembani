@@ -110,7 +110,11 @@ class SmokeCheckoutPushTest < ClientTest
   def assert_nothing_left
     assert_equal [], Dir.children(@tmp)
     # Everything the script starts carries its marker; count, so no environment is ever printed.
-    assert_equal 0, IO.popen([ "ps", "axeww", "-o", "command=" ], &:read).lines.grep(/GEMBANI_SMOKE_RUN=\h/).size
+    # Only this test's: each also carries its TMPDIR (or a sandbox under it), and another run of
+    # the smoke script on the same machine (another check running these tests) is not ours.
+    ours = [ @tmp, File.realpath(@tmp) ].uniq
+    left = IO.popen([ "ps", "axeww", "-o", "command=" ], &:read).lines.grep(/GEMBANI_SMOKE_RUN=\h/)
+    assert_equal 0, left.count { |line| ours.any? { |path| line.include?(path) } }
   end
 
   test "the unpushed commit is pushed by machine A when machine B asks, and B runs exactly it" do

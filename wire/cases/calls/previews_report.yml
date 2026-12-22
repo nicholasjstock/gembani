@@ -1,0 +1,20 @@
+says: a machine tells the server which previews are up on it, and nothing but what a PR's page shows
+kind: call
+since: "2.17"
+world: { signed_in: true }
+run: { argv: [preview, list] }
+calls:
+  - request:
+      method: POST
+      path: /machine/previews
+      headers: { authorization: Bearer fm_example, content-type: application/json, x-gembani-client: $client_version }
+      body: { previews: [] }
+    answer: { status: 200, body: { machine: example-machine } }
+then:
+  exit: 0
+  output: 'Nothing is being previewed here.
+
+    '
+  settings:
+    GEMBANI_URL: "<server>"
+    GEMBANI_TOKEN: fm_example

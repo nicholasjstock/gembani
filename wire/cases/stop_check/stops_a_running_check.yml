@@ -1,0 +1,48 @@
+says: a check that is running is stopped by its key, and says it was interrupted
+since: "2.17"
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+  workspace: { paneyard/job-1: change }
+  origin:
+    sim: { main: base, factory.yml: { commands: { tests: 'sleep 60' } } }
+commands:
+  - { op: run_check, arguments: { key: $key, step_id: 1, repository: sim, base_branch: main, workspace: sim, name: tests, commit: change } }
+  - { op: stop_check, arguments: { key: $key } }
+then:
+- upload:
+    check: $key
+    path: ".gembani/check-output.log"
+    content: ''
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        started: true
+        run: sleep 60
+        from: repository
+- event:
+    kind: command_result
+    payload:
+      key: cmd-2
+      ok: true
+      result:
+        stopped: true
+- event:
+    kind: check
+    payload:
+      key: $key
+      state: interrupted
+      log: ''
+      files: 0
+      output_file:
+        path: ".gembani/check-output.log"
+        bytes: 0
+        sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

@@ -1,0 +1,27 @@
+says: a push that would be forced is refused, and origin is left as it was
+since: "2.17"
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    other: { parent: base, files: { "other.txt": "no\n" } }
+    local: { parent: base, files: { "local.txt": "mine\n" } }
+    work: { parent: local, files: { "work.txt": "the job\n" } }
+  origin:
+    sim: { main: base, lab/pr-greet: other }
+  workspace: { paneyard/job-1: change }
+command:
+  op: push_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: lab/pr-greet, commit: change }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: origin's lab/pr-greet has commits this one lacks (other); it is not forced over
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

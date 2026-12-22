@@ -1,0 +1,98 @@
+# The machine wire, as cases
+
+This directory describes, as plain data, what a gembani machine agent (`gembani machine`) does
+when a server speaks to it: the commands it takes, the events and files it sends back, and what
+it changes in the world meanwhile. Each case is one YAML file. `test/integration/wire_cases_test.rb`
+runs every case against the real agent (`Gembani::MachineRole::Agent`), so a case that is wrong
+fails, and so does an agent that stops doing what a case says.
+
+Only the wire as gembani speaks it is described here. Names in the cases are examples: a
+repository `sim`, branches `main` and `lab/pr-greet`, a GitHub repository `acme/sim`.
+
+* `capabilities.yml`: every capability the agent reports in its `machine` event, each with the
+  first gembani version that reports it.
+* `cases/<operation>/<behaviour>.yml`: one case per behaviour: a success and the main refusals of
+  each operation the agent takes (`queue_job`, `cancel_job`, `push_branch`, `add_to_branch`,
+  `run_check`, `stop_check`, `open_pr`, `ready_pr`, `retarget_pr`, `merge_pr`), and of each kind of
+  event it sends (`machine`, `command_result`, `job`, `check`, `refs`, `subscription_usage`).
+* `cases/calls/<name>.yml`: the calls the client makes to the server that are neither commands
+  nor events (the repositories list, previews, signing in and out).
+
+## A case
+
+```yaml
+says: a named command passes on the commit and its file comes up with the whole log
+since: "2.17"            # the first gembani version that behaves so; `until:` for a shape later dropped
+needs: [check_output]    # capabilities (names in capabilities.yml) it requires
+world:
+  commits:               # named by label; each has a parent (or none) and the files it writes
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+  origin:                # the repository `sim` on origin: its refs, by label
+    sim: { main: base, lab/pr-greet: change, factory.yml: { commands: { tests: 'test -f ok.txt' } } }
+  workspace: { paneyard/job-1: change }   # where a job worked: branches Paneyard's repository has
+command:                 # or `commands: [ ... ]`, a sequence on one world, handed out in one answer
+  op: run_check
+  arguments: { key: $key, repository: sim, name: tests, commit: change, ... }
+then:                    # the events and uploads the agent sent, in the order it sent them
+  - event: { kind: check, payload: { key: $key, state: passed, ... } }
+leaves: { origin: {}, github: [], paneyard: [] }   # what differs in the world afterwards
+```
+
+### The world
+
+* `commits`: made with real git, in a temporary directory. A commit is named by its label
+  everywhere: in `world`, in a command's arguments and in what the agent sent (a commit's full
+  hash, and its short forms, are shown as its label). Do not give a commit a label that is also
+  some other value in the case.
+* `origin.sim`: origin's refs: a branch name, or a full ref (`refs/factory/work/lab/pr-greet`), and
+  the commit it is at. `factory.yml` is the file origin's base branch holds, which says what
+  `run_check` names run; it is part of the commit `main` names. The server names the `lab/pr-*`
+  branches of `origin` to the agent (as it names those of open PRs); `server.branches` says
+  otherwise.
+* `workspace`: branches of the repository the job worked in, where its commits are until pushed.
+* `github`: the stand-in `gh`: `prs` (rows `number`, `headRefName`, `headRefOid` and, when
+  they differ from the defaults, `state` OPEN, `isDraft` false, `baseRefName` main, `mergeCommit` null,
+  `title`, `body`), `merges_as` (the commit a merge makes), `fails` (a `gh` subcommand such as
+  `pr create`, and what it says when it fails), `login`, `signed_in`.
+* `paneyard`: `runs` (runs it already has, by id), `queued_run` (what a run queued there becomes:
+  `files` it ends with, saved as its artifacts, and the `commit` it ends at), `subscription_usage`.
+  Runs queued there are named `run-new-1`, `run-new-2`, ...
+* `server.budget_drivers`: drivers the server asks the budget of.
+* `agent: fresh`: the agent has not run before the case, so what it says on starting (its
+  capabilities, where origin stands) is in `then`. Otherwise it has run one turn with no commands.
+
+### What a case checks
+
+The agent takes turns until one sends nothing and no check is still running. Then:
+
+1. **`then`** is exactly the events and uploads sent, in order. An event is
+   `{ kind, payload }` (its sequence number is only checked to count up by one). An upload is
+   `{ launch, path, content }` for a job's file and `{ check, path, content }` for a check's.
+2. **`leaves`** is exactly what differs from `world`: `origin` maps a ref to the commit it is now
+   at (`null` when it is gone; a commit no label names is `{ is, parents, files }`, the files
+   being those it changes against its first parent); `github` lists the PR rows that changed (`number` and the
+   fields that differ, every field for a new PR); `paneyard` lists the calls that change
+   something there (`queue_run`, `cancel_run`, `close_session`, ...), each `{ call, arguments }`.
+3. The same commands handed out a second time change nothing and send nothing new: the agent
+   says each `command_result` again, as it was, and does nothing again.
+4. Changing any one field of `then` or `leaves` (a value, a key, an element, the order) makes
+   the comparison fail. A case that cannot fail is not a case.
+
+### Rules
+
+* Exact by default: every key and every element is in the case. No wildcard but a binding.
+* A `$name` binds the first value seen and must match after. In a command's arguments a binding
+  is given a value of the runner's own; `$client_version` is the version of the client under test.
+* A command's own key is `key:` beside `op` (default `cmd-1`, `cmd-2`, ...).
+* Every key of a command's arguments is in the case: a command with a key no case of its
+  operation has matches none.
+* `<sandbox>` stands for the directory the world is built in.
+
+### Call cases
+
+`kind: call`: the real client program is run (`run.argv`) against a stand-in server, signed in
+(`world.signed_in`) as `fm_example`. `calls` lists, in order, each `request` the client makes
+(method, path, the `authorization`, `content-type` and `x-gembani-client` headers when sent, and
+the JSON body) and the `answer` the server gives. `then` is the program's `exit` status, its
+`output`, and the `settings` it keeps (`GEMBANI_URL`, `GEMBANI_TOKEN`). `<server>` stands for the stand-in's URL.

@@ -1,0 +1,40 @@
+says: a job's commit, only in the repository the job worked in, is pushed to a new branch of the run's own
+since: "2.17"
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    other: { parent: base, files: { "other.txt": "no\n" } }
+    local: { parent: base, files: { "local.txt": "mine\n" } }
+    work: { parent: local, files: { "work.txt": "the job\n" } }
+  origin:
+    sim: { main: base, lab/pr-greet-old: other }
+  workspace: { paneyard/job-1: change }
+  server: { branches: [lab/pr-greet] }
+command:
+  op: push_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: lab/pr-greet, commit: change }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        pushed: change
+- event:
+    kind: refs
+    payload:
+      repository: sim
+      origin: "<sandbox>/github/sim.git"
+      path: "<sandbox>/repos/sim.git"
+      refs:
+        main: base
+        lab/pr-greet: change
+      commands: {}
+      services: {}
+leaves:
+  origin:
+    lab/pr-greet: change
+  github: []
+  paneyard: []

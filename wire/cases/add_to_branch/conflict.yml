@@ -1,0 +1,31 @@
+says: a conflict is the answer, and nothing is pushed
+since: "2.17"
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    more: { parent: change, files: { "more.txt": "again\n" } }
+    side: { parent: base, files: { "side.txt": "aside\n" } }
+    clash: { parent: base, files: { "ok.txt": "no\n" } }
+  origin:
+    sim: { main: base, lab/pr-greet: change }
+  workspace: { paneyard/job-2: clash }
+command:
+  op: add_to_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: lab/pr-greet, commit: clash, start: base, label: a clashing change }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        conflict: |-
+          ok.txt
+
+          Auto-merging ok.txt
+          CONFLICT (add/add): Merge conflict in ok.txt
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
