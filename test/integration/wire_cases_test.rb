@@ -205,6 +205,22 @@ class WireCasesTest < ClientTest
     end
   end
 
+  # The server's own half: FakeFactory, over real HTTP, is asked the same by the same program, and what
+  # the program asked and printed is what the case says. (The exchanges a case holds for the server's
+  # repository to hold against are the same files.)
+  WireCases.files.select { |file| WireCases.load(file)["kind"] == "call" }.each do |file|
+    name = file.delete_prefix("#{WireCases::WIRE}/cases/").delete_suffix(".yml")
+    next if name == "client/status_old_version" || name == "client/update_current" # about what the server says of its own version: scripted
+
+    test("against FakeFactory: #{name}") do
+      data = WireCases.load(file)
+      skip "holds for #{data['since'] || 'every version'} to #{data['until'] || 'now'}" unless WireCases.current?(data)
+
+      actual, expected = call_case(data, factory: true)
+      assert_equal [], WireCases.mismatches(expected, actual, { "$client_version" => Gembani::VERSION }), "FakeFactory is not the server the case describes"
+    end
+  end
+
   test "every operation the agent takes and every event kind it sends has a case; a command with a key no case has matches none" do
     cases = WireCases.files.map { |file| WireCases.load(file) }.select { |data| WireCases.current?(data) }
     commands = cases.flat_map { |data| WireCases.commands(data) }
@@ -460,27 +476,65 @@ class WireCasesTest < ClientTest
   end
 
   # A call that is not a command or an event: the real client program run against a stand-in server.
-  def call_case(data)
+  # FakeFactory, set up to answer a case's calls as the server it stands for would: the machine is
+  # example-machine, its person someone, and the files it serves (the client, the skill) are the case's own.
+  def fake_factory(data)
+    served = data["calls"].map { |call| call["answer"] }
+    FakeFactory.new.tap do |fake|
+      fake.token = "fm_example"
+      fake.machine = "example-machine"
+      fake.minted = "fm_minted"
+      fake.client = File.read(PROGRAM).sub(/^(\s*VERSION = ")[^"]+"/) { "#{$1}#{served.find { |a| a["program"] }["program"]["version"]}\"" } if served.any? { |a| a["program"] }
+      fake.skill = served.find { |a| a.key?("text") }&.fetch("text")
+      fake.oldest = "98.0" if served.any? { |a| a["status"] == 426 }
+    end
+  end
+
+  # `factory`: the answers are FakeFactory's own (the files it serves are the case's), not the case's.
+  def call_case(data, factory: false)
     asked = []
     answers = []
-    server = TinyHttp.new do |method, path, headers, body|
+    server = factory ? fake_factory(data) : TinyHttp.new do |method, path, headers, body|
       at = asked.size
       asked << { "request" => { "method" => method, "path" => path, "headers" => headers.slice("authorization", "content-type", "x-gembani-client"),
                                 "body" => (JSON.parse(body) unless body.empty?) } }
       answer = answers[at] or next [ "404 Not Found", "application/json", "{}" ]
-      [ "#{answer['status']} X", "application/json", JSON.generate(answer["body"]) ]
+      if answer["program"] # the client itself, as the server serves it, at the version the case says
+        [ "#{answer['status']} X", "text/plain", File.read(PROGRAM).sub(/^(\s*VERSION = ")[^"]+"/) { "#{$1}#{answer['program']['version']}\"" } ]
+      elsif answer.key?("text")
+        [ "#{answer['status']} X", "text/plain", answer["text"] ]
+      else
+        [ "#{answer['status']} X", "application/json", JSON.generate(answer["body"]) ]
+      end
     end
     @servers << server
     here = ->(value) { deep(value) { |text| text.gsub("<server>", server.url) } }
-    answers.concat(here.(data.fetch("calls").map { |call| call["answer"] }))
+    answers.concat(here.(data.fetch("calls").map { |call| call["answer"] })) unless factory
     @bound = {}
     settings = File.join(@sandbox, "machine.env")
     File.write(settings, "GEMBANI_URL=#{server.url}\nGEMBANI_TOKEN=fm_example\n") if data.dig("world", "signed_in")
-    env = { "GEMBANI_ENV" => settings, "GEMBANI_SOURCE" => File.join(@sandbox, "source"), "GEMBANI_POLL_SECONDS" => "0.1" }
-    output, status = Timeout.timeout(60) { Open3.capture2e(env, RbConfig.ruby, PROGRAM, *here.(data.dig("run", "argv")), stdin_data: "") }
+    env = { "GEMBANI_ENV" => settings, "GEMBANI_SOURCE" => File.join(@sandbox, "source"), "GEMBANI_POLL_SECONDS" => "0.1",
+           "CODEX_HOME" => nil, "CLAUDE_CONFIG_DIR" => nil, # no Codex here: nothing of the real machine's agents
+           "PATH" => ENV["PATH"].split(File::PATH_SEPARATOR).reject { |directory| File.executable?(File.join(directory, "codex")) }.join(File::PATH_SEPARATOR) }
+    program = PROGRAM
+    if data.dig("run", "program") == "copy" # a copy of its own, which `update` may replace
+      program = File.join(@sandbox, "bin", "gembani")
+      FileUtils.mkdir_p(File.dirname(program))
+      FileUtils.cp(PROGRAM, program)
+    end
+    stdin = Array(data.dig("run", "stdin")).map { |message| JSON.generate(message) }.join("\n")
+    stdin += "\n" unless stdin.empty?
+    output, status = Timeout.timeout(60) { Open3.capture2e(env, RbConfig.ruby, program, *here.(data.dig("run", "argv")), stdin_data: stdin) }
     written = File.file?(settings) ? File.read(settings).lines.map { |line| line.chomp.split("=", 2) }.to_h.slice("GEMBANI_URL", "GEMBANI_TOKEN") : {}
+    asked = server.requests.map { |request| { "request" => { "method" => request["method"], "path" => request["path"], "headers" => request["headers"].slice("authorization", "content-type", "x-gembani-client"), "body" => (JSON.parse(request["body"]) unless request["body"].empty?) } } } if factory
     actual = { "calls" => asked.map { |call| call["request"] }, "then" => { "exit" => status.exitstatus, "output" => output, "settings" => written } }
     expected = { "calls" => data["calls"].map { |call| call["request"] }, "then" => data["then"] }
-    [ deep(actual) { |text| text.gsub(server.url, "<server>").gsub(@sandbox, "<sandbox>") }, expected ]
+    actual = deep(actual) { |text| text.gsub(server.url, "<server>").gsub(@sandbox, "<sandbox>") }
+    actual["then"]["output"] = actual["then"]["output"].gsub(Gembani::VERSION, "<client_version>") # the version under test, in what it says
+    if expected["then"].key?("output_lines") # a program whose whole output is about the machine too: only the lines the case names
+      lines = actual["then"].delete("output").lines.map(&:chomp)
+      actual["then"]["output_lines"] = expected["then"]["output_lines"].select { |line| lines.include?(line) }
+    end
+    [ actual, expected ]
   end
 end

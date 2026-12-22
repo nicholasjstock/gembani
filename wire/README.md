@@ -17,6 +17,11 @@ repository `sim`, branches `main` and `lab/pr-greet`, a GitHub repository `acme/
   event it sends (`machine`, `command_result`, `job`, `check`, `refs`, `subscription_usage`).
 * `cases/calls/<name>.yml`: the calls the client makes to the server that are neither commands
   nor events (the repositories list, previews, signing in and out).
+* `cases/client/<name>.yml`: installing and updating the client (`/client/gembani`, the skill at
+  `/client/skills/gembani`, `/client/version`, the version header, a server that answers 426 to a
+  client older than it supports).
+* `cases/mcp/<name>.yml`: `gembani mcp` over stdio: what it passes on to the server's `/mcp` and
+  what it answers itself.
 
 ## A case
 
@@ -96,3 +101,12 @@ The agent takes turns until one sends nothing and no check is still running. The
 (method, path, the `authorization`, `content-type` and `x-gembani-client` headers when sent, and
 the JSON body) and the `answer` the server gives. `then` is the program's `exit` status, its
 `output`, and the `settings` it keeps (`GEMBANI_URL`, `GEMBANI_TOKEN`). `<server>` stands for the stand-in's URL.
+
+A call case may also say, under `run`: `program: copy` (the program runs from a copy of its own,
+which `update` may replace) and `stdin` (messages, one JSON line each). An answer is a JSON `body`,
+a `text` file, or `program: { version }`, the client itself as the server serves it. In `output`,
+`<client_version>` stands for the version under test; a case whose program also says things about
+the machine gives `output_lines` instead: the lines it names, which must be among those said.
+Each call case is run twice: against a scripted stand-in that gives the case's answers, and (those
+that describe the server's own behaviour) against `FakeFactory`, which answers as the server does,
+so a server that holds its half against these files answers what `FakeFactory` answers.

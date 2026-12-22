@@ -78,6 +78,10 @@ class FakeFactory
   attr_accessor :hand_again
   # `client`: the program it serves at /client/gembani (nil: none).
   attr_accessor :client
+  # `token`: the machine's token it takes; `machine`: its name; `minted`: the token a login hands out;
+  # `skill`: the text it serves at /client/skills/gembani; `oldest`: the oldest client it supports
+  # (older ones are told 426, but for /client/*); `previews`: what the machine last said it has up.
+  attr_accessor :token, :machine, :minted, :skill, :oldest, :previews
 
   def initialize
     @requests = []
@@ -88,6 +92,10 @@ class FakeFactory
     @budget_drivers = []
     @repositories = []
     @result_files = {}
+    @token = TOKEN
+    @machine = "laptop"
+    @minted = "fm_minted"
+    @claimed = 0
     @http = TinyHttp.new { |*request| answer(*request) }
   end
 
@@ -116,11 +124,26 @@ class FakeFactory
   def answer(method, path, headers, body)
     @requests << { "method" => method, "path" => path, "headers" => headers, "body" => body }
     return [ "503 Service Unavailable", "text/plain", "away" ] if down
-    return [ "401 Unauthorized", "application/json", JSON.generate("error" => "unknown machine token") ] unless headers["authorization"] == "Bearer #{TOKEN}"
-
     route, query = path.split("?", 2)
+    anonymous = anonymous(method, route, headers, body)
+    return anonymous if anonymous
+    return json(426, "error" => "this gembani is too old: #{oldest} or newer is needed") if oldest && Gem::Version.new(headers["x-gembani-client"].to_s) < Gem::Version.new(oldest)
+    return [ "401 Unauthorized", "application/json", JSON.generate("error" => "unknown machine token") ] unless headers["authorization"] == "Bearer #{token}"
+
     query = URI.decode_www_form(query.to_s).to_h
     case [ method, route ]
+    when [ "GET", "/machine/repositories" ]
+      json(200, "machine" => machine, "repositories" => repositories)
+    when [ "DELETE", "/machine" ]
+      json(200, "machine" => machine)
+    when [ "POST", "/machine/previews" ]
+      @previews = JSON.parse(body).fetch("previews")
+      json(200, "machine" => machine)
+    when [ "POST", "/mcp" ]
+      message = JSON.parse(body)
+      return [ "202 Accepted", "application/json", "{}" ] unless message["id"]
+
+      json(200, "jsonrpc" => "2.0", "id" => message["id"], "result" => { "protocolVersion" => "2025-03-26", "serverInfo" => { "name" => "factory", "version" => "7" } })
     when [ "POST", "/machine/commands" ]
       @claims << JSON.parse(body)
       answered = results.map { |result| result["key"] }
@@ -144,12 +167,28 @@ class FakeFactory
       @uploads << query.merge("bytes" => body, "route" => route)
       [ "204 No Content", "text/plain", "" ]
     else
-      return [ "200 OK", "text/plain", client ] if method == "GET" && route == "/client/gembani" && client
+      return [ "200 OK", "text/plain", client ] if method == "GET" && %w[/client/gembani /client/factory].include?(route) && client
       if method == "GET" && (result = route[%r{\A/machine/results/(\d+)/files\z}, 1])
         bytes = result_files[[ result.to_i, query["path"] ]] or return json(404, "error" => "result #{result} has no file #{query['path']}")
         return [ "200 OK", "application/octet-stream", bytes, { "X-Sha256" => Digest::SHA256.hexdigest(bytes) } ]
       end
       json(404, "error" => "no such page")
+    end
+  end
+
+  # What the server says to a program that has no token yet (login, the client's version, the skill),
+  # nil for anything else.
+  def anonymous(method, route, headers, body)
+    case [ method, route ]
+    when [ "POST", "/client/login" ]
+      json(200, "secret" => "fl_example", "code" => "ABCD-EFGH", "name" => JSON.parse(body)["name"], "url" => "#{url}/machines/approve?code=ABCD-EFGH", "expires_in" => 600, "interval" => 1)
+    when [ "POST", "/client/login/claim" ]
+      @claimed += 1
+      @claimed == 1 ? json(200, "state" => "pending") : json(200, "state" => "approved", "machine" => machine, "user" => "someone", "token" => minted)
+    when [ "GET", "/client/version" ]
+      json(200, "version" => client.to_s[/^\s*VERSION = "([^"]+)"/, 1], "oldest" => oldest || "1.0")
+    when [ "GET", "/client/skills/gembani" ]
+      skill ? [ "200 OK", "text/plain", skill ] : json(404, "error" => "no skill")
     end
   end
 

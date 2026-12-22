@@ -1,0 +1,36 @@
+says: the tools gembani answers itself (source, preview_list) are not passed on; source asks the server only which projects there are, and previews are reported to it
+kind: call
+since: "2.17"
+world: { signed_in: true }
+run:
+  argv: [mcp]
+  stdin:
+    - { jsonrpc: "2.0", id: 1, method: tools/call, params: { name: source, arguments: {} } }
+    - { jsonrpc: "2.0", id: 2, method: tools/call, params: { name: preview_list, arguments: {} } }
+calls:
+  - request:
+      method: GET
+      path: /machine/repositories
+      headers: { authorization: Bearer fm_example, x-gembani-client: $client_version }
+      body: null
+    answer: { status: 200, body: { machine: example-machine, repositories: [] } }
+  - request:
+      method: GET
+      path: /machine/repositories
+      headers: { authorization: Bearer fm_example, x-gembani-client: $client_version }
+      body: null
+    answer: { status: 200, body: { machine: example-machine, repositories: [] } }
+  - request:
+      method: POST
+      path: /machine/previews
+      headers: { authorization: Bearer fm_example, content-type: application/json, x-gembani-client: $client_version }
+      body: { previews: [] }
+    answer: { status: 200, body: { machine: example-machine } }
+then:
+  exit: 0
+  output: |
+    {"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"projects\":[]}"}],"structuredContent":{"projects":[]},"isError":false}}
+    {"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"{\"previews\":[]}"}],"structuredContent":{"previews":[]},"isError":false}}
+  settings:
+    GEMBANI_URL: "<server>"
+    GEMBANI_TOKEN: fm_example

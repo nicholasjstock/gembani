@@ -1,5 +1,6 @@
 require_relative "../test_helper"
 require_relative "../support/fake_paneyard"
+require_relative "../support/machine_fakes"
 
 # `gembani work` brings its own Paneyard: the pinned commit installed under gembani's own
 # directory (its runtime by the checkout's own script/install_plugin_runtime), started
@@ -8,13 +9,17 @@ require_relative "../support/fake_paneyard"
 # `update` moves gembani and its Paneyard together. The program runs for real, its machine
 # agent (`gembani machine`) too; the Paneyard it installs is a fake (a git repository whose
 # install script links this Ruby and whose bin/production answers /up and records the MCP
-# calls it gets). Factory is a fake server, and so is the operator's own Paneyard.
+# calls it gets). Factory is FakeFactory, and so is the operator's own Paneyard.
 class GembaniPaneyardTest < ClientTest
   include FakePaneyardOrigin
 
   def setup
-    @served = nil # the program the server serves, when a test says
-    @live = FakeServer.new { |*request| answer(*request) }
+    @live = FakeFactory.new
+    @live.token = "fm_ubuntu_mac"
+    @live.machine = "ubuntu-mac"
+    @live.oldest = "2.0"
+    @live.client = File.read(PROGRAM) # what the server serves, until a test says another
+    @live.skill = "---\nname: gembani\ndescription: Use when working with Factory.\n---\n"
     @calls = []
     @paneyard = FakeServer.new { |method, path, _, body| (@calls << body if method == "POST" && path.start_with?("/mcp/admin")); [ 200, "ok" ] }
     @home = File.join(@sandbox, "home")
@@ -204,7 +209,7 @@ class GembaniPaneyardTest < ClientTest
     calls = File.join(@sandbox, "systemctl-calls")
     File.write(File.join(tools, "systemctl"), "#!/bin/sh\necho \"$*\" >> #{calls}\n", perm: 0o755)
 
-    @served = File.read(served)
+    @live.client = File.read(served)
     said = client("update", "PATH" => "#{tools}:#{ENV['PATH']}")
     assert_match "Updated gembani from 2.3 to #{Gembani::VERSION}", said
     assert_match "Installing Paneyard #{second[0, 12]}", said
@@ -218,7 +223,7 @@ class GembaniPaneyardTest < ClientTest
   test "update does not restart a Paneyard that has a job queued or running, and does once none is" do
     File.write(@file, "GEMBANI_PANEYARD=bundled\n", mode: "a")
     File.write(@client, File.read(@client).sub(/VERSION = "[^"]+"/, 'VERSION = "2.3"'))
-    @served = File.read(@client) # until `update` below, the server serves the version that runs: `work` does not move by itself here
+    @live.client = File.read(@client) # until `update` below, the server serves the version that runs: `work` does not move by itself here
     start_work
     wait_for(/Paneyard #{@first[0, 12]} answers/)
     storage = File.join(@state, "storage")
@@ -235,7 +240,7 @@ class GembaniPaneyardTest < ClientTest
     FileUtils.mkdir_p(tools)
     calls = File.join(@sandbox, "systemctl-calls")
     File.write(File.join(tools, "systemctl"), "#!/bin/sh\necho \"$*\" >> #{calls}\n", perm: 0o755)
-    @served = File.read(served)
+    @live.client = File.read(served)
 
     said = client("update", "PATH" => "#{tools}:#{ENV['PATH']}")
     assert_match "Updated gembani from 2.3 to #{Gembani::VERSION}", said
@@ -269,19 +274,6 @@ class GembaniPaneyardTest < ClientTest
 
   def said = @said.dup
 
-  def answer(method, path, head, body)
-    case "#{method} #{path}"
-    when "GET /client/version" then [ 200, { program: "gembani", version: Gembani::VERSION, oldest: "2.0" } ]
-    when "GET /client/gembani", "GET /client/factory" then [ 200, @served || File.read(PROGRAM) ]
-    when "GET /client/skills/gembani" then [ 200, "---\nname: gembani\ndescription: Use when working with Factory.\n---\n" ]
-    when "POST /machine/commands" # the machine agent, asking for work: there is none
-      head.include?("Bearer #{@token}") ? [ 200, { machine: "ubuntu-mac", commands: [], repositories: [] } ] : [ 401, "" ]
-    when "POST /machine/events"
-      [ 200, { held: JSON.parse(body).fetch("events").map { |event| event["seq"] } } ]
-    else
-      head.include?("Bearer #{@token}") ? [ 200, { machine: "ubuntu-mac", repositories: [] } ] : [ 401, "" ]
-    end
-  end
 
   # What a test left running: gembani, its Paneyard's process group and the stand-in agent.
   def stop_work
@@ -346,5 +338,4 @@ class GembaniPaneyardTest < ClientTest
   def mcp_calls
     File.readlines(File.join(@state, "storage", "calls.jsonl")).map { |line| JSON.parse(line) }
   end
-
 end
