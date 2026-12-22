@@ -1,0 +1,24 @@
+says: a name no factory.yml gives is refused, and nothing is run
+since: "2.17"
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+  workspace: { paneyard/job-1: change }
+  origin:
+    sim: { main: base, factory.yml: { commands: { tests: 'true' } } }
+command:
+  op: run_check
+  arguments: { key: $key, step_id: 1, repository: sim, base_branch: main, workspace: sim, name: lint, commit: change }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: 'no command lint: factory.yml on origin''s main names none, and neither does this machine''s own commands file'
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

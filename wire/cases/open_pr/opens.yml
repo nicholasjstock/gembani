@@ -1,0 +1,40 @@
+says: the PR of a run's own branch is opened with the machine's own login
+since: "2.17"
+needs: [pull_requests]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    merged: { parent: change, files: { "merge.txt": "m\n" } }
+  origin:
+    sim: { main: base, lab/pr-greet: change }
+  github: { prs: [] }
+command:
+  op: open_pr
+  arguments: { repository: acme/sim, head: lab/pr-greet, base: main, title: Greet people, body: Says hello., draft: true }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        number: 1
+        url: https://github.com/acme/sim/pull/1
+        opened: true
+        base: main
+        draft: true
+leaves:
+  origin: {}
+  github:
+  - number: 1
+    url: https://github.com/acme/sim/pull/1
+    state: OPEN
+    isDraft: true
+    baseRefName: main
+    headRefName: lab/pr-greet
+    headRefOid: change
+    mergeCommit:
+    title: Greet people
+    body: Says hello.
+  paneyard: []

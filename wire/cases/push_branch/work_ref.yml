@@ -1,0 +1,29 @@
+says: when the server asks, the work is kept beside the branches and no branch is made
+since: "2.17"
+needs: [work_refs]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    other: { parent: base, files: { "other.txt": "no\n" } }
+    local: { parent: base, files: { "local.txt": "mine\n" } }
+    work: { parent: local, files: { "work.txt": "the job\n" } }
+  origin:
+    sim: { main: base }
+  workspace: { paneyard/job-1: change }
+command:
+  op: push_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: lab/pr-greet, commit: change, work_ref: true }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        pushed: change
+leaves:
+  origin:
+    refs/factory/work/lab/pr-greet: change
+  github: []
+  paneyard: []

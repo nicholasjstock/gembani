@@ -1,0 +1,28 @@
+says: a job that is running has its session closed
+since: "2.17"
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  paneyard:
+    runs: { run-1: { status: running, session: { live: true, agentStatus: working } } }
+command:
+  op: cancel_job
+  arguments: { run_id: run-1, workspace: sim }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        said: 'Its session was closed: the agent quit and its worktree was kept.'
+leaves:
+  origin: {}
+  github: []
+  paneyard:
+  - call: close_session
+    arguments:
+      runId: run-1
+      workspace: sim

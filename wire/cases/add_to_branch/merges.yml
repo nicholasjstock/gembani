@@ -1,0 +1,45 @@
+says: a change that does not build on the branch is merged into it, and the merge is pushed
+since: "2.17"
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    more: { parent: change, files: { "more.txt": "again\n" } }
+    side: { parent: base, files: { "side.txt": "aside\n" } }
+    clash: { parent: base, files: { "ok.txt": "no\n" } }
+  origin:
+    sim: { main: base, lab/pr-greet: change }
+  workspace: { paneyard/job-2: side }
+command:
+  op: add_to_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: lab/pr-greet, commit: side, start: base, label: the side change }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        head: $merge
+- event:
+    kind: refs
+    payload:
+      repository: sim
+      origin: "<sandbox>/github/sim.git"
+      path: "<sandbox>/repos/sim.git"
+      refs:
+        main: base
+        lab/pr-greet: $merge
+      commands: {}
+      services: {}
+leaves:
+  origin:
+    lab/pr-greet:
+      is: $merge
+      parents:
+      - change
+      - side
+      files:
+        side.txt: aside
+  github: []
+  paneyard: []
