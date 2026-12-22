@@ -1,0 +1,62 @@
+says: a check runs in a scratch clone at the exact commit named, made for it under the agent's checks directory, and the clone is gone when it ends
+since: "2.17"
+needs: [check_output]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    later: { parent: change, files: { "later.txt": "no\n" } }
+  workspace: { paneyard/job-1: change, paneyard/job-2: later }
+  origin:
+    sim: { main: base, factory.yml: { commands: { tests: 'pwd > "$FACTORY_OUT/where.txt"; git rev-parse HEAD > "$FACTORY_OUT/at.txt"; test -f ok.txt && test ! -e later.txt' } } }
+command:
+  op: run_check
+  arguments: { key: check-step-1, step_id: 1, repository: sim, base_branch: main, workspace: sim, name: tests, commit: change }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        started: true
+        run: pwd > "$FACTORY_OUT/where.txt"; git rev-parse HEAD > "$FACTORY_OUT/at.txt"; test -f ok.txt && test ! -e later.txt
+        from: repository
+- upload:
+    check: check-step-1
+    path: at.txt
+    content: 'change
+
+      '
+- upload:
+    check: check-step-1
+    path: where.txt
+    content: "<sandbox>/checks/check-step-1/code\n"
+- upload:
+    check: check-step-1
+    path: ".gembani/check-output.log"
+    content: |
+      warning: You appear to have cloned an empty repository.
+      exit status: 0
+- event:
+    kind: check
+    payload:
+      key: check-step-1
+      state: passed
+      log: |
+        warning: You appear to have cloned an empty repository.
+        exit status: 0
+      files: 2
+      output_file:
+        path: ".gembani/check-output.log"
+        bytes: 71
+        sha256: 7374e7444da20a91bf5366d597991b9ffe53bf063ffd7cbd54f56af7f26a5971
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  machine:
+    refs:
+      repos/sim.git:
+        refs/factory/workspace/paneyard/job-1: change
+        refs/factory/workspace/paneyard/job-2: later

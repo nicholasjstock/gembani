@@ -41,23 +41,13 @@ class MachineChecksTest < ClientTest
     @paneyard.stop
   end
 
-  test "the machine runs the repository's own command on the job's commit, brought from the job's repository, and says how it ended" do
+  test "a check that has ended is said once, then forgotten (what it says is wire/cases/run_check/passes.yml and scratch_clone.yml)" do
     publish("commands" => { "tests" => "test -f ok.txt && echo checked-here" })
     machine = agent
     machine.turn
     job = commit_on(@checkout, "paneyard/job-1", "ok.txt" => "yes")
-    before = refs(@checkout)
     @server.add_command("check-step-1", "run_check", check_arguments(job, key: "check-step-1"))
-    ended = settle(machine, "check-step-1")
-
-    started = only(@server.results.select { |result| result["key"] == "check-step-1" })
-    assert_equal({ "started" => true, "run" => "test -f ok.txt && echo checked-here", "from" => "repository" }, started["result"])
-    assert_equal [ "check-step-1", "passed", 0 ], ended.values_at("key", "state", "files")
-    assert_match "checked-here", ended["log"]
-    assert_match "exit status: 0", ended["log"]
-    assert_equal before, refs(@checkout), "the job's repository is only read"
-    assert_equal "", git(File.join(@clones, "sim.git"), "for-each-ref", "refs/heads"), "the job's branches are not made branches of the clone"
-    assert_empty Dir.glob(File.join(@checks_root, "*", "code")), "the scratch clone is removed"
+    settle(machine, "check-step-1")
     assert_nil JSON.parse(File.read(@state_file))["checks"]["check-step-1"], "said once, then forgotten"
   end
 
@@ -171,21 +161,6 @@ class MachineChecksTest < ClientTest
     assert_match "tail-here", ended["log"]
     assert_not ended.key?("output_file")
     assert @said.any? { |line| line.include?("check-step-6: its whole output was not kept") }, @said.inspect
-  end
-
-  test "a run_check delivered twice starts the command once" do
-    count = File.join(@sandbox, "count")
-    publish("commands" => { "tests" => "echo ran >> #{count}" })
-    synced
-    machine = worker
-    arguments = check_arguments(@start)
-    assert_nil machine.execute("run_check", arguments)["again"]
-    assert machine.execute("run_check", arguments)["again"]
-    wait_for { checks.state("check-step-1") != "running" }
-    assert_equal "passed", checks.state("check-step-1")
-    assert_equal "ran\n", File.read(count)
-    error = assert_raises(Role::Worker::Refused) { machine.execute("run_check", arguments.merge("key" => "check-step-2", "commit" => "0" * 40)) }
-    assert_match "is not on origin, nor on a branch of sim's repository on this machine", error.message
   end
 
   test "a check that serves gets $FACTORY_PORT, stays up, and stop_check ends it and everything it started" do
@@ -339,49 +314,6 @@ class MachineChecksTest < ClientTest
     end
     assert_equal [ copy ], trials.ids, "the copy is untouched"
     assert_not File.exist?(File.join(@checks_root, "check-step-4")), "nothing was started"
-  end
-
-  test "a check's inputs' files are fetched, verified and read-only, and its command is given $FACTORY_IN; without inputs it has none" do
-    publish("commands" => { "tests" => 'echo "in=${FACTORY_IN:-none}"; test -z "$FACTORY_IN" || cat "$FACTORY_IN/make-512/notes/a.txt"' })
-    machine = agent
-    machine.turn
-    @server.result_files[[ 512, "notes/a.txt" ]] = "from-the-result\n"
-    files = [ { "result" => 512, "directory" => "make-512", "files" => [ { "path" => "notes/a.txt", "bytes" => 16, "sha256" => Digest::SHA256.hexdigest("from-the-result\n") } ] } ]
-    @server.add_command("check-step-1", "run_check", check_arguments(@start, key: "check-step-1").merge("inputs" => { "key" => "run-7", "files" => files }))
-    @server.add_command("check-step-2", "run_check", check_arguments(@start, key: "check-step-2"))
-    ended = settle(machine, "check-step-1")
-    plain = settle(machine, "check-step-2")
-
-    directory = File.join(@clones, "inputs", "run-7")
-    assert_equal "passed", ended["state"], ended["log"]
-    assert_match "in=#{directory}\nfrom-the-result\n", ended["log"]
-    assert_equal 0o444, File.stat(File.join(directory, "make-512", "notes", "a.txt")).mode & 0o777
-    assert_match "in=none", plain["log"], "only a check with inputs has $FACTORY_IN"
-
-    # Another check of the run takes the same file: it is there, and is not fetched again.
-    @server.add_command("check-step-3", "run_check", check_arguments(@start, key: "check-step-3").merge("inputs" => { "key" => "run-7", "files" => files }))
-    assert_match "from-the-result", settle(machine, "check-step-3")["log"]
-    assert_equal 1, @server.fetched("notes/a.txt")
-  end
-
-  test "a check whose inputs' file does not match, is missing, or has an unsafe path is not started, and the refusal names the file and says why" do
-    publish("commands" => { "tests" => "echo ran" })
-    machine = agent
-    machine.turn
-    @server.result_files[[ 512, "a.txt" ]] = "one\n"
-    file = ->(path, sha256: Digest::SHA256.hexdigest("one\n")) { [ { "result" => 512, "directory" => "make-512", "files" => [ { "path" => path, "bytes" => 4, "sha256" => sha256 } ] } ] }
-    { "check-step-1" => file.call("a.txt", sha256: "f" * 64), "check-step-2" => file.call("gone.txt"), "check-step-3" => file.call("../../a.txt") }.each do |key, files|
-      @server.add_command(key, "run_check", check_arguments(@start, key: key).merge("inputs" => { "key" => "run-7", "files" => files }))
-    end
-    machine.turn
-
-    said = @server.results.select { |result| result["key"].start_with?("check-step-") }.map { |result| result.values_at("ok", "class", "error") }
-    assert_equal [ false, "refused", "result 512's file a.txt is not what was said: its SHA-256 is #{Digest::SHA256.hexdigest("one\n")}, not #{'f' * 64}" ], said[0]
-    assert_equal [ false, "refused", "result 512's file gone.txt could not be fetched: result 512 has no file gone.txt" ], said[1]
-    assert_equal [ false, "refused", "result 512's file \"../../a.txt\" is not a relative path inside the inputs (no empty, . or .. segment)" ], said[2]
-    assert_empty Dir.glob(File.join(@checks_root, "check-step-*")), "nothing was started"
-    assert_empty Dir.glob(File.join(@clones, "inputs", "**", "*")).select { |path| File.file?(path) }, "and no file is left in place"
-    assert_not @server.kinds.include?("check")
   end
 
   test "a status file that is empty or partial is still running, a whole exit code decides" do

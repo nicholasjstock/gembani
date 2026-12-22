@@ -1,0 +1,39 @@
+says: work kept beside the branches is never forced either; and a branch that is not a run's own is refused for it
+since: "2.17"
+needs: [work_refs]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    other: { parent: base, files: { "other.txt": "no\n" } }
+  origin:
+    sim: { main: base, refs/factory/work/lab/pr-greet: change }
+  workspace: { paneyard/job-1: other }
+commands:
+- op: push_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: lab/pr-greet, commit: other, work_ref: true }
+- op: push_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: main, commit: other, work_ref: true }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: origin's lab/pr-greet has commits this one lacks (change); it is not forced over
+- event:
+    kind: command_result
+    payload:
+      key: cmd-2
+      ok: false
+      class: refused
+      error: '"main" is not one of Lab''s own PR branches'
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  machine:
+    refs:
+      repos/sim.git:
+        refs/factory/workspace/paneyard/job-1: other

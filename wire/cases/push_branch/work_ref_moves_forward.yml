@@ -1,0 +1,32 @@
+says: work kept beside the branches is moved forward to a later commit, in the same ref, and no branch is made
+needs: [work_refs]
+since: "2.17"
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    more: { parent: change, files: { "more.txt": "again\n" } }
+  origin:
+    sim: { main: base, refs/factory/work/lab/pr-greet: change }
+  workspace: { paneyard/job-2: more }
+command:
+  op: push_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: lab/pr-greet, commit: more, work_ref: true }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        pushed: more
+leaves:
+  origin:
+    refs/factory/work/lab/pr-greet: more
+  github: []
+  paneyard: []
+  machine:
+    refs:
+      repos/sim.git:
+        refs/factory/origin-work/lab/pr-greet: more
+        refs/factory/workspace/paneyard/job-2: more

@@ -1,0 +1,73 @@
+says: an input file outside the inputs directory, and a checkout of a repository or a key with a path in it, are refused before anything is fetched or made
+since: "2.17"
+needs: [paneyard, input_files]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+commands:
+- op: queue_job
+  arguments:
+    launch: lab-1
+    repository: sim
+    inputs:
+      key: run-7
+      files:
+      - { result: 512, directory: make-512, files: [ { path: ../x, bytes: 1, sha256: "0000000000000000000000000000000000000000000000000000000000000000" } ] }
+    queue_arguments: { workspace: sim, task: "Build: lab-1", instructions: "Read {{LAB_INPUTS}}.", driver: claude, backend: process, baseBranch: main }
+- op: queue_job
+  arguments:
+    launch: lab-2
+    repository: sim
+    inputs:
+      key: run-7
+      files:
+      - { result: 512, directory: "..", files: [] }
+    queue_arguments: { workspace: sim, task: "Build: lab-1", instructions: "Read {{LAB_INPUTS}}.", driver: claude, backend: process, baseBranch: main }
+- op: queue_job
+  arguments:
+    launch: lab-3
+    repository: sim
+    inputs: { key: ../x, checkouts: [] }
+    queue_arguments: { workspace: sim, task: "Build: lab-1", instructions: "Read {{LAB_INPUTS}}.", driver: claude, backend: process, baseBranch: main }
+- op: queue_job
+  arguments:
+    launch: lab-4
+    repository: sim
+    inputs: { key: run-7, checkouts: [ { repository: ../sim, commit: base } ] }
+    queue_arguments: { workspace: sim, task: "Build: lab-1", instructions: "Read {{LAB_INPUTS}}.", driver: claude, backend: process, baseBranch: main }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: result 512's file "../x" is not a relative path inside the inputs (no empty, . or .. segment)
+- event:
+    kind: command_result
+    payload:
+      key: cmd-2
+      ok: false
+      class: refused
+      error: result 512's directory ".." is not one path segment
+- event:
+    kind: command_result
+    payload:
+      key: cmd-3
+      ok: false
+      class: refused
+      error: '"../x" is not a run''s key'
+- event:
+    kind: command_result
+    payload:
+      key: cmd-4
+      ok: false
+      class: refused
+      error: '"../sim" at "base" is not a repository and a commit'
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  machine: {}

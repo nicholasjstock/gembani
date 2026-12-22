@@ -1,0 +1,58 @@
+says: a job's input checkout is made from the machine's own clone at the commit named, read-only, with no remote, and the job is told where it is
+since: "2.17"
+needs: [paneyard]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    new: { parent: base, files: { "new.txt": "n\n" } }
+  origin:
+    sim: { main: new }
+command:
+  op: queue_job
+  arguments:
+    launch: lab-1
+    repository: sim
+    inputs: { key: run-7, checkouts: [ { repository: sim, commit: base, workspace: sim } ] }
+    queue_arguments: { workspace: sim, task: "Build: lab-1", instructions: "Read {{LAB_INPUTS}}/sim-base.", driver: claude, backend: process, baseBranch: main }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        run_id: run-new-1
+        status: queued
+        workspace: sim
+- event:
+    kind: job
+    payload:
+      run:
+        runId: run-new-1
+        status: queued
+        driver: claude
+        backend: process
+        checkpoints: []
+leaves:
+  origin: {}
+  github: []
+  paneyard:
+  - call: queue_run
+    arguments:
+      workspace: sim
+      task: 'Build: lab-1'
+      instructions: Read <sandbox>/repos/inputs/run-7/sim-base.
+      driver: claude
+      backend: process
+      baseBranch: main
+      clientKey: lab-1
+  machine:
+    files:
+      repos/inputs/run-7/sim-base/README.md:
+        mode: '0444'
+        content: 'x
+
+          '
+    refs:
+      repos/inputs/run-7/sim-base:
+        HEAD: detached

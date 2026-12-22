@@ -1,0 +1,32 @@
+says: where somebody pushed to the PR's branch, work kept beside the branches is refused, and neither the branch nor the work ref moves
+since: "2.17"
+needs: [work_refs]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    later: { parent: change, files: { "more.txt": "more\n" } }
+    theirs: { parent: later, files: { "theirs.txt": "t\n" } }
+    mine: { parent: later, files: { "mine.txt": "m\n" } }
+  origin:
+    sim: { main: base, lab/pr-greet: theirs, refs/factory/work/lab/pr-greet: later }
+  workspace: { paneyard/job-3: mine }
+command:
+  op: push_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: lab/pr-greet, commit: mine, work_ref: true }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: origin's lab/pr-greet has commits this one lacks (theirs); it is not forced over
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  machine:
+    refs:
+      repos/sim.git:
+        refs/factory/workspace/paneyard/job-3: mine

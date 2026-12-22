@@ -25,3 +25,8 @@ leaves:
   origin: {}
   github: []
   paneyard: []
+  machine:
+    refs:
+      repos/sim.git:
+        refs/factory/workspace/main: local
+        refs/factory/workspace/paneyard/job-1: work

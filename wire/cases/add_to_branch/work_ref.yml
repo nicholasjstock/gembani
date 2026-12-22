@@ -1,0 +1,55 @@
+says: on work kept beside the branches, a change is merged onto where origin's work ref stands, and pushed there; a conflict pushes nothing
+since: "2.17"
+needs: [work_refs]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    one: { parent: base, files: { "one.txt": "1\n" } }
+    two: { parent: base, files: { "two.txt": "2\n" } }
+    clash: { parent: base, files: { "one.txt": "not 1\n" } }
+  origin:
+    sim: { main: base, refs/factory/work/lab/pr-both: one }
+  workspace: { paneyard/job-2: two, paneyard/job-3: clash }
+commands:
+- op: add_to_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: lab/pr-both, commit: two, start: base, label: piece two, work_ref: true }
+- op: add_to_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: lab/pr-both, commit: clash, start: base, label: piece three, work_ref: true }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        head: "$merge"
+- event:
+    kind: command_result
+    payload:
+      key: cmd-2
+      ok: true
+      result:
+        conflict: |-
+          one.txt
+
+          Auto-merging one.txt
+          CONFLICT (add/add): Merge conflict in one.txt
+leaves:
+  origin:
+    refs/factory/work/lab/pr-both:
+      is: "$merge"
+      parents:
+      - one
+      - two
+      subject: Merge piece two
+      files:
+        two.txt: '2'
+  github: []
+  paneyard: []
+  machine:
+    refs:
+      repos/sim.git:
+        refs/factory/origin-work/lab/pr-both: "$merge"
+        refs/factory/workspace/paneyard/job-2: two
+        refs/factory/workspace/paneyard/job-3: clash

@@ -1,0 +1,29 @@
+says: a commit that is nowhere, not on origin nor in the repository the job worked in, is not pushed
+since: "2.17"
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    more: { parent: change, files: { "more.txt": "again\n" } }
+  origin:
+    sim: { main: base }
+  workspace: { paneyard/job-1: change }
+command:
+  op: push_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: lab/pr-greet, commit: dddddddddddddddddddddddddddddddddddddddd }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: dddddddddddd is not on origin, nor on a branch of sim's repository on this machine
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  machine:
+    refs:
+      repos/sim.git:
+        refs/factory/workspace/paneyard/job-1: change
