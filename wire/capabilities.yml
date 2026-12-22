@@ -27,3 +27,4 @@ capabilities:
   input_files:          { since: "2.12", says: "queue_job's and run_check's `inputs` take `files`, fetched here from the server" }
   check_output:         { since: "2.16", says: "a check's whole output goes up as a file before its `check` event, which names it as `output_file`" }
   pull_requests:        { since: "2.17", says: "open_pr, ready_pr, retarget_pr and merge_pr, written with this machine's own gh login" }
+  files_commit:         { since: "2.18", says: "queue_job's `files_commit`: the commit a run starts from, made here from plain data and checked to be `base_commit`" }
