@@ -46,7 +46,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.17"
+  VERSION = "2.18"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -4388,6 +4388,8 @@ module Gembani
         found["check_output"] = true
         # open_pr, ready_pr, retarget_pr and merge_pr: a person's PRs written with this machine's own `gh` login (PullRequests).
         found["pull_requests"] = true
+        # queue_job's `files_commit`: the commit a run starts from, made here from plain data (FilesCommit).
+        found["files_commit"] = true
         found
       end
 
@@ -4907,6 +4909,59 @@ module Gembani
       def git(directory, *arguments, ok: [ 0 ])
         out, err, status = Open3.capture3("git", "-C", directory, *arguments)
         raise Error, "git #{arguments.first}: #{MachineRole.presence(MachineRole.utf8(err).strip) || MachineRole.utf8(out).strip}" unless ok.include?(status.exitstatus)
+
+        MachineRole.utf8(out)
+      end
+    end
+
+    # The commit a run starts from when the server gives it files: made here, in the machine's own
+    # clone, with no working tree, from plain data (`files_commit` of queue_job). The same parent,
+    # tree, message, date and identity give the same hash, which must be the `base_commit` named.
+    module FilesCommit
+      class Error < StandardError; end
+
+      DATE = /\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:Z|[+-]\d\d:\d\d)\z/.freeze
+
+      # Returns the commit's hash. `clone` is a bare repository that has the parent.
+      def self.make!(clone, spec)
+        spec = spec.to_h
+        parent = spec["parent"].to_s
+        raise Error, "files_commit's parent #{parent.inspect} is not a commit" unless parent.match?(Repositories::COMMIT)
+
+        files = spec["files"]
+        raise Error, "files_commit's files are not a table of path to text" unless files.is_a?(Hash) && !files.empty?
+
+        files.each { |path, text| check_file!(path, text) }
+        date = spec["date"].to_s
+        raise Error, "files_commit's date #{date.inspect} is not an ISO 8601 time like 2026-01-02T03:04:05Z" unless date.match?(DATE)
+
+        name, email = spec.fetch("author", {}).to_h.values_at("name", "email").map(&:to_s)
+        raise Error, "files_commit's author needs a name and an email" if name.strip.empty? || email.strip.empty? || [ name, email ].any? { |each| each.match?(/[<>\n\0]/) }
+        raise Error, "files_commit's message is not text" unless spec["message"].is_a?(String) && !spec["message"].include?("\0")
+
+        Dir.mktmpdir("files-commit") do |directory|
+          env = { "GIT_INDEX_FILE" => File.join(directory, "index"), "GIT_AUTHOR_NAME" => name, "GIT_AUTHOR_EMAIL" => email, "GIT_AUTHOR_DATE" => date,
+                  "GIT_COMMITTER_NAME" => name, "GIT_COMMITTER_EMAIL" => email, "GIT_COMMITTER_DATE" => date }
+          git(clone, env, "read-tree", parent)
+          files.each do |path, text|
+            blob = git(clone, env, "hash-object", "-w", "--stdin", input: text).strip
+            git(clone, env, "update-index", "--add", "--cacheinfo", "100644,#{blob},#{path}")
+          end
+          tree = git(clone, env, "write-tree").strip
+          git(clone, env, "commit-tree", tree, "-p", parent, "-m", spec["message"]).strip
+        end
+      end
+
+      def self.check_file!(path, text)
+        raise Error, "files_commit's path #{path.inspect} is not a path inside the repository" unless path.is_a?(String) && !path.empty? && !path.start_with?("/") &&
+                                                                                                     path.split("/", -1).none? { |part| part.empty? || part == "." || part == ".." || part.casecmp?(".git") } &&
+                                                                                                     !path.match?(/[\0\\]/)
+        raise Error, "files_commit's #{path} is not text" unless text.is_a?(String) && text.encoding == Encoding::UTF_8 && text.valid_encoding? && !text.include?("\0")
+      end
+
+      def self.git(clone, env, *arguments, input: nil)
+        out, err, status = Open3.capture3(env, "git", "-C", clone, *arguments, stdin_data: input.to_s)
+        raise Error, "files_commit: git #{arguments.first} failed: #{MachineRole.git_reason(err)}" unless status.success?
 
         MachineRole.utf8(out)
       end
@@ -5491,6 +5546,7 @@ module Gembani
           input_files(inputs.to_h, directory) # all of them, or nothing is queued
           queue_arguments["instructions"] = queue_arguments["instructions"].to_s.gsub(InputCheckouts::PLACEHOLDER, directory)
         end
+        made = files_commit(arguments)
         prepare_workspace(arguments, queue_arguments) if bundled?
         attempt = 0
         begin
@@ -5501,7 +5557,27 @@ module Gembani
           raise
         end
         { "run_id" => answer["runId"], "status" => answer["status"], "workspace" => queue_arguments["workspace"],
-          "files" => (queue_arguments["files"].keys if queue_arguments["files"]), "via" => ("bundled" if bundled?) }.reject { |_, value| value.nil? }
+          "files" => (queue_arguments["files"].keys if queue_arguments["files"]), "files_commit" => made, "via" => ("bundled" if bundled?) }.reject { |_, value| value.nil? }
+      end
+
+      # `files_commit`, when given: the commit made in this machine's clone, and only when its hash is `base_commit`.
+      def files_commit(arguments)
+        spec = arguments["files_commit"]
+        return if spec.nil?
+
+        name = arguments["repository"].to_s
+        raise Refused, "this machine keeps no clone of #{name.inspect} to make the files commit in" unless @repositories && name.match?(Repositories::NAME) && File.directory?(@repositories.path(name))
+
+        parent = spec.to_h["parent"].to_s
+        raise Refused, "files_commit's parent #{parent[0, 12]} is not on origin, nor on a branch of #{name} on this machine" unless @repositories.bring(name, parent, workspace_path: nil)
+
+        made = FilesCommit.make!(@repositories.path(name), spec)
+        unless made == arguments["base_commit"].to_s
+          raise Refused, "the files commit made here is #{made}, not the base_commit #{arguments['base_commit']} the server named; nothing is queued"
+        end
+        made
+      rescue FilesCommit::Error, Repositories::Error => error
+        raise Refused, error.message
       end
 
       # gembani's own Paneyard runs the process backend only (it has no herdr), and its

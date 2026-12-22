@@ -336,6 +336,12 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
   `POST /machine/check_artifacts` at the reserved path `.gembani/check-output.log` (with `X-Sha256`), before the `check` event. The event keeps its 4,000-character
   `log` and adds `output_file: {path, bytes, sha256}` (absent if the upload failed, which is said in the machine's log); `files` still counts only $FACTORY_OUT's.
   Capabilities say `check_output: true`.
+- **A run's files commit, made by the agent** (2.18). `queue_job`'s `arguments` may hold `files_commit` beside `base_commit`:
+  `{parent, files: {path => text}, message, date, author: {name, email}}`, where `base_commit` is the hash of that commit. The agent makes it in its own
+  clone with no working tree (the parent's tree plus the files; author and committer both the `author`, at `date`, an ISO 8601 time), and only if its hash
+  is `base_commit` does it go on, the workspace then starting from it as from any base commit. A different hash is refused saying both; a path that is
+  not inside the repository (absolute, `..`, `.git`) or a file that is not text is refused; nothing is queued. The result adds `files_commit` (the hash).
+  Capabilities say `files_commit: true`.
 - **A person's PRs, with the machine's own `gh` login** (2.17). Four more operations the server may name, each given plain data; the agent runs `gh` once,
   as the login `gh` is signed in as on that machine, against `-R owner/name`, from no checkout (the root directory), with `GH_PROMPT_DISABLED=1`. It never tries
   a write again and never forces anything (no `--admin`, `--auto`, squash, rebase or branch deletion). Each answers as any operation does, in its `command_result`
