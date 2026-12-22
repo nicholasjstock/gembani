@@ -46,7 +46,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.15"
+  VERSION = "2.16"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -4002,6 +4002,7 @@ module Gembani
       end
 
       # One file a check's command left behind, kept with its step.
+      # `bytes` is a String, or an open File, which is streamed from disk and never read whole.
       def upload_check(key, path, bytes, sha256)
         post("/machine/check_artifacts?#{URI.encode_www_form(key: key, path: path)}", bytes, "application/octet-stream", "X-Sha256" => sha256)
       end
@@ -4029,7 +4030,12 @@ module Gembani
       def post(path, body, type, headers = {})
         uri = URI("#{@url}#{path}")
         request = Net::HTTP::Post.new(uri, { "Content-Type" => type, "Authorization" => "Bearer #{@token}" }.merge(headers))
-        request.body = body
+        if body.respond_to?(:read)
+          request["Content-Length"] = body.size.to_s
+          request.body_stream = body
+        else
+          request.body = body
+        end
         response = Net::HTTP.start(uri.host, uri.port, use_ssl: uri.scheme == "https", open_timeout: 5, read_timeout: @timeout) { |http| http.request(request) }
         answer(response)
       rescue SystemCallError, SocketError, Timeout::Error, EOFError, IOError, OpenSSL::SSL::SSLError => error
@@ -4376,6 +4382,8 @@ module Gembani
         found["work_refs"] = true
         # queue_job's and run_check's `inputs` take `files`: the files of the results taken, fetched here (InputFiles).
         found["input_files"] = true
+        # A check's whole output goes up as a file (Checks::OUTPUT) before its `check` event, which names it as `output_file`.
+        found["check_output"] = true
         found
       end
 
@@ -5074,6 +5082,8 @@ module Gembani
       FILES = 2000
       FILE_BYTES = 32 * 1024 * 1024
       LOG = 4000
+      # Where a check's whole output is uploaded: reserved, so no file the command leaves in $FACTORY_OUT can clash with it.
+      OUTPUT = ".gembani/check-output.log"
       # This agent's own settings are not the command's.
       OWN_SETTINGS = /\A(LAB_|FACTORY_|GEMBANI_|PANEYARD_)/.freeze
 
@@ -5173,6 +5183,16 @@ module Gembani
 
         text = MachineRole.utf8(File.binread(file(key, "log"))).scrub
         text.length > LOG ? text[-LOG..-1] : text
+      end
+
+      # The check's whole output, streamed to the server: { "path", "bytes", "sha256" } once it went up.
+      def upload_output(key, server)
+        absolute = file(key, "log")
+        return nil unless File.file?(absolute)
+
+        sha256 = Digest::SHA256.file(absolute).hexdigest
+        File.open(absolute, "rb") { |io| server.upload_check(key, OUTPUT, io, sha256) }
+        { "path" => OUTPUT, "bytes" => File.size(absolute), "sha256" => sha256 }
       end
 
       # The port a check that serves was given.
@@ -5725,7 +5745,15 @@ module Gembani
               say("#{key}: #{relative} was not kept: #{MachineRole.cut(error.message, 160)}") # the check's ending is still said
             end
           end
-          emit("check", { "key" => key, "state" => state, "log" => @checks.log(key), "files" => files.size }.merge(command_source(@state["checks"][key])))
+          output = begin
+            @checks.upload_output(key, @server)
+          rescue ServerClient::Refused, ServerClient::Unreachable, SystemCallError => error
+            say("#{key}: its whole output was not kept: #{MachineRole.cut(error.message, 160)}") # the tail in the event stays
+            nil
+          end
+          payload = { "key" => key, "state" => state, "log" => @checks.log(key), "files" => files.size }
+          payload["output_file"] = output if output
+          emit("check", payload.merge(command_source(@state["checks"][key])))
           say("#{key}: #{state}#{" (#{files.size} files kept)" unless files.empty?}")
           @state["checks"].delete(key)
           @state.save

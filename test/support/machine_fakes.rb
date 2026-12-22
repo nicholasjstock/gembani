@@ -72,6 +72,8 @@ class FakeFactory
   # `down`: it answers 503 to everything. `deaf` (an event kind): events of that kind are
   # taken, and the answer is lost on the way back.
   attr_accessor :down, :deaf
+  # A path whose upload it refuses (422).
+  attr_accessor :refuse_path
   # `hand_again`: commands are handed out even once answered (as to a machine whose answer the server never got).
   attr_accessor :hand_again
   # `client`: the program it serves at /client/gembani (nil: none).
@@ -136,6 +138,8 @@ class FakeFactory
     when [ "POST", "/machine/artifacts" ], [ "POST", "/machine/check_artifacts" ]
       return json(422, "error" => "the file is not what its SHA-256 says") unless Digest::SHA256.hexdigest(body) == headers["x-sha256"]
       return json(422, "error" => "#{query['path']} is not a path inside the job's output") if query["path"].to_s.split("/").include?("..")
+
+      return json(422, "error" => "#{query['path']} is refused") if refuse_path && query["path"] == refuse_path
 
       @uploads << query.merge("bytes" => body, "route" => route)
       [ "204 No Content", "text/plain", "" ]

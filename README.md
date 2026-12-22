@@ -332,6 +332,10 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
   and no job is queued or running in gembani's own Paneyard (which the move restarts, as `update` waits for),
   then replaces the file (installed copy) and starts `work` again in the same process (same pid, lock, pid file; Paneyard's runs are followed as after any restart).
   Capabilities say `gembani.version` and, while waiting, `gembani.moving_to`.
+- **A check's whole output** (2.16). Whenever a check ends (passed, failed, stopped, or one that serves), the machine uploads its whole log, streamed from disk, to
+  `POST /machine/check_artifacts` at the reserved path `.gembani/check-output.log` (with `X-Sha256`), before the `check` event. The event keeps its 4,000-character
+  `log` and adds `output_file: {path, bytes, sha256}` (absent if the upload failed, which is said in the machine's log); `files` still counts only $FACTORY_OUT's.
+  Capabilities say `check_output: true`.
 - **The skill** (2.5). The server serves a skill at `/client/skills/gembani`: how an agent works with Factory.
   `setup` and `skill` install it for Claude Code, and for Codex where Codex is; `update` refreshes it. A copy
   you changed or made is left as it is. The skill's text is in the Factory server's repository (Lab), not in this one.
