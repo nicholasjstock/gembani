@@ -336,6 +336,26 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
   `POST /machine/check_artifacts` at the reserved path `.gembani/check-output.log` (with `X-Sha256`), before the `check` event. The event keeps its 4,000-character
   `log` and adds `output_file: {path, bytes, sha256}` (absent if the upload failed, which is said in the machine's log); `files` still counts only $FACTORY_OUT's.
   Capabilities say `check_output: true`.
+- **A person's PRs, with the machine's own `gh` login** (2.17). Four more operations the server may name, each given plain data; the agent runs `gh` once,
+  as the login `gh` is signed in as on that machine, against `-R owner/name`, from no checkout (the root directory), with `GH_PROMPT_DISABLED=1`. It never tries
+  a write again and never forces anything (no `--admin`, `--auto`, squash, rebase or branch deletion). Each answers as any operation does, in its `command_result`
+  event (`{key, ok: true, result}`, or `{key, ok: false, class: "refused", error}`; `class: "no_answer"` when a write did not end in 120 seconds, so it may have happened):
+  - `open_pr` `{repository, head, base, title, body, draft}`: `head` a `lab/pr-*` branch only and never `base`; `draft` false (true adds `--draft`). It asks
+    `gh pr list -R <repository> --head <head> --state open --json ...` and answers with a PR already open for that head, else runs
+    `gh pr create -R <repository> --head <head> --base <base> --title <title> --body <body>`. Result: `{number, url, opened, base, draft}`; `opened` is false
+    for one already open, whose own `base` and `draft` are said.
+  - `ready_pr` `{repository, number}`: `gh pr ready <number> -R <repository>`. Result: `{number, url, ready: true}`.
+  - `retarget_pr` `{repository, number, base}`: `gh pr edit <number> -R <repository> --base <base>`, only when it is open against another base. Result:
+    `{number, url, base, retargeted}`; `retargeted` is false when it was against that base already; one that is not open is refused.
+  - `merge_pr` `{repository, number, head}`: `head` the full commit. `gh pr merge <number> -R <repository> --merge --match-head-commit <head>`. Refused, with
+    nothing run, when the PR's head is another commit (`the head has moved: #7 is at <commit>, not <head>; nothing was merged`), and by GitHub when it moves
+    under it. Result: `{number, url, merged: true, merge_commit}`, with `already: true` when it was merged at that head before (nothing is merged twice);
+    `merge_commit` is null if GitHub could not be read after the merge.
+
+  `repository` is `owner/name`, `number` a positive integer. Before each write it reads the PR (`gh pr view <number> -R <repository> --json ...`), for its URL
+  and state. What GitHub refuses is the `error`, in its words after the command: `gh pr merge: <what gh said>`. Capabilities say `pull_requests: true` and
+  `gh.login` (`gh api user --jq .login`, read each time capabilities are; null when `gh` is not signed in or GitHub does not say). Whether that login is the
+  person's own is the server's check: the agent only reports it.
 - **The skill** (2.5). The server serves a skill at `/client/skills/gembani`: how an agent works with Factory.
   `setup` and `skill` install it for Claude Code, and for Codex where Codex is; `update` refreshes it. A copy
   you changed or made is left as it is. The skill's text is in the Factory server's repository (Lab), not in this one.
