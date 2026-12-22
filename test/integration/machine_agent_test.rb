@@ -24,6 +24,62 @@ class MachineAgentTest < ClientTest
     @paneyard.stop
   end
 
+  # `busy`: jobs queued or running in gembani's own Paneyard (Movement#busy).
+  Newer = Struct.new(:found, :busy) do
+    def newer
+      found
+    end
+
+    def busy
+      self[:busy].to_i
+    end
+  end
+
+  test "a newer gembani found while gembani's own Paneyard has a job queued or running, one this agent does not follow, waits until it has none" do
+    newer = Newer.new("9.9", 1)
+    moving = agent(movement: newer)
+    claims = @server.claims.size
+    moving.turn
+    moving.turn
+    assert_equal claims, @server.claims.size, "it takes nothing new meanwhile"
+    assert_nil moving.instance_variable_get(:@move_ready), "a job is in Paneyard: moving would restart it"
+    assert_equal 1, @said.count { |line| line.include?("1 job queued or running in Paneyard: it moves once they have ended") }, "said once"
+
+    newer.busy = 0
+    assert_equal :move, moving.run(interval: 0)
+  end
+
+  test "a newer gembani found while a job runs takes nothing new and moves once the job has ended; found while idle it moves at once" do
+    queue_command("queue-lab-1")
+    agent.turn
+    run_id = only(@server.results).dig("result", "run_id")
+    @paneyard.update(run_id, "status" => "running", "session" => { "live" => true })
+
+    moving = agent(state: Role::State.new(@state_file, log: ->(line) { @said << line }), movement: Newer.new("9.9"))
+    claims = @server.claims.size
+    queue_command("queue-lab-2")
+    moving.turn
+    moving.turn
+    assert_equal claims, @server.claims.size, "it asks for no work once it will move"
+    assert_equal 1, @paneyard.queued.size, "what was queued meanwhile waits"
+    assert_nil moving.instance_variable_get(:@move_ready), "the job still runs"
+    assert(@said.any? { |line| line.include?("gembani 9.9 is there") && line.include?("taking no new work") })
+    assert_equal "9.9", @server.events.select { |event| event["kind"] == "machine" }.last.dig("payload", "capabilities", "gembani", "moving_to")
+
+    @paneyard.finish(run_id, files: {})
+    assert_equal :move, moving.run(interval: 0)
+    assert_equal "completed", @server.events.select { |event| event["kind"] == "job" }.last.dig("payload", "run", "status"), "its end was said before it moved"
+    assert_equal 1, @paneyard.queued.size
+
+    idle = agent(state: Role::State.new(File.join(@sandbox, "idle.json"), log: ->(line) { @said << line }), movement: Newer.new("9.9"))
+    before = @server.claims.size
+    assert_equal :move, idle.run(interval: 0)
+    assert_equal before, @server.claims.size, "it took nothing on the way out"
+    nothing = agent(state: Role::State.new(File.join(@sandbox, "none.json"), log: ->(line) { @said << line }), movement: Newer.new(nil))
+    nothing.turn
+    assert_operator @server.claims.size, :>, before, "no newer one: it works as before"
+  end
+
   test "a job is queued once from its command, and its end and its files come back as numbered events; what the session shows stays here" do
     queue_command("queue-lab-1")
     agent.turn
@@ -273,7 +329,7 @@ class MachineAgentTest < ClientTest
 
   test "capabilities say each tool, whether gh is signed in, whether Paneyard answers, and gembani's own Paneyard" do
     found = Role::Capabilities.discover(paneyard: paneyard_client, bundled: "c7c99b9af6a5844f2a7f13f971d3ce835cbca39b")
-    assert_equal %w[git gh claude codex paneyard trials work_refs input_files], found.keys
+    assert_equal %w[git gh claude codex paneyard trials gembani work_refs input_files], found.keys
     assert_equal true, found["input_files"], "queue_job's and run_check's inputs take files: the files of the results taken are fetched here"
     assert_equal true, found["work_refs"], "push_branch and add_to_branch take work_ref: a run's work kept beside origin's branches"
     assert_equal true, found["trials"], "it takes a start_run's factory_file: its checks read a trial's command from a copy here"
@@ -480,9 +536,9 @@ class MachineAgentTest < ClientTest
   end
 
   # A machine process: each call is a fresh one reading what the last kept.
-  def agent(state: Role::State.new(@state_file, log: ->(line) { @said << line }), capabilities: -> { { "git" => { "version" => "git version 2" } } })
+  def agent(state: Role::State.new(@state_file, log: ->(line) { @said << line }), capabilities: -> { { "git" => { "version" => "git version 2" } } }, movement: nil)
     Role::Agent.new(server: server_client, state: state, worker: Role::Worker.new(paneyard: paneyard_client),
-                    capabilities: capabilities, disk: -> { @disk }, log: ->(line) { @said << line })
+                    capabilities: capabilities, disk: -> { @disk }, log: ->(line) { @said << line }, movement: movement)
   end
 
   # `gembani machine` as a program, until `done` or 20 seconds; returns what it said.
