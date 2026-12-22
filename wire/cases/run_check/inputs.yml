@@ -1,0 +1,112 @@
+says: a check's input files are fetched, checked, placed read-only, and its command is told where as $FACTORY_IN; a second check of the run, which comes later, takes the same file and does not fetch it again
+since: "2.17"
+needs: [check_output, input_files]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  workspace: { paneyard/job-1: base }
+  origin:
+    sim: { main: base, factory.yml: { commands: { later: 'sleep 3; echo "in=$(basename "${FACTORY_IN:-none}")"; test -z "$FACTORY_IN" || cat "$FACTORY_IN/make-512/notes/a.txt"', tests: 'sleep 1; echo "in=$(basename "${FACTORY_IN:-none}")"; test -z "$FACTORY_IN" || cat "$FACTORY_IN/make-512/notes/a.txt"' } } }
+  server:
+    result_files:
+      "512": { "notes/a.txt": "from-the-result\n" }
+commands:
+- op: run_check
+  key: check-step-1
+  arguments:
+    key: check-step-1
+    step_id: 1
+    repository: sim
+    base_branch: main
+    workspace: sim
+    name: tests
+    commit: base
+    inputs: { key: run-7, files: [ { result: 512, directory: make-512, files: [ { path: notes/a.txt, bytes: 16, sha256: 1e69eb71481d519ccd6d7371479f66c8cd60ee9368b5c670aa223aad262f4c51 } ] } ] }
+- op: run_check
+  key: check-step-2
+  arguments:
+    key: check-step-2
+    step_id: 2
+    repository: sim
+    base_branch: main
+    workspace: sim
+    name: later
+    commit: base
+    inputs: { key: run-7, files: [ { result: 512, directory: make-512, files: [ { path: notes/a.txt, bytes: 16, sha256: 1e69eb71481d519ccd6d7371479f66c8cd60ee9368b5c670aa223aad262f4c51 } ] } ] }
+then:
+- fetch: "/machine/results/512/files?path=notes%2Fa.txt"
+- event:
+    kind: command_result
+    payload:
+      key: check-step-1
+      ok: true
+      result:
+        started: true
+        run: sleep 1; echo "in=$(basename "${FACTORY_IN:-none}")"; test -z "$FACTORY_IN" || cat "$FACTORY_IN/make-512/notes/a.txt"
+        from: repository
+- event:
+    kind: command_result
+    payload:
+      key: check-step-2
+      ok: true
+      result:
+        started: true
+        run: sleep 3; echo "in=$(basename "${FACTORY_IN:-none}")"; test -z "$FACTORY_IN" || cat "$FACTORY_IN/make-512/notes/a.txt"
+        from: repository
+- upload:
+    check: check-step-1
+    path: ".gembani/check-output.log"
+    content: |
+      warning: You appear to have cloned an empty repository.
+      in=run-7
+      from-the-result
+      exit status: 0
+- event:
+    kind: check
+    payload:
+      key: check-step-1
+      state: passed
+      log: |
+        warning: You appear to have cloned an empty repository.
+        in=run-7
+        from-the-result
+        exit status: 0
+      files: 0
+      output_file:
+        path: ".gembani/check-output.log"
+        bytes: 96
+        sha256: 8cb70c8ad80bc9b1eaaa56b04618eaf25a9455bc47e6b9dc4e24a27b323b2a99
+- upload:
+    check: check-step-2
+    path: ".gembani/check-output.log"
+    content: |
+      warning: You appear to have cloned an empty repository.
+      in=run-7
+      from-the-result
+      exit status: 0
+- event:
+    kind: check
+    payload:
+      key: check-step-2
+      state: passed
+      log: |
+        warning: You appear to have cloned an empty repository.
+        in=run-7
+        from-the-result
+        exit status: 0
+      files: 0
+      output_file:
+        path: ".gembani/check-output.log"
+        bytes: 96
+        sha256: 8cb70c8ad80bc9b1eaaa56b04618eaf25a9455bc47e6b9dc4e24a27b323b2a99
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  machine:
+    files:
+      repos/inputs/run-7/make-512/notes/a.txt:
+        mode: '0444'
+        content: 'from-the-result
+
+          '

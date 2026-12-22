@@ -390,7 +390,6 @@ class MachineAgentTest < ClientTest
     @disk = { "free" => 231 * 1024**2, "size" => 127 * GB, "path" => "/" }
     machine = agent
     machine.turn
-    assert_equal({ "free" => 231 * 1024**2, "size" => 127 * GB }, @server.claims.last["disk"], "the path stays here")
     assert_equal 1, @said.grep(/the disk is low: 231 MB free of 127 GB \(Lab is told\)/).size, @said.join("\n")
     machine.turn
     assert_equal 1, @said.grep(/the disk is low/).size

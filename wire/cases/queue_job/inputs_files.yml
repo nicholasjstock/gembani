@@ -1,0 +1,109 @@
+says: a job's input files are fetched from the server, checked against their SHA-256, placed read-only beside the checkouts, and one already there is not fetched again
+since: "2.17"
+needs: [paneyard, input_files]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  server:
+    result_files:
+      "512": { "notes/a.txt": "one\n", "out.bin": "newer\n" }
+      "513": { "empty": "" }
+commands:
+- op: queue_job
+  arguments:
+    launch: lab-1
+    repository: sim
+    inputs:
+      key: run-7
+      files:
+      - { result: 512, directory: make-512, files: [ { path: notes/a.txt, bytes: 4, sha256: 2c8b08da5ce60398e1f19af0e5dccc744df274b826abe585eaba68c525434806 } ] }
+      - { result: 513, directory: tests-513, files: [ { path: empty, bytes: 0, sha256: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 } ] }
+    queue_arguments: { workspace: sim, task: "Build: lab-1", instructions: "Read {{LAB_INPUTS}}/make-512/notes/a.txt.", driver: claude, backend: process, baseBranch: main }
+- op: queue_job
+  arguments:
+    launch: lab-2
+    repository: sim
+    inputs:
+      key: run-7
+      files:
+      - { result: 512, directory: make-512, files: [ { path: notes/a.txt, bytes: 4, sha256: 2c8b08da5ce60398e1f19af0e5dccc744df274b826abe585eaba68c525434806 }, { path: out.bin, bytes: 6, sha256: 77e30f34ca80fc7e2683e3953d0701a800862b2290d5617e8e5ef8230999e35f } ] }
+    queue_arguments: { workspace: sim, task: "Build: lab-2", instructions: "In {{LAB_INPUTS}}.", driver: claude, backend: process, baseBranch: main }
+then:
+- fetch: "/machine/results/512/files?path=notes%2Fa.txt"
+- fetch: "/machine/results/513/files?path=empty"
+- fetch: "/machine/results/512/files?path=out.bin"
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        run_id: run-new-1
+        status: queued
+        workspace: sim
+- event:
+    kind: command_result
+    payload:
+      key: cmd-2
+      ok: true
+      result:
+        run_id: run-new-2
+        status: queued
+        workspace: sim
+- event:
+    kind: job
+    payload:
+      run:
+        runId: run-new-1
+        status: queued
+        driver: claude
+        backend: process
+        checkpoints: []
+- event:
+    kind: job
+    payload:
+      run:
+        runId: run-new-2
+        status: queued
+        driver: claude
+        backend: process
+        checkpoints: []
+leaves:
+  origin: {}
+  github: []
+  paneyard:
+  - call: queue_run
+    arguments:
+      workspace: sim
+      task: 'Build: lab-1'
+      instructions: Read <sandbox>/repos/inputs/run-7/make-512/notes/a.txt.
+      driver: claude
+      backend: process
+      baseBranch: main
+      clientKey: lab-1
+  - call: queue_run
+    arguments:
+      workspace: sim
+      task: 'Build: lab-2'
+      instructions: In <sandbox>/repos/inputs/run-7.
+      driver: claude
+      backend: process
+      baseBranch: main
+      clientKey: lab-2
+  machine:
+    files:
+      repos/inputs/run-7/make-512/notes/a.txt:
+        mode: '0444'
+        content: 'one
+
+          '
+      repos/inputs/run-7/make-512/out.bin:
+        mode: '0444'
+        content: 'newer
+
+          '
+      repos/inputs/run-7/tests-513/empty:
+        mode: '0444'
+        content: ''

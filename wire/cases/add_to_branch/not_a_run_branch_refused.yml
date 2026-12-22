@@ -1,0 +1,26 @@
+says: only a run's own lab/pr-* branch is added to, never the base
+since: "2.17"
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    more: { parent: change, files: { "more.txt": "again\n" } }
+  origin:
+    sim: { main: base }
+  workspace: { paneyard/job-1: change }
+command:
+  op: add_to_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: main, commit: change, start: base, label: a change }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: '"main" is not one of Lab''s own PR branches'
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  machine: {}

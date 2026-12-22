@@ -1,0 +1,65 @@
+says: a run_check handed out twice starts its command once
+since: "2.17"
+needs: [check_output]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  workspace: { paneyard/job-1: base }
+  origin:
+    sim: { main: base, factory.yml: { commands: { tests: 'echo ran >> "$FACTORY_OUT/count.txt"' } } }
+commands:
+- op: run_check
+  key: check-step-1
+  arguments: { key: check-step-1, step_id: 1, repository: sim, base_branch: main, workspace: sim, name: tests, commit: base }
+- op: run_check
+  key: check-step-1
+  arguments: { key: check-step-1, step_id: 1, repository: sim, base_branch: main, workspace: sim, name: tests, commit: base }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: check-step-1
+      ok: true
+      result:
+        started: true
+        run: echo ran >> "$FACTORY_OUT/count.txt"
+        from: repository
+- event:
+    kind: command_result
+    payload:
+      key: check-step-1
+      ok: true
+      result:
+        started: true
+        run: echo ran >> "$FACTORY_OUT/count.txt"
+        from: repository
+- upload:
+    check: check-step-1
+    path: count.txt
+    content: 'ran
+
+      '
+- upload:
+    check: check-step-1
+    path: ".gembani/check-output.log"
+    content: |
+      warning: You appear to have cloned an empty repository.
+      exit status: 0
+- event:
+    kind: check
+    payload:
+      key: check-step-1
+      state: passed
+      log: |
+        warning: You appear to have cloned an empty repository.
+        exit status: 0
+      files: 1
+      output_file:
+        path: ".gembani/check-output.log"
+        bytes: 71
+        sha256: 7374e7444da20a91bf5366d597991b9ffe53bf063ffd7cbd54f56af7f26a5971
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  machine: {}
