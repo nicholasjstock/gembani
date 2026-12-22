@@ -1,0 +1,489 @@
+require_relative "../test_helper"
+require_relative "../support/machine_fakes"
+require "yaml"
+
+# The machine wire as shared cases (wire/README.md): every file under wire/cases is run against
+# the real agent (Gembani::MachineRole::Agent) or the real client program, in a world built from
+# real git in a temporary directory, with the stand-in Factory server, Paneyard and `gh`. What
+# the agent sent, and what it changed, must be exactly what the case says; the same command
+# handed out again must change and say nothing new; and each case must fail when any one field
+# of what it expects is changed.
+module WireCases
+  WIRE = File.join(ROOT, "wire")
+  BINDING = /\A\$[a-z_][a-z0-9_]*\z/.freeze
+
+  def self.files
+    Dir[File.join(WIRE, "cases", "**", "*.yml")].sort
+  end
+
+  def self.load(file)
+    YAML.safe_load_file(file)
+  end
+
+  # Whether this client is within the versions a case says it holds for.
+  def self.current?(data)
+    version = Gem::Version.new(Gembani::VERSION)
+    (data["since"].nil? || version >= Gem::Version.new(data["since"].to_s)) && (data["until"].nil? || version < Gem::Version.new(data["until"].to_s))
+  end
+
+  def self.commands(data)
+    list = data["commands"] || (data["command"] ? [ data["command"] ] : [])
+    list.each_with_index.map { |command, at| { "key" => "cmd-#{at + 1}" }.merge(command) }
+  end
+
+  # A command matches a case when its op is the case's and its arguments have exactly the
+  # keys the case's have: a command with a key no case has matches none.
+  def self.matches?(data, command)
+    commands(data).any? { |own| own["op"] == command["op"] && own["arguments"].keys.sort == command["arguments"].keys.sort }
+  end
+
+  def self.each_value(value, &block)
+    case value
+    when Hash then value.each_value { |inner| each_value(inner, &block) }
+    when Array then value.each { |inner| each_value(inner, &block) }
+    else yield value
+    end
+  end
+
+  def self.strings(value)
+    found = []
+    each_value(value) { |inner| found << inner if inner.is_a?(String) }
+    found
+  end
+
+  # The names a case binds, in command arguments: each gets a value of its own here.
+  def self.bound_names(value) = strings(value).grep(BINDING).uniq
+
+  # What differs between what a case expects and what happened; empty when they are the same.
+  # A `$name` binds the first value seen and must be that value after.
+  def self.mismatches(expected, actual, bindings, path = "")
+    if expected.is_a?(String) && expected.match?(BINDING)
+      return [] unless bindings.key?(expected) ? bindings[expected] != actual : !bindings.store(expected, actual)
+
+      [ "#{path}: #{expected} was #{bindings[expected].inspect}, not #{actual.inspect}" ]
+    elsif expected.is_a?(Hash) && actual.is_a?(Hash)
+      problems = (expected.keys | actual.keys).reject { |key| expected.key?(key) && actual.key?(key) }.map { |key| "#{path}/#{key}: #{expected.key?(key) ? 'missing' : 'unexpected'}" }
+      problems + (expected.keys & actual.keys).flat_map { |key| mismatches(expected[key], actual[key], bindings, "#{path}/#{key}") }
+    elsif expected.is_a?(Array) && actual.is_a?(Array)
+      problems = expected.size == actual.size ? [] : [ "#{path}: #{expected.size} expected, #{actual.size} happened" ]
+      problems + expected.zip(actual).first([ expected.size, actual.size ].min).flat_map.with_index { |(want, got), at| mismatches(want, got, bindings, "#{path}[#{at}]") }
+    else
+      expected.class == actual.class && expected == actual ? [] : [ "#{path}: expected #{expected.inspect}, got #{actual.inspect}" ]
+    end
+  end
+
+  # Every copy of `value` with one thing changed: a field's value, a key removed or added, an
+  # element removed, added or moved.
+  def self.mutants(value, &block)
+    return enum_for(:mutants, value) unless block
+
+    case value
+    when Hash
+      yield value.merge("mutant" => "x")
+      value.each do |key, inner|
+        yield value.reject { |other, _| other == key }
+        mutants(inner) { |changed| yield value.merge(key => changed) }
+      end
+    when Array
+      yield value + [ "mutant" ]
+      value.each_index do |at|
+        yield value.reject.with_index { |_, other| other == at }
+        mutants(value[at]) { |changed| yield value.dup.tap { |copy| copy[at] = changed } }
+      end
+      value.each_cons(2).with_index { |(one, two), at| yield value.dup.tap { |copy| copy[at], copy[at + 1] = two, one } unless one == two }
+    when String then yield(value.match?(BINDING) ? "mutated" : "#{value}~")
+    when Integer then yield value + 1
+    when true, false then yield !value
+    when nil then yield "x"
+    end
+  end
+end
+
+# What the agent talks to over `gh`: a stand-in that keeps the PR table in a file.
+GH_STAND_IN = <<~'RUBY'
+  require "json"
+  FILE = %<file>s
+  FIELDS = %w[number url state isDraft baseRefName headRefName headRefOid mergeCommit]
+  state = JSON.parse(File.read(FILE))
+  args = ARGV.dup
+  stop = ->(text) { $stderr.puts(text); exit 1 }
+  sub = args.first(2).join(" ")
+  stop.("gh: #{state['fails'][sub]}") if state["fails"][sub]
+  flag = ->(name) { args[args.index(name) + 1] }
+  repository = args.include?("-R") ? flag.("-R") : nil
+  stop.("GraphQL: Could not resolve to a Repository with the name '#{repository}'.") if repository && repository != state["repository"]
+  prs = state["prs"]
+  find = ->(number) { prs.find { |pr| pr["number"] == number.to_i } or stop.("no pull requests found for ##{number}") }
+  case sub
+  when "--version" then puts "gh version 2.0.0 (example)"
+  when "auth status" then exit(state["signed_in"] ? 0 : 1)
+  when "api user" then puts state["login"]
+  when "pr list"
+    puts JSON.generate(prs.select { |pr| pr["headRefName"] == flag.("--head") && pr["state"] == "OPEN" }.map { |pr| pr.slice(*FIELDS) })
+  when "pr create"
+    head = flag.("--head")
+    oid = `git -C #{state['origin'].inspect} rev-parse --verify refs/heads/#{head} 2>/dev/null`.strip
+    stop.("pull request create failed: head branch #{head} is not on GitHub") if oid.empty?
+    number = (prs.map { |pr| pr["number"] }.max || 0) + 1
+    url = "https://github.com/#{repository}/pull/#{number}"
+    prs << { "number" => number, "url" => url, "state" => "OPEN", "isDraft" => args.include?("--draft"), "baseRefName" => flag.("--base"), "headRefName" => head,
+             "headRefOid" => oid, "mergeCommit" => nil, "title" => flag.("--title"), "body" => flag.("--body") }
+    puts url
+  when "pr view" then puts JSON.generate(find.(args[2]).slice(*FIELDS))
+  when "pr ready" then find.(args[2])["isDraft"] = false
+  when "pr edit" then find.(args[2])["baseRefName"] = flag.("--base")
+  when "pr merge"
+    pr = find.(args[2])
+    stop.("Pull request ##{pr['number']} head commit does not match") unless pr["headRefOid"] == flag.("--match-head-commit")
+    pr.merge!("state" => "MERGED", "mergeCommit" => { "oid" => state["merges_as"] })
+  else stop.("fake gh: nothing for #{args.join(' ')}")
+  end
+  File.write(FILE, JSON.generate(state))
+RUBY
+
+# Paneyard as a case's world says: the runs there are, and what a run queued here becomes.
+class WirePaneyard < FakeMachinePaneyard
+  MUTATING = %w[queue_run cancel_run close_session register_workspace send_session_message].freeze
+  attr_accessor :becomes, :commit
+
+  def changes
+    calls.select { |name, _| MUTATING.include?(name) }.map { |name, arguments| { "call" => name, "arguments" => arguments } }
+  end
+
+  private
+
+  def tool(name, arguments)
+    payload, error = super
+    return [ payload, error ] unless name == "queue_run" && !error && !payload["duplicate"]
+
+    id = "run-new-#{runs.keys.grep(/\Arun-new-/).size + 1}"
+    runs[id] = runs.delete(payload["runId"]).merge("runId" => id)
+    ends = becomes.to_h
+    if ends["files"]
+      finish(id, files: ends["files"], outcome: ends["ends"] || "done")
+      runs[id]["handoff"]["commit"] = commit if commit
+    elsif ends["status"]
+      update(id, ends)
+    end
+    [ payload.merge("runId" => id), error ]
+  end
+end
+
+class WireCasesTest < ClientTest
+  Role = Gembani::MachineRole
+  IDENTITY = { "GIT_AUTHOR_NAME" => "t", "GIT_AUTHOR_EMAIL" => "t@example.com", "GIT_COMMITTER_NAME" => "t", "GIT_COMMITTER_EMAIL" => "t@example.com",
+               "GIT_AUTHOR_DATE" => "2026-01-01T00:00:00Z", "GIT_COMMITTER_DATE" => "2026-01-01T00:00:00Z" }.freeze
+
+  def setup
+    @kept_env = (IDENTITY.keys + %w[PATH]).map { |key| [ key, ENV[key] ] }.to_h
+    ENV.update(IDENTITY) # the machine's own git identity, for the merges it makes
+    @git = ENV["PATH"].split(File::PATH_SEPARATOR).map { |directory| File.join(directory, "git") }.find { |file| File.executable?(file) }
+    @servers = []
+  end
+
+  def teardown
+    Dir[File.join(@sandbox.to_s, "checks", "*", "{pid,command.pid}")].each do |file|
+      Process.kill("KILL", -Integer(File.read(file).strip))
+    rescue SystemCallError, ArgumentError
+      nil
+    end
+    @servers&.each(&:stop)
+    ENV.update(@kept_env)
+  end
+
+  WireCases.files.each do |file|
+    test(file.delete_prefix("#{WireCases::WIRE}/cases/").delete_suffix(".yml")) do
+      data = WireCases.load(file)
+      skip "holds for #{data['since'] || 'every version'} to #{data['until'] || 'now'}" unless WireCases.current?(data)
+
+      actual, expected = data["kind"] == "call" ? call_case(data) : command_case(data)
+      puts YAML.dump(actual, line_width: -1) if ENV["WIRE_SHOW"]
+      assert_equal [], WireCases.mismatches(expected, actual, { "$client_version" => Gembani::VERSION }.merge(@bound.to_h)), "what happened is not what the case says"
+      WireCases.mutants(expected).each do |changed|
+        refute_empty WireCases.mismatches(changed, actual, { "$client_version" => Gembani::VERSION }.merge(@bound.to_h)), "the case still holds with this changed: #{changed.inspect[0, 300]}"
+      end
+    end
+  end
+
+  test "every operation the agent takes and every event kind it sends has a case; a command with a key no case has matches none" do
+    cases = WireCases.files.map { |file| WireCases.load(file) }.select { |data| WireCases.current?(data) }
+    commands = cases.flat_map { |data| WireCases.commands(data) }
+    assert_equal Role::Worker::OPS.sort, commands.map { |command| command["op"] }.uniq.sort
+    kinds = cases.flat_map { |data| (data["then"].is_a?(Array) ? data["then"] : []).filter_map { |item| item.dig("event", "kind") } }.uniq
+    assert_equal %w[check command_result job machine refs subscription_usage], kinds.sort
+    assert_operator cases.count { |data| data["kind"] == "call" }, :>=, 3
+    assert_operator cases.count { |data| data["commands"] }, :>=, 1
+    cases.each do |data|
+      WireCases.commands(data).each do |command|
+        assert WireCases.matches?(data, command), "a case matches its own command"
+        extra = command.merge("arguments" => command["arguments"].merge("unheard_of" => 1))
+        assert_not cases.any? { |each| WireCases.matches?(each, extra) }, "#{command['op']} with a key no case has"
+      end
+    end
+  end
+
+  test "wire/capabilities.yml names what the agent reports, each with the version that first did" do
+    listed = YAML.safe_load_file(File.join(WireCases::WIRE, "capabilities.yml")).fetch("capabilities")
+    assert(listed.values.all? { |entry| entry["since"].to_s.match?(/\A\d+\.\d+\z/) && entry["says"].is_a?(String) })
+    reported = WireCases.load(File.join(WireCases::WIRE, "cases/machine/reports_capabilities.yml")).fetch("then").first.dig("event", "payload", "capabilities")
+    dotted = ->(value, prefix = nil) { value.is_a?(Hash) ? value.flat_map { |key, inner| dotted.(inner, [ prefix, key ].compact.join(".")) } + [ prefix ].compact : [ prefix ] }
+    names = dotted.(reported).uniq
+    assert_empty names - listed.keys, "reported, not listed"
+    assert_empty listed.reject { |_, entry| entry["optional"] }.keys - names, "listed, not reported"
+    needed = WireCases.files.flat_map { |file| Array(WireCases.load(file)["needs"]) }.uniq
+    assert_empty needed - listed.keys
+    assert_empty listed.keys.select { |name| Gem::Version.new(listed[name]["since"].to_s) > Gem::Version.new(Gembani::VERSION) }
+  end
+
+  private
+
+  # ---- the world ----
+
+  def git(dir, *arguments, env: {}, input: nil)
+    out, error, status = Open3.capture3(env, @git, "-C", dir, *arguments, stdin_data: input)
+    raise "git #{arguments.join(' ')}: #{error}" unless status.success?
+
+    out.chomp
+  end
+
+  def deep(value, &block)
+    case value
+    when Hash then value.transform_values { |inner| deep(inner, &block) }
+    when Array then value.map { |inner| deep(inner, &block) }
+    when String then yield value
+    else value
+    end
+  end
+
+  # The commits of `world`, by label, made in a scratch repository without a working tree.
+  def build_commits(world)
+    forge = File.join(@sandbox, "forge.git")
+    git(@sandbox, "init", "--quiet", "--bare", forge)
+    base = world.dig("origin", "sim", "main")
+    extra = { base => { "factory.yml" => world["origin"]["sim"]["factory.yml"].to_yaml } } if world.dig("origin", "sim", "factory.yml")
+    @labels = {}
+    build = lambda do |label|
+      next @labels[label] if @labels[label]
+
+      spec = world.fetch("commits").fetch(label)
+      parent = build.(spec["parent"]) if spec["parent"]
+      env = { "GIT_INDEX_FILE" => File.join(@sandbox, "index-#{@labels.size}") }
+      git(forge, "read-tree", parent, env: env) if parent
+      (spec["files"] || {}).merge((extra || {})[label] || {}).each do |path, text|
+        if text.nil?
+          git(forge, "update-index", "--force-remove", path, env: env)
+        else
+          blob = git(forge, "hash-object", "-w", "--stdin", input: text)
+          git(forge, "update-index", "--add", "--cacheinfo", "100644,#{blob},#{path}", env: env)
+        end
+      end
+      tree = git(forge, "write-tree", env: env)
+      # A commit may say its `message`, `date` and `author`, so that it has the hash a machine makes from the same data.
+      env = env.merge("GIT_AUTHOR_DATE" => spec["date"], "GIT_COMMITTER_DATE" => spec["date"], "GIT_AUTHOR_NAME" => spec.dig("author", "name"), "GIT_COMMITTER_NAME" => spec.dig("author", "name"),
+                      "GIT_AUTHOR_EMAIL" => spec.dig("author", "email"), "GIT_COMMITTER_EMAIL" => spec.dig("author", "email")).compact if spec["date"]
+      @labels[label] = git(forge, "commit-tree", tree, *([ "-p", parent ] if parent), "-m", spec["message"] || label, env: env)
+    end
+    world.fetch("commits").each_key { |label| build.(label) }
+    @forge = forge
+  end
+
+  def bare(path, refs)
+    git(@sandbox, "init", "--quiet", "--bare", "--initial-branch=main", path)
+    refs.each do |name, label|
+      git(@forge, "push", "--quiet", path, "#{@labels.fetch(label)}:#{name.start_with?('refs/') ? name : "refs/heads/#{name}"}")
+    end
+    path
+  end
+
+  def label_of(sha) = @labels.key(sha)
+
+  # What a case's strings say, with the commits named by label.
+  def sha_of(value) = deep(value) { |text| @labels.fetch(text, text) }
+
+  # What happened, said as a case says it: commits by label, this test's directory as <sandbox>.
+  def said(value)
+    deep(value) do |text|
+      text = text.gsub(@sandbox, "<sandbox>").gsub(/\h{40}/) { |sha| label_of(sha) || sha }
+      text.gsub(/\b\h{7,12}\b/) { |short| @labels.each_value.find { |sha| sha.start_with?(short) }&.then { |sha| label_of(sha) } || short }
+    end
+  end
+
+  def origin_refs
+    git(@origin, "for-each-ref", "--format=%(refname) %(objectname)").lines.to_h { |line| line.split }.transform_keys { |ref| ref.delete_prefix("refs/heads/") }
+  end
+
+  # The commit a ref is at: its label, or what it is when no case names it.
+  def describe(sha)
+    return label_of(sha) if label_of(sha)
+
+    parents = git(@origin, "rev-list", "--parents", "-n", "1", sha).split.drop(1)
+    changed = parents.empty? ? [] : git(@origin, "diff-tree", "-r", "--no-commit-id", "--name-only", parents.first, sha).lines.map(&:chomp)
+    { "is" => sha, "parents" => parents.map { |parent| label_of(parent) || parent }, "files" => changed.to_h { |path| [ path, git(@origin, "show", "#{sha}:#{path}") ] } }
+  end
+
+  def github_rows
+    JSON.parse(File.read(@github_file))["prs"]
+  end
+
+  def build_world(world)
+    ENV["PATH"] = [ File.join(@sandbox, "tools"), @kept_env["PATH"] ].join(File::PATH_SEPARATOR)
+    build_commits(world)
+    @origin = bare(File.join(@sandbox, "github", "sim.git"), world.dig("origin", "sim").reject { |name, _| name == "factory.yml" })
+    @workspace = bare(File.join(@sandbox, "developer", "sim.git"), world["workspace"] || {})
+    tools = File.join(@sandbox, "tools")
+    FileUtils.mkdir_p(tools)
+    github = world["github"] || {}
+    @github_file = File.join(@sandbox, "github.json")
+    prs = Array(github["prs"]).map do |pr|
+      { "state" => "OPEN", "isDraft" => false, "baseRefName" => "main", "mergeCommit" => nil, "url" => "https://github.com/acme/sim/pull/#{pr['number']}" }.merge(pr)
+    end
+    File.write(@github_file, JSON.generate("repository" => "acme/sim", "origin" => @origin, "login" => github.fetch("login", "octo"), "signed_in" => github.fetch("signed_in", true),
+                                           "fails" => github["fails"] || {}, "merges_as" => @labels[github["merges_as"]], "prs" => sha_of(prs)))
+    File.write(File.join(tools, "gh"), "#!#{RbConfig.ruby}\n#{GH_STAND_IN.sub("%<file>s") { @github_file.inspect }}")
+    File.write(File.join(tools, "git"), "#!/bin/sh\n[ \"$1\" = \"--version\" ] && { echo 'git version 2.0.0'; exit 0; }\nexec #{@git} \"$@\"\n")
+    %w[claude codex].each { |name| File.write(File.join(tools, name), "#!/bin/sh\nexit 1\n") }
+    FileUtils.chmod(0o755, Dir[File.join(tools, "*")])
+
+    @server = FakeFactory.new
+    @servers << @server
+    server = world["server"] || {}
+    wanted = server["branches"] || world.dig("origin", "sim").keys.grep(%r{\Alab/pr-})
+    @server.repositories = [ { "name" => "sim", "origin" => @origin, "base_branch" => "main", "branches" => wanted } ]
+    @server.budget_drivers = server["budget_drivers"] || []
+    @paneyard = WirePaneyard.new(File.join(@sandbox, "paneyard"))
+    @servers << @paneyard
+    @paneyard.workspaces.first["repositoryPath"] = @workspace
+    paneyard = world["paneyard"] || {}
+    paneyard.fetch("runs", {}).each do |id, own|
+      @paneyard.runs[id] = { "runId" => id, "status" => "queued", "backend" => "process", "arguments" => { "workspace" => "sim" } }.merge(own)
+    end
+    @paneyard.becomes = paneyard["queued_run"]
+    @paneyard.commit = @labels[paneyard.dig("queued_run", "commit")]
+    @paneyard.subscription_usage = paneyard["subscription_usage"]
+  end
+
+  def build_agent
+    @state_file = File.join(@sandbox, "state", "machine.json")
+    state = Role::State.new(@state_file)
+    kept = Role::Repositories.new(root: File.join(@sandbox, "repos"), state: state, every: 0)
+    checks = Role::Checks.new(root: File.join(@sandbox, "checks"))
+    server = Role::ServerClient.new(url: @server.url, token: FakeFactory::TOKEN, timeout: 5)
+    paneyard = Role::Paneyard.new(url: @paneyard.url, timeout: 5)
+    Role::Agent.new(server: server, state: state, worker: Role::Worker.new(paneyard: paneyard, repositories: kept, checks: checks, server: server, trials: Gembani::Trials.new(root: File.join(@sandbox, "trials"))),
+                    repositories: kept, checks: checks, capabilities: -> { Role::Capabilities.discover(paneyard: paneyard) }, disk: -> { nil }, log: ->(_) {})
+  end
+
+  # Turns until one says nothing new and no check is running.
+  def quiet(agent)
+    400.times do
+      before = [ @server.events.size, @server.uploads.size ]
+      agent.turn
+      running = !(JSON.parse(File.read(@state_file))["checks"] || {}).empty?
+      return if before == [ @server.events.size, @server.uploads.size ] && !running
+
+      sleep 0.05 if running
+    end
+    flunk "the agent never went quiet"
+  end
+
+  # The events and uploads sent since `mark` (requests, uploads), in the order they were sent.
+  def sent(mark, kept)
+    seen = @server.events.first(kept).map { |event| event["seq"] }
+    uploads = @server.uploads.drop(@uploads_before)
+    @server.requests.drop(mark).flat_map do |request|
+      route = request["path"].split("?").first
+      if route == "/machine/events"
+        JSON.parse(request["body"])["events"].reject { |event| seen.include?(event["seq"]) }.each { |event| seen << event["seq"] }
+             .map { |event| { "event" => { "kind" => event["kind"], "payload" => event["payload"] } } }
+      elsif %w[/machine/artifacts /machine/check_artifacts].include?(route)
+        upload = uploads.shift
+        own = route == "/machine/artifacts" ? { "launch" => upload["launch"] } : { "check" => upload["key"] }
+        [ { "upload" => own.merge("path" => upload["path"], "content" => upload["bytes"].dup.force_encoding("UTF-8").scrub) } ]
+      else
+        []
+      end
+    end
+  end
+
+  def snapshot
+    { "origin" => origin_refs, "github" => github_rows, "paneyard" => @paneyard.changes.size }
+  end
+
+  def origin_changes(before, after)
+    (before.keys | after.keys).select { |ref| before[ref] != after[ref] }.sort.to_h { |ref| [ ref, after[ref] && describe(after[ref]) ] }
+  end
+
+  def github_changes(before, after)
+    after.filter_map do |row|
+      was = before.find { |each| each["number"] == row["number"] }
+      changed = was ? row.reject { |key, value| was[key] == value } : row
+      { "number" => row["number"] }.merge(changed) if changed.any?
+    end
+  end
+
+  def command_case(data)
+    world = data.fetch("world")
+    build_world(world)
+    agent = build_agent
+    agent.turn unless world["agent"] == "fresh" # it has been running: what it said before is not the case's
+    mark = @server.requests.size
+    kept = @server.events.size
+    @uploads_before = @server.uploads.size
+    before = snapshot
+    commands = WireCases.commands(data)
+    @bound = WireCases.bound_names(commands.map { |command| command["arguments"] }).to_h { |name| [ name, "example-#{name.delete_prefix('$')}" ] }
+    commands.each do |command|
+      @server.add_command(command["key"], command["op"], sha_of(deep(command["arguments"]) { |text| @bound.fetch(text, text) }))
+    end
+    quiet(agent)
+    first = sent(mark, kept)
+    assert_equal (1..@server.events.size).to_a, @server.events.map { |event| event["seq"] }, "numbered one after another"
+    after = snapshot
+    actual = { "then" => said(first),
+               "leaves" => { "origin" => said(origin_changes(before["origin"], after["origin"])), "github" => said(github_changes(before["github"], after["github"])),
+                             "paneyard" => said(@paneyard.changes.drop(before["paneyard"])) } }
+    again(agent, first, after)
+    [ actual, { "then" => data["then"] || [], "leaves" => { "origin" => {}, "github" => [], "paneyard" => [] }.merge(data["leaves"] || {}) } ]
+  end
+
+  # The same commands handed out a second time: said again as they were, and nothing done again.
+  def again(agent, first, after)
+    mark = @server.requests.size
+    kept = @server.events.size
+    @uploads_before = @server.uploads.size
+    @server.hand_again = true
+    agent.turn
+    @server.hand_again = false
+    quiet(agent)
+    second = sent(mark, kept)
+    results = first.select { |item| item.dig("event", "kind") == "command_result" }
+    assert_equal [], second - results, "handed out again, it says nothing it had not said"
+    assert_equal results.size, second.size, "and says each answer again"
+    assert_equal after, snapshot, "origin, the PRs and Paneyard are as they were"
+  end
+
+  # A call that is not a command or an event: the real client program run against a stand-in server.
+  def call_case(data)
+    asked = []
+    answers = []
+    server = TinyHttp.new do |method, path, headers, body|
+      at = asked.size
+      asked << { "request" => { "method" => method, "path" => path, "headers" => headers.slice("authorization", "content-type", "x-gembani-client"),
+                                "body" => (JSON.parse(body) unless body.empty?) } }
+      answer = answers[at] or next [ "404 Not Found", "application/json", "{}" ]
+      [ "#{answer['status']} X", "application/json", JSON.generate(answer["body"]) ]
+    end
+    @servers << server
+    here = ->(value) { deep(value) { |text| text.gsub("<server>", server.url) } }
+    answers.concat(here.(data.fetch("calls").map { |call| call["answer"] }))
+    @bound = {}
+    settings = File.join(@sandbox, "machine.env")
+    File.write(settings, "GEMBANI_URL=#{server.url}\nGEMBANI_TOKEN=fm_example\n") if data.dig("world", "signed_in")
+    env = { "GEMBANI_ENV" => settings, "GEMBANI_SOURCE" => File.join(@sandbox, "source"), "GEMBANI_POLL_SECONDS" => "0.1" }
+    output, status = Timeout.timeout(60) { Open3.capture2e(env, RbConfig.ruby, PROGRAM, *here.(data.dig("run", "argv")), stdin_data: "") }
+    written = File.file?(settings) ? File.read(settings).lines.map { |line| line.chomp.split("=", 2) }.to_h.slice("GEMBANI_URL", "GEMBANI_TOKEN") : {}
+    actual = { "calls" => asked.map { |call| call["request"] }, "then" => { "exit" => status.exitstatus, "output" => output, "settings" => written } }
+    expected = { "calls" => data["calls"].map { |call| call["request"] }, "then" => data["then"] }
+    [ deep(actual) { |text| text.gsub(server.url, "<server>").gsub(@sandbox, "<sandbox>") }, expected ]
+  end
+end

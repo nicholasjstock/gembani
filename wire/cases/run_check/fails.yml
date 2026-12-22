@@ -1,0 +1,48 @@
+says: a command that fails says so, with its output
+since: "2.17"
+needs: [check_output]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+  workspace: { paneyard/job-1: change }
+  origin:
+    sim: { main: base, factory.yml: { commands: { tests: 'echo broken; exit 3' } } }
+command:
+  op: run_check
+  arguments: { key: $key, step_id: 1, repository: sim, base_branch: main, workspace: sim, name: tests, commit: change }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        started: true
+        run: echo broken; exit 3
+        from: repository
+- upload:
+    check: $key
+    path: ".gembani/check-output.log"
+    content: |
+      warning: You appear to have cloned an empty repository.
+      broken
+      exit status: 3
+- event:
+    kind: check
+    payload:
+      key: $key
+      state: failed
+      log: |
+        warning: You appear to have cloned an empty repository.
+        broken
+        exit status: 3
+      files: 0
+      output_file:
+        path: ".gembani/check-output.log"
+        bytes: 78
+        sha256: 48e7b6dac058d7934610f329c7a9e39996b5a2f2b569d209a96c9281800a7731
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

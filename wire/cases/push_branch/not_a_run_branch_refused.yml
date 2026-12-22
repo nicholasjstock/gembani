@@ -1,0 +1,27 @@
+says: only a run's own lab/pr-* branch is pushed, never the base
+since: "2.17"
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    other: { parent: base, files: { "other.txt": "no\n" } }
+    local: { parent: base, files: { "local.txt": "mine\n" } }
+    work: { parent: local, files: { "work.txt": "the job\n" } }
+  origin:
+    sim: { main: base }
+  workspace: { paneyard/job-1: change }
+command:
+  op: push_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: main, commit: change }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: '"main" is not one of Lab''s own PR branches'
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

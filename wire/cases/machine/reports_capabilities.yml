@@ -1,0 +1,49 @@
+says: a machine that has just started tells the server what it can do
+since: "2.17"
+world:
+  agent: fresh
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+then:
+- event:
+    kind: machine
+    payload:
+      capabilities:
+        git:
+          version: git version 2.0.0
+        gh:
+          version: gh version 2.0.0 (example)
+          signed_in: true
+          login: octo
+        claude:
+          version:
+        codex:
+          version:
+        paneyard:
+          answers: true
+          default_backend: process
+          herdr: false
+        trials: true
+        gembani:
+          version: $client_version
+        work_refs: true
+        input_files: true
+        check_output: true
+        pull_requests: true
+        files_commit: true
+- event:
+    kind: refs
+    payload:
+      repository: sim
+      origin: "<sandbox>/github/sim.git"
+      path: "<sandbox>/repos/sim.git"
+      refs:
+        main: base
+      commands: {}
+      services: {}
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

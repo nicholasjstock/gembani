@@ -1,0 +1,22 @@
+says: a job Paneyard does not know is refused
+since: "2.17"
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+command:
+  op: cancel_job
+  arguments: { run_id: run-9, workspace: sim }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: 'get_run: run not found'
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

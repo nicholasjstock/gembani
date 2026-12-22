@@ -1,0 +1,60 @@
+says: a machine says where origin's base and the branches asked about stand, and what the base's factory.yml runs
+since: "2.17"
+world:
+  agent: fresh
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+  origin:
+    sim:
+      main: base
+      lab/pr-greet: change
+      factory.yml: { commands: { tests: 'test -f ok.txt' }, services: { web: 'bin/serve' } }
+then:
+- event:
+    kind: machine
+    payload:
+      capabilities:
+        git:
+          version: git version 2.0.0
+        gh:
+          version: gh version 2.0.0 (example)
+          signed_in: true
+          login: octo
+        claude:
+          version:
+        codex:
+          version:
+        paneyard:
+          answers: true
+          default_backend: process
+          herdr: false
+        trials: true
+        gembani:
+          version: $client_version
+        work_refs: true
+        input_files: true
+        check_output: true
+        pull_requests: true
+        files_commit: true
+- event:
+    kind: refs
+    payload:
+      repository: sim
+      origin: "<sandbox>/github/sim.git"
+      path: "<sandbox>/repos/sim.git"
+      refs:
+        main: base
+        lab/pr-greet: change
+      commands:
+        tests:
+          run: test -f ok.txt
+          from: repository
+      services:
+        web:
+          run: bin/serve
+          setup: []
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

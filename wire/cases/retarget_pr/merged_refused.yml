@@ -1,0 +1,26 @@
+says: a PR that is not open keeps its base
+since: "2.17"
+needs: [pull_requests]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    merged: { parent: change, files: { "merge.txt": "m\n" } }
+  origin:
+    sim: { main: base, lab/pr-greet: change }
+  github: { prs: [ { number: 7, state: MERGED, baseRefName: main, headRefName: lab/pr-greet, headRefOid: change } ] }
+command:
+  op: retarget_pr
+  arguments: { repository: acme/sim, number: 7, base: develop }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: "#7 is merged, not open: its base stays main"
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

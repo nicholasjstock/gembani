@@ -67,6 +67,9 @@ class SmokeCheckoutPushTest < ClientTest
     # Every ref GitHub's stand-in is asked to change, as "old new ref".
     @written = File.join(@sandbox, "written")
     hook("pre-receive", "cat >> '#{@written}'")
+    # Inherited by everything this test's run starts, so its processes can be told from those of
+    # another smoke run on the same machine (another check of this suite at the same time).
+    @run = SecureRandom.hex(8)
   end
 
   def hook(name, script)
@@ -83,7 +86,7 @@ class SmokeCheckoutPushTest < ClientTest
 
   def environment(how)
     # A person's own gembani settings must not reach either machine.
-    { "PLAYER" => how, "SEEN" => @seen, "TMPDIR" => @tmp, "SMOKE_GITHUB_URL" => @github, "GEMBANI_SOURCE" => "/nowhere", "FACTORY_STATE" => "/nowhere" }
+    { "SMOKE_TEST_RUN" => @run, "PLAYER" => how, "SEEN" => @seen, "TMPDIR" => @tmp, "SMOKE_GITHUB_URL" => @github, "GEMBANI_SOURCE" => "/nowhere", "FACTORY_STATE" => "/nowhere" }
   end
 
   def smoke(how, *arguments)
@@ -109,9 +112,13 @@ class SmokeCheckoutPushTest < ClientTest
 
   def assert_nothing_left
     assert_equal [], Dir.children(@tmp)
-    # Everything the script starts carries its marker, and this test's SEEN (other suites may be
-    # running smoke scripts on the same machine); count, so no environment is ever printed.
-    assert_equal 0, IO.popen([ "ps", "axeww", "-o", "command=" ], &:read).lines.grep(/GEMBANI_SMOKE_RUN=\h/).count { |line| line.include?(@seen) }
+    # Everything the script starts carries its marker; count, so no environment is ever printed.
+    # Only this test's run: another smoke run may be under way on the same machine.
+    assert_equal 0, own_processes
+  end
+
+  def own_processes
+    IO.popen([ "ps", "axeww", "-o", "command=" ], &:read).lines.grep(/GEMBANI_SMOKE_RUN=\h/).grep(/\bSMOKE_TEST_RUN=#{@run}\b/).size
   end
 
   test "the unpushed commit is pushed by machine A when machine B asks, and B runs exactly it" do
@@ -158,6 +165,7 @@ class SmokeCheckoutPushTest < ClientTest
       sleep 0.05 until File.file?(@seen) || Time.now > deadline
       assert File.file?(@seen), "never checked out"
       assert_equal 1, written.size
+      assert_operator own_processes, :>, 0 # what assert_nothing_left counts does see this run
       Process.kill("TERM", waiter.pid)
       said = out.read
       assert_not waiter.value.success?
