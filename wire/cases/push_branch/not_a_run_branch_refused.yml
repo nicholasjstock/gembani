@@ -1,4 +1,4 @@
-says: only a run's own lab/pr-* branch is pushed, never the base
+says: only a run's own lab/pr-* branch is pushed, never the base nor another branch
 since: "2.17"
 world:
   commits:
@@ -10,9 +10,13 @@ world:
   origin:
     sim: { main: base }
   workspace: { paneyard/job-1: change }
-command:
-  op: push_branch
+commands:
+- op: push_branch
   arguments: { repository: sim, base_branch: main, workspace: sim, branch: main, commit: change }
+- op: push_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: feature, commit: change }
+- op: push_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: lab/pr-../x, commit: change }
 then:
 - event:
     kind: command_result
@@ -21,7 +25,22 @@ then:
       ok: false
       class: refused
       error: '"main" is not one of Lab''s own PR branches'
+- event:
+    kind: command_result
+    payload:
+      key: cmd-2
+      ok: false
+      class: refused
+      error: '"feature" is not one of Lab''s own PR branches'
+- event:
+    kind: command_result
+    payload:
+      key: cmd-3
+      ok: false
+      class: refused
+      error: '"lab/pr-../x" is not one of Lab''s own PR branches'
 leaves:
   origin: {}
   github: []
   paneyard: []
+  machine: {}

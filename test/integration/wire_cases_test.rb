@@ -294,7 +294,10 @@ class WireCasesTest < ClientTest
         end
       end
       tree = git(forge, "write-tree", env: env)
-      @labels[label] = git(forge, "commit-tree", tree, *([ "-p", parent ] if parent), "-m", label, env: env)
+      # A commit may say its `message`, `date` and `author`, so that it has the hash a machine makes from the same data.
+      env = env.merge("GIT_AUTHOR_DATE" => spec["date"], "GIT_COMMITTER_DATE" => spec["date"], "GIT_AUTHOR_NAME" => spec.dig("author", "name"), "GIT_COMMITTER_NAME" => spec.dig("author", "name"),
+                      "GIT_AUTHOR_EMAIL" => spec.dig("author", "email"), "GIT_COMMITTER_EMAIL" => spec.dig("author", "email")).compact if spec["date"]
+      @labels[label] = git(forge, "commit-tree", tree, *([ "-p", parent ] if parent), "-m", spec["message"] || label, env: env)
     end
     world.fetch("commits").each_key { |label| build.(label) }
     @forge = forge
@@ -315,9 +318,13 @@ class WireCasesTest < ClientTest
 
   # What happened, said as a case says it: commits by label, this test's directory as <sandbox>.
   def said(value)
-    deep(value) do |text|
-      text = text.gsub(@sandbox, "<sandbox>").gsub(/\h{40}/) { |sha| label_of(sha) || sha }
+    case value
+    when Hash then value.to_h { |key, inner| [ said(key), said(inner) ] }
+    when Array then value.map { |inner| said(inner) }
+    when String
+      text = value.gsub(@sandbox, "<sandbox>").gsub(/\h{40}/) { |sha| label_of(sha) || sha }
       text.gsub(/\b\h{7,12}\b/) { |short| @labels.each_value.find { |sha| sha.start_with?(short) }&.then { |sha| label_of(sha) } || short }
+    else value
     end
   end
 
@@ -331,7 +338,7 @@ class WireCasesTest < ClientTest
 
     parents = git(@origin, "rev-list", "--parents", "-n", "1", sha).split.drop(1)
     changed = parents.empty? ? [] : git(@origin, "diff-tree", "-r", "--no-commit-id", "--name-only", parents.first, sha).lines.map(&:chomp)
-    { "is" => sha, "parents" => parents.map { |parent| label_of(parent) || parent }, "files" => changed.to_h { |path| [ path, git(@origin, "show", "#{sha}:#{path}") ] } }
+    { "is" => sha, "parents" => parents.map { |parent| label_of(parent) || parent }, "subject" => git(@origin, "log", "-1", "--format=%s", sha), "files" => changed.to_h { |path| [ path, git(@origin, "show", "#{sha}:#{path}") ] } }
   end
 
   def github_rows
@@ -367,6 +374,10 @@ class WireCasesTest < ClientTest
     @servers << @paneyard
     @paneyard.workspaces.first["repositoryPath"] = @workspace
     paneyard = world["paneyard"] || {}
+    @bundled = world["bundled"] # gembani's own Paneyard: it knows no workspace but those the case names, and its workspaces are made by the agent
+    @paneyard.workspaces.replace(paneyard.fetch("workspaces", []).map { |own| own.merge("repositoryPath" => own["repositoryPath"].to_s.gsub("<sandbox>", @sandbox)) }) if @bundled
+    @disk = world["disk"]
+    server.fetch("result_files", {}).each { |result, files| files.each { |path, text| @server.result_files[[ result.to_i, path ]] = text } }
     paneyard.fetch("runs", {}).each do |id, own|
       @paneyard.runs[id] = { "runId" => id, "status" => "queued", "backend" => "process", "arguments" => { "workspace" => "sim" } }.merge(own)
     end
@@ -382,8 +393,9 @@ class WireCasesTest < ClientTest
     checks = Role::Checks.new(root: File.join(@sandbox, "checks"))
     server = Role::ServerClient.new(url: @server.url, token: FakeFactory::TOKEN, timeout: 5)
     paneyard = Role::Paneyard.new(url: @paneyard.url, timeout: 5)
-    Role::Agent.new(server: server, state: state, worker: Role::Worker.new(paneyard: paneyard, repositories: kept, checks: checks, server: server, trials: Gembani::Trials.new(root: File.join(@sandbox, "trials"))),
-                    repositories: kept, checks: checks, capabilities: -> { Role::Capabilities.discover(paneyard: paneyard) }, disk: -> { nil }, log: ->(_) {})
+    own = @bundled ? { workspaces: Role::Workspaces.new(root: File.join(@sandbox, "workspaces"), repositories: kept) } : {}
+    Role::Agent.new(server: server, state: state, worker: Role::Worker.new(paneyard: paneyard, repositories: kept, checks: checks, server: server, trials: Gembani::Trials.new(root: File.join(@sandbox, "trials")), **own),
+                    repositories: kept, checks: checks, capabilities: -> { Role::Capabilities.discover(paneyard: paneyard) }, disk: -> { @disk }, log: ->(_) {})
   end
 
   # Turns until one says nothing new and no check is running.
@@ -412,14 +424,72 @@ class WireCasesTest < ClientTest
         upload = uploads.shift
         own = route == "/machine/artifacts" ? { "launch" => upload["launch"] } : { "check" => upload["key"] }
         [ { "upload" => own.merge("path" => upload["path"], "content" => upload["bytes"].dup.force_encoding("UTF-8").scrub) } ]
+      elsif request["method"] == "GET" && route.start_with?("/machine/results/")
+        [ { "fetch" => request["path"] } ]
+      elsif route == "/machine/commands" && (disk = JSON.parse(request["body"])["disk"])
+        [ { "claim" => { "disk" => disk } } ]
       else
         []
       end
     end
   end
 
+  # What is on the agent's own disk: the files it keeps under repos/, workspaces/ and a check's code/ (git's own
+  # directories left out), the refs and remotes of every repository there and in the developer's, and where a checkout's HEAD is.
+  def machine_state
+    files = {}
+    repositories = []
+    %w[repos checks workspaces developer].each do |top|
+      Dir.glob(File.join(@sandbox, top, "**", "*"), File::FNM_DOTMATCH).sort.each do |path|
+        next if %w[. ..].include?(File.basename(path))
+
+        relative = path.delete_prefix("#{@sandbox}/")
+        parts = relative.split("/")
+        next if top == "checks" && parts[2] != "code" # a check's own notes, and the files it wrote, are not what the wire says
+        inside = parts[0..-2].any? { |part| part == ".git" || (part.end_with?(".git") && part != ".git") }
+        next if inside
+
+        if File.directory?(path) && File.basename(path) == ".git"
+          repositories << path.delete_suffix("/.git")
+        elsif File.directory?(path) && path.end_with?(".git") && File.file?(File.join(path, "HEAD"))
+          repositories << path
+        elsif File.file?(path) && !File.symlink?(path)
+          bytes = File.binread(path)
+          text = bytes.dup.force_encoding("UTF-8")
+          files[relative] = ((File.stat(path).mode & 0o222).zero? ? { "mode" => format("%04o", File.stat(path).mode & 0o777) } : {}).merge(text.valid_encoding? ? { "content" => text } : { "sha256" => Digest::SHA256.hexdigest(bytes) })
+        end
+      end
+    end
+    refs = {}
+    remotes = {}
+    repositories.uniq.each do |repository|
+      relative = repository.delete_prefix("#{@sandbox}/")
+      refs[relative] = git(repository, "for-each-ref", "--format=%(refname) %(objectname)").lines.to_h { |line| line.split }
+      refs[relative]["HEAD"] = (git(repository, "symbolic-ref", "-q", "HEAD") rescue "detached") unless git(repository, "rev-parse", "--is-bare-repository") == "true"
+      remotes[relative] = (git(repository, "config", "--get-regexp", '^remote\..*\.url$').lines.to_h { |line| name, url = line.split; [ name[/\Aremote\.(.*)\.url\z/, 1], url ] } rescue {})
+    end
+    { "files" => files, "refs" => refs, "remotes" => remotes }
+  end
+
+  # What differs on the agent's disk: a file new or changed, `nil` for one gone; a ref or a remote likewise.
+  def machine_changes(before, after)
+    changes = {}
+    files = (before["files"].keys | after["files"].keys).select { |path| before["files"][path] != after["files"][path] }.sort.to_h { |path| [ path, after["files"][path] ] }
+    changes["files"] = files if files.any?
+    %w[refs remotes].each do |kind|
+      found = (before[kind].keys | after[kind].keys).sort.filter_map do |repository|
+        was = before[kind][repository] || {}
+        now = after[kind][repository] || {}
+        moved = (was.keys | now.keys).select { |name| was[name] != now[name] }.sort.to_h { |name| [ name, now[name] ] }
+        [ repository, moved ] if moved.any?
+      end.to_h
+      changes[kind] = found if found.any?
+    end
+    changes
+  end
+
   def snapshot
-    { "origin" => origin_refs, "github" => github_rows, "paneyard" => @paneyard.changes.size }
+    { "origin" => origin_refs, "github" => github_rows, "paneyard" => @paneyard.changes.size, "machine" => machine_state }
   end
 
   def origin_changes(before, after)
@@ -455,8 +525,10 @@ class WireCasesTest < ClientTest
     actual = { "then" => said(first),
                "leaves" => { "origin" => said(origin_changes(before["origin"], after["origin"])), "github" => said(github_changes(before["github"], after["github"])),
                              "paneyard" => said(@paneyard.changes.drop(before["paneyard"])) } }
+    expected_leaves = { "origin" => {}, "github" => [], "paneyard" => [] }.merge(data["leaves"] || {})
+    actual["leaves"]["machine"] = said(machine_changes(before["machine"], after["machine"])) if expected_leaves.key?("machine") # a case that says nothing of the machine's disk is not about it
     again(agent, first, after)
-    [ actual, { "then" => data["then"] || [], "leaves" => { "origin" => {}, "github" => [], "paneyard" => [] }.merge(data["leaves"] || {}) } ]
+    [ actual, { "then" => data["then"] || [], "leaves" => expected_leaves } ]
   end
 
   # The same commands handed out a second time: said again as they were, and nothing done again.
@@ -469,10 +541,12 @@ class WireCasesTest < ClientTest
     @server.hand_again = false
     quiet(agent)
     second = sent(mark, kept)
+    assert_empty second.select { |item| item.key?("fetch") }, "nothing is fetched again"
+    second = second.select { |item| item.key?("event") || item.key?("upload") }
     results = first.select { |item| item.dig("event", "kind") == "command_result" }
     assert_equal [], second - results, "handed out again, it says nothing it had not said"
     assert_equal results.size, second.size, "and says each answer again"
-    assert_equal after, snapshot, "origin, the PRs and Paneyard are as they were"
+    assert_equal after, snapshot, "origin, the PRs, Paneyard and the agent's own disk are as they were"
   end
 
   # A call that is not a command or an event: the real client program run against a stand-in server.
@@ -484,7 +558,7 @@ class WireCasesTest < ClientTest
       fake.token = "fm_example"
       fake.machine = "example-machine"
       fake.minted = "fm_minted"
-      fake.client = File.read(PROGRAM).sub(/^(\s*VERSION = ")[^"]+"/) { "#{$1}#{served.find { |a| a["program"] }["program"]["version"]}\"" } if served.any? { |a| a["program"] }
+      fake.client = File.read(PROGRAM).sub(/^(\s*VERSION = ")[^"]+"/) { "#{$1}#{served.find { |a| a["program"] }["program"]["version"].to_s.sub("$client_version", Gembani::VERSION)}\"" } if served.any? { |a| a["program"] }
       fake.skill = served.find { |a| a.key?("text") }&.fetch("text")
       fake.oldest = "98.0" if served.any? { |a| a["status"] == 426 }
     end
@@ -500,7 +574,7 @@ class WireCasesTest < ClientTest
                                 "body" => (JSON.parse(body) unless body.empty?) } }
       answer = answers[at] or next [ "404 Not Found", "application/json", "{}" ]
       if answer["program"] # the client itself, as the server serves it, at the version the case says
-        [ "#{answer['status']} X", "text/plain", File.read(PROGRAM).sub(/^(\s*VERSION = ")[^"]+"/) { "#{$1}#{answer['program']['version']}\"" } ]
+        [ "#{answer['status']} X", "text/plain", File.read(PROGRAM).sub(/^(\s*VERSION = ")[^"]+"/) { "#{$1}#{answer["program"]["version"].to_s.sub("$client_version", Gembani::VERSION)}\"" } ]
       elsif answer.key?("text")
         [ "#{answer['status']} X", "text/plain", answer["text"] ]
       else

@@ -1,0 +1,75 @@
+says: a check whose input file does not match its SHA-256, is missing, or has an unsafe path is not started, and the refusal names the file and says why
+since: "2.17"
+needs: [check_output, input_files]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  workspace: { paneyard/job-1: base }
+  origin:
+    sim: { main: base, factory.yml: { commands: { tests: 'echo ran' } } }
+  server:
+    result_files:
+      "512": { "a.txt": "one\n" }
+commands:
+- op: run_check
+  key: check-step-1
+  arguments:
+    key: check-step-1
+    step_id: 1
+    repository: sim
+    base_branch: main
+    workspace: sim
+    name: tests
+    commit: base
+    inputs: { key: run-7, files: [ { result: 512, directory: make-512, files: [ { path: a.txt, bytes: 4, sha256: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" } ] } ] }
+- op: run_check
+  key: check-step-2
+  arguments:
+    key: check-step-2
+    step_id: 2
+    repository: sim
+    base_branch: main
+    workspace: sim
+    name: tests
+    commit: base
+    inputs: { key: run-7, files: [ { result: 512, directory: make-512, files: [ { path: "../../a.txt", bytes: 4, sha256: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" } ] } ] }
+- op: run_check
+  key: check-step-3
+  arguments:
+    key: check-step-3
+    step_id: 3
+    repository: sim
+    base_branch: main
+    workspace: sim
+    name: tests
+    commit: base
+    inputs: { key: run-7, files: [ { result: 512, directory: make-512, files: [ { path: gone.txt, bytes: 4, sha256: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" } ] } ] }
+then:
+- fetch: "/machine/results/512/files?path=a.txt"
+- fetch: "/machine/results/512/files?path=gone.txt"
+- event:
+    kind: command_result
+    payload:
+      key: check-step-1
+      ok: false
+      class: refused
+      error: 'result 512''s file a.txt is not what was said: its SHA-256 is 2c8b08da5ce60398e1f19af0e5dccc744df274b826abe585eaba68c525434806, not ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff'
+- event:
+    kind: command_result
+    payload:
+      key: check-step-2
+      ok: false
+      class: refused
+      error: result 512's file "../../a.txt" is not a relative path inside the inputs (no empty, . or .. segment)
+- event:
+    kind: command_result
+    payload:
+      key: check-step-3
+      ok: false
+      class: refused
+      error: 'result 512''s file gone.txt could not be fetched: result 512 has no file gone.txt'
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  machine: {}

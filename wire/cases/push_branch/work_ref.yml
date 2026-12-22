@@ -27,3 +27,8 @@ leaves:
     refs/factory/work/lab/pr-greet: change
   github: []
   paneyard: []
+  machine:
+    refs:
+      repos/sim.git:
+        refs/factory/origin-work/lab/pr-greet: change
+        refs/factory/workspace/paneyard/job-1: change

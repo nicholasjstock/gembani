@@ -1,0 +1,58 @@
+says: a branch is started where it is told and moved forward to the first change, the second is merged onto it without a working tree, and the first again is already in it
+since: "2.17"
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    more: { parent: change, files: { "more.txt": "again\n" } }
+    two: { parent: base, files: { "two.txt": "2\n" } }
+  origin:
+    sim: { main: base }
+  workspace: { paneyard/job-1: change, paneyard/job-2: two }
+commands:
+- op: add_to_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: lab/pr-both, commit: change, start: base, label: piece one }
+- op: add_to_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: lab/pr-both, commit: two, start: base, label: "piece\n two" }
+- op: add_to_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: lab/pr-both, commit: change, start: base, label: piece one }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        head: change
+- event:
+    kind: command_result
+    payload:
+      key: cmd-2
+      ok: true
+      result:
+        head: "$merge"
+- event:
+    kind: command_result
+    payload:
+      key: cmd-3
+      ok: true
+      result:
+        head: "$merge"
+leaves:
+  origin:
+    lab/pr-both:
+      is: "$merge"
+      parents:
+      - change
+      - two
+      subject: Merge piece two
+      files:
+        two.txt: '2'
+  github: []
+  paneyard: []
+  machine:
+    refs:
+      repos/sim.git:
+        refs/factory/workspace/paneyard/job-1: change
+        refs/factory/workspace/paneyard/job-2: two
+        refs/remotes/origin/lab/pr-both: "$merge"

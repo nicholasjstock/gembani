@@ -94,45 +94,6 @@ class MachineClonesTest < ClientTest
     assert_equal({ "web" => { "run" => "bin/serve", "setup" => [] } }, kept.services("sim", "main"))
   end
 
-  test "a commit not yet pushed is brought from the repository the job worked in under refs/factory/workspace/, never as a branch of the clone, and that repository is only read" do
-    kept = synced
-    job = commit_on(@checkout, "paneyard/job-1", { "job.txt" => "work" })
-    before = refs(@checkout)
-    assert_not kept.bring("sim", "d" * 40, workspace_path: @checkout), "a commit nowhere is not there"
-    assert kept.bring("sim", job, workspace_path: @checkout)
-    clone = kept.path("sim")
-    assert_equal job, git(clone, "rev-parse", "refs/factory/workspace/paneyard/job-1")
-    assert_equal "", git(clone, "for-each-ref", "refs/heads"), "no branch of the clone"
-    assert_equal before, refs(@checkout)
-  end
-
-  test "push_branch pushes a run's own lab/pr-* branch from the job's commit, and nothing else: never the base, never another branch" do
-    synced
-    job = commit_on(@checkout, "paneyard/job-1", { "job.txt" => "work" })
-    machine = worker
-    assert_equal({ "pushed" => job }, machine.execute("push_branch", push("lab/pr-greet-1234", job)))
-    assert_equal job, git(@remote, "rev-parse", "refs/heads/lab/pr-greet-1234")
-    assert_equal({ "pushed" => job }, machine.execute("push_branch", push("lab/pr-greet-1234", job)), "again is the same")
-
-    [ "main", "feature", "lab/pr-../x" ].each do |branch|
-      error = assert_raises(Role::Worker::Refused) { machine.execute("push_branch", push(branch, job)) }
-      assert_match "is not one of Lab's own PR branches", error.message
-    end
-    assert_equal @start, git(@remote, "rev-parse", "refs/heads/main")
-    assert_equal [ "lab/pr-greet-1234", "main" ], remote_branches
-  end
-
-  test "push_branch never forces over what origin's branch has" do
-    synced
-    first = commit_on(@checkout, "paneyard/x", { "a.txt" => "a" })
-    diverged = commit_on(@checkout, "paneyard/y", { "b.txt" => "b" })
-    machine = worker
-    machine.execute("push_branch", push("lab/pr-x-1234", first, workspace: "sim"))
-    error = assert_raises(Role::Worker::Refused) { machine.execute("push_branch", push("lab/pr-x-1234", diverged)) }
-    assert_match "has commits this one lacks (#{first[0, 12]}); it is not forced over", error.message
-    assert_equal first, git(@remote, "rev-parse", "refs/heads/lab/pr-x-1234")
-  end
-
   test "a failing git command whose stderr starts with a long GitHub banner keeps its real reason" do
     banner = "remote: \nremote: Create a pull request for 'lab/pr-#{'long-' * 20}8add' on GitHub by visiting:        \n" \
       "remote:      https://github.com/o/r/pull/new/lab/pr-#{'long-' * 40}8add        \nremote: \n"
@@ -192,79 +153,6 @@ class MachineClonesTest < ClientTest
     assert_equal [ "lab/pr-greet-1234", "main" ], remote_branches
   end
 
-  test "push_branch never publishes commits that are only on the local base branch of the repository the job worked in" do
-    synced
-    mine = commit(@checkout, "mine.txt" => "not pushed") # the developer's main, ahead of origin's
-    job = commit_on(@checkout, "paneyard/job-1", { "job.txt" => "work" }, from: "main")
-    error = assert_raises(Role::Worker::Refused) { worker.execute("push_branch", push("lab/pr-greet-1234", job)) }
-    assert_match(/it would publish 1 commit that is only on this machine's local main \(#{mine[0, 7]}\h* change\)/, error.message)
-    assert_equal [ "main" ], remote_branches
-    assert_equal @start, git(@remote, "rev-parse", "refs/heads/main")
-  end
-
-  test "asked to keep a run's work beside the branches, push_branch pushes it under refs/factory/work/ and makes no branch; never forced there either" do
-    synced
-    job = commit_on(@checkout, "paneyard/job-1", { "job.txt" => "work" })
-    machine = worker
-    hidden = push("lab/pr-greet-1234", job).merge("work_ref" => true)
-    assert_equal({ "pushed" => job }, machine.execute("push_branch", hidden))
-    assert_equal job, git(@remote, "rev-parse", "refs/factory/work/lab/pr-greet-1234")
-    assert_equal [ "main" ], remote_branches, "no branch for anybody to see"
-    assert_equal({ "pushed" => job }, machine.execute("push_branch", hidden), "again is the same")
-
-    later = commit_on(@checkout, "paneyard/job-2", { "more.txt" => "more" }, from: job)
-    machine.execute("push_branch", hidden.merge("commit" => later))
-    assert_equal later, git(@remote, "rev-parse", "refs/factory/work/lab/pr-greet-1234"), "moved forward"
-    diverged = commit_on(@checkout, "paneyard/other", { "b.txt" => "b" })
-    error = assert_raises(Role::Worker::Refused) { machine.execute("push_branch", hidden.merge("commit" => diverged)) }
-    assert_match "has commits this one lacks (#{later[0, 12]}); it is not forced over", error.message
-    assert_equal later, git(@remote, "rev-parse", "refs/factory/work/lab/pr-greet-1234")
-
-    [ "main", "feature", "lab/pr-../x" ].each do |branch|
-      error = assert_raises(Role::Worker::Refused) { machine.execute("push_branch", push(branch, job).merge("work_ref" => true)) }
-      assert_match "is not one of Lab's own PR branches", error.message
-    end
-    assert_equal "", git(@remote, "for-each-ref", "refs/factory/work/main", "refs/factory/work/feature")
-    assert_equal [ "main" ], remote_branches
-  end
-
-  test "where origin has the branch too (it has a PR), work kept beside the branches moves both, and neither when either would be forced" do
-    synced
-    job = commit_on(@checkout, "paneyard/job-1", { "job.txt" => "work" })
-    git(@checkout, "push", "--quiet", "origin", "#{job}:refs/heads/lab/pr-greet-1234") # proposed: a PR needs a branch
-    later = commit_on(@checkout, "paneyard/job-2", { "more.txt" => "more" }, from: job)
-    machine = worker
-    machine.execute("push_branch", push("lab/pr-greet-1234", later).merge("work_ref" => true))
-    assert_equal [ later, later ], [ "refs/heads/lab/pr-greet-1234", "refs/factory/work/lab/pr-greet-1234" ].map { |ref| git(@remote, "rev-parse", ref) }
-
-    # Somebody pushes to the PR's branch: the work does not follow from it any more, and nothing moves.
-    theirs = commit_on(@checkout, "theirs", { "theirs.txt" => "t" }, from: later)
-    git(@checkout, "push", "--quiet", "origin", "#{theirs}:refs/heads/lab/pr-greet-1234")
-    mine = commit_on(@checkout, "paneyard/job-3", { "mine.txt" => "m" }, from: later)
-    error = assert_raises(Role::Worker::Refused) { machine.execute("push_branch", push("lab/pr-greet-1234", mine).merge("work_ref" => true)) }
-    assert_match "has commits this one lacks (#{theirs[0, 12]})", error.message
-    assert_equal later, git(@remote, "rev-parse", "refs/factory/work/lab/pr-greet-1234"), "the work ref did not move ahead of a branch that refused"
-  end
-
-  test "add_to_branch on work kept beside the branches starts from where origin's work ref stands, and pushes there" do
-    synced
-    one = commit_on(@checkout, "paneyard/one", { "one.txt" => "1" })
-    machine = worker
-    hidden = ->(commit, label) { add("lab/pr-both-1234", commit, label: label).merge("work_ref" => true) }
-    assert_equal({ "head" => one }, machine.execute("add_to_branch", hidden.call(one, "piece one")))
-    git(@checkout, "branch", "--quiet", "-D", "paneyard/one") # only origin's work ref holds it now
-    two = commit_on(@checkout, "paneyard/two", { "two.txt" => "2" }, from: @start)
-    head = machine.execute("add_to_branch", hidden.call(two, "piece two"))["head"]
-    clone = File.join(@clones, "sim.git")
-    assert_equal [ one, two ], git(clone, "rev-list", "--parents", "-n1", head).split.drop(1), "merged onto the work origin had"
-    assert_equal head, git(@remote, "rev-parse", "refs/factory/work/lab/pr-both-1234")
-    assert_equal [ "main" ], remote_branches
-
-    other = commit_on(@checkout, "paneyard/three", { "one.txt" => "not 1" }, from: @start)
-    assert_equal [ "conflict" ], machine.execute("add_to_branch", hidden.call(other, "piece three")).keys
-    assert_equal head, git(@remote, "rev-parse", "refs/factory/work/lab/pr-both-1234"), "a conflict pushes nothing"
-  end
-
   test "the machine says where work kept beside the branches stands, under its branch's name; origin's branch of that name is said where there is one" do
     @server.repositories = [ wanted(branches: [ "lab/pr-one-abcd", "lab/pr-two-abcd" ]) ]
     machine = agent
@@ -282,36 +170,6 @@ class MachineClonesTest < ClientTest
     machine.turn
     assert_equal({ "main" => @start, "lab/pr-two-abcd" => @start }, last_refs, "gone from origin: said no more")
     assert_equal "", git(clone, "for-each-ref", "refs/factory/origin-work/lab/pr-one-abcd"), "and pruned here"
-  end
-
-  test "add_to_branch starts the branch where it is told, fast-forwards it, merges without a working tree, and pushes" do
-    synced
-    one = commit_on(@checkout, "paneyard/one", { "one.txt" => "1" })
-    machine = worker
-    answer = machine.execute("add_to_branch", add("lab/pr-both-1234", one, label: "piece one"))
-    assert_equal({ "head" => one }, answer, "new at start, then forward to the change")
-    two = commit_on(@checkout, "paneyard/two", { "two.txt" => "2" }, from: @start)
-    head = machine.execute("add_to_branch", add("lab/pr-both-1234", two, label: "piece\n two"))["head"]
-    assert_equal head, git(@remote, "rev-parse", "refs/heads/lab/pr-both-1234")
-    clone = File.join(@clones, "sim.git")
-    assert_equal [ one, two ], git(clone, "rev-list", "--parents", "-n1", head).split.drop(1)
-    assert_equal "Merge piece two", git(clone, "log", "-1", "--format=%s", head)
-    assert_equal [ "1", "2" ], [ git(clone, "show", "#{head}:one.txt"), git(clone, "show", "#{head}:two.txt") ]
-    assert_equal({ "head" => head }, machine.execute("add_to_branch", add("lab/pr-both-1234", one)), "already in it: nothing new")
-  end
-
-  test "add_to_branch: a conflict changes nothing and is the answer" do
-    synced
-    one = commit_on(@checkout, "paneyard/one", { "greeting.txt" => "hello" })
-    machine = worker
-    machine.execute("add_to_branch", add("lab/pr-greet-1234", one))
-    other = commit_on(@checkout, "paneyard/two", { "greeting.txt" => "hi" }, from: @start)
-    answer = machine.execute("add_to_branch", add("lab/pr-greet-1234", other))
-    assert_equal [ "conflict" ], answer.keys
-    assert_match "greeting.txt", answer["conflict"]
-    assert_equal one, git(@remote, "rev-parse", "refs/heads/lab/pr-greet-1234"), "nothing pushed"
-    error = assert_raises(Role::Worker::Refused) { machine.execute("add_to_branch", add("main", one)) }
-    assert_match "is not one of Lab's own PR branches", error.message
   end
 
   test "with gembani's own Paneyard a job's workspace is gembani's own checkout, its base branch at the launch's commit; the Paneyard used before and the developer's checkout are not touched" do
@@ -338,61 +196,12 @@ class MachineClonesTest < ClientTest
     before&.stop
   end
 
-  test "a job's base branch in gembani's checkout is moved only forward, and a workspace of that name elsewhere is refused" do
+  test "queue_job's input checkout shares its objects with the machine's own clone (what it says is wire/cases/queue_job/inputs_checkout.yml)" do
     synced
-    workspaces = Role::Workspaces.new(root: File.join(@sandbox, "workspaces"), repositories: repositories)
-    @paneyard.workspaces.clear
-    workspaces.prepare!(paneyard_client, repository: "sim", workspace: "sim", base_branch: "main", base_commit: @start)
-    second = commit(@checkout, "next.txt" => "n")
-    git(@checkout, "push", "--quiet", "origin", "main")
-    workspaces.prepare!(paneyard_client, repository: "sim", workspace: "sim", base_branch: "main", base_commit: second)
-    assert_equal second, git(File.join(@sandbox, "workspaces", "sim"), "rev-parse", "refs/heads/main")
-    error = assert_raises(Role::Workspaces::Error) do
-      workspaces.prepare!(paneyard_client, repository: "sim", workspace: "sim", base_branch: "main", base_commit: @start)
-    end
-    assert_match "which #{@start[0, 12]} does not follow: it is not moved back or sideways", error.message
-
-    @paneyard.workspaces << { "name" => "taken", "repositoryPath" => @checkout }
-    error = assert_raises(Role::Workspaces::Error) do
-      workspaces.prepare!(paneyard_client, repository: "sim", workspace: "taken", base_branch: "main", base_commit: second)
-    end
-    assert_match "has a workspace taken at #{@checkout}, not gembani's own", error.message
-  end
-
-  test "a run starts from origin's base fetched as it starts: a commit origin got after the last look is fetched, one nowhere is refused" do
-    synced
-    @paneyard.workspaces.clear
-    moved = commit(@checkout, "later.txt" => "l")
-    git(@checkout, "push", "--quiet", "origin", "main")
-    machine = bundled_worker
-    machine.execute("queue_job", job("lab-1", moved))
-    assert_equal moved, git(File.join(@sandbox, "workspaces", "sim"), "rev-parse", "refs/heads/main")
-
-    error = assert_raises(Role::Worker::Refused) { machine.execute("queue_job", job("lab-2", "e" * 40)) }
-    assert_match "gembani's own Paneyard could not take it: eeeeeeeeeeee is not on origin", error.message
-    assert_equal 1, @paneyard.queued.size
-  end
-
-  test "queue_job's inputs are read-only checkouts made from the machine's own clone, with no remote, given only a repository and a commit" do
-    synced
-    old = @start
-    commit(@checkout, "new.txt" => "n")
-    git(@checkout, "push", "--quiet", "origin", "main")
-    arguments = job("lab-1", nil).merge("inputs" => { "key" => "run-7", "checkouts" => [ { "repository" => "sim", "commit" => old, "workspace" => "sim" } ] })
-    arguments["queue_arguments"]["instructions"] = "Read {{LAB_INPUTS}}/sim-#{old[0, 12]}."
+    arguments = job("lab-1", nil).merge("inputs" => { "key" => "run-7", "checkouts" => [ { "repository" => "sim", "commit" => @start, "workspace" => "sim" } ] })
     worker.execute("queue_job", arguments)
-    target = File.join(@clones, "inputs", "run-7", "sim-#{old[0, 12]}")
-    assert_equal "Read #{target}.", only(@paneyard.queued)["instructions"]
-    assert_equal old, git(target, "rev-parse", "HEAD")
-    assert_equal "", git(target, "remote"), "nothing in it can be pushed back"
+    target = File.join(@clones, "inputs", "run-7", "sim-#{@start[0, 12]}")
     assert File.file?(File.join(target, ".git", "objects", "info", "alternates")), "shared with the clone"
-    assert_equal 0, File.stat(File.join(target, "README.md")).mode & 0o222, "not writable"
-    assert_not File.exist?(File.join(target, "new.txt"))
-
-    [ { "key" => "../x", "checkouts" => [] }, { "key" => "run-7", "checkouts" => [ { "repository" => "../sim", "commit" => old } ] } ].each do |inputs|
-      assert_raises(Role::Worker::Refused) { worker.execute("queue_job", job("lab-2", nil).merge("inputs" => inputs)) }
-    end
-    assert_equal 1, @paneyard.queued.size
   end
 
   test "queue_job's inputs' files are fetched from the server beside the checkouts, verified, read-only, and one already there is not fetched twice" do
@@ -460,19 +269,6 @@ class MachineClonesTest < ClientTest
     refuse.call([ taken(514, "linked", "e.txt" => "five\n") ], /\Aresult 514's file e\.txt would go through a symlink \(#{Regexp.escape(directory)}\/linked\), out of the inputs directory\z/)
     assert_empty Dir.children(outside)
     assert_empty @paneyard.queued, "never queued with part of its inputs"
-  end
-
-  test "push_branch and add_to_branch come from the server as commands and go back as results; one refused is said, and nothing happened" do
-    synced
-    job_commit = commit_on(@checkout, "paneyard/job-1", { "job.txt" => "work" })
-    @server.add_command("push-1", "push_branch", push("lab/pr-greet-1234", job_commit))
-    @server.add_command("push-2", "push_branch", push("main", job_commit))
-    @server.add_command("add-1", "add_to_branch", add("lab/pr-greet-1234", job_commit))
-    agent.turn
-    results = @server.results.map { |result| [ result["key"], result["ok"], result["result"] || result["error"] ] }
-    assert_equal [ "push-1", true, { "pushed" => job_commit } ], results[0]
-    assert_equal [ "push-2", false ], results[1].first(2)
-    assert_equal [ "add-1", true, { "head" => job_commit } ], results[2]
   end
 
   test "`gembani machine` keeps its clones where GEMBANI_REPOS says and reports them under no locale, with a branch and a factory.yml that are not ASCII" do

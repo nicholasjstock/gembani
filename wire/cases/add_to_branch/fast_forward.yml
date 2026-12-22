@@ -37,3 +37,8 @@ leaves:
     lab/pr-greet: more
   github: []
   paneyard: []
+  machine:
+    refs:
+      repos/sim.git:
+        refs/factory/workspace/paneyard/job-2: more
+        refs/remotes/origin/lab/pr-greet: more

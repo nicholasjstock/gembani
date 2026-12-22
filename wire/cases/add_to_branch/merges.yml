@@ -20,7 +20,7 @@ then:
       key: cmd-1
       ok: true
       result:
-        head: $merge
+        head: "$merge"
 - event:
     kind: refs
     payload:
@@ -29,17 +29,23 @@ then:
       path: "<sandbox>/repos/sim.git"
       refs:
         main: base
-        lab/pr-greet: $merge
+        lab/pr-greet: "$merge"
       commands: {}
       services: {}
 leaves:
   origin:
     lab/pr-greet:
-      is: $merge
+      is: "$merge"
       parents:
       - change
       - side
+      subject: Merge the side change
       files:
         side.txt: aside
   github: []
   paneyard: []
+  machine:
+    refs:
+      repos/sim.git:
+        refs/factory/workspace/paneyard/job-2: side
+        refs/remotes/origin/lab/pr-greet: "$merge"

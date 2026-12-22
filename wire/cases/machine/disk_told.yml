@@ -1,0 +1,17 @@
+says: how much room the disk has is told with each call in, low or not, as what is free and its size; a machine that cannot measure it tells nothing
+since: "2.17"
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  disk: { free: 242221056, size: 136353464320 }
+then:
+- claim:
+    disk:
+      free: 242221056
+      size: 136353464320
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

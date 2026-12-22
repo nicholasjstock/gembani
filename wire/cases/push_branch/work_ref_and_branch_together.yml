@@ -1,0 +1,45 @@
+says: where origin has the branch too (it has a PR), work kept beside the branches moves both, in one push
+since: "2.17"
+needs: [work_refs]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    later: { parent: change, files: { "more.txt": "more\n" } }
+  origin:
+    sim: { main: base, lab/pr-greet: change, refs/factory/work/lab/pr-greet: change }
+  workspace: { paneyard/job-2: later }
+command:
+  op: push_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: lab/pr-greet, commit: later, work_ref: true }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        pushed: later
+- event:
+    kind: refs
+    payload:
+      repository: sim
+      origin: "<sandbox>/github/sim.git"
+      path: "<sandbox>/repos/sim.git"
+      refs:
+        main: base
+        lab/pr-greet: later
+      commands: {}
+      services: {}
+leaves:
+  origin:
+    lab/pr-greet: later
+    refs/factory/work/lab/pr-greet: later
+  github: []
+  paneyard: []
+  machine:
+    refs:
+      repos/sim.git:
+        refs/factory/origin-work/lab/pr-greet: later
+        refs/factory/workspace/paneyard/job-2: later
+        refs/remotes/origin/lab/pr-greet: later

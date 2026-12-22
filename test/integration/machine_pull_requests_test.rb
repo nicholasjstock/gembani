@@ -198,36 +198,6 @@ class MachinePullRequestsTest < ClientTest
     assert_match(/\Agh pr view could not be run: /, error.message)
   end
 
-  test "the operations come from the server as commands and go back as numbered command_result events; one handed out again is answered, not done again" do
-    @server.add_command("pr-open-1", "open_pr", opening)
-    @server.add_command("pr-merge-1", "merge_pr", merging)
-    @server.add_command("pr-merge-2", "merge_pr", merging("number" => 8))
-    gh("pr list", out: "[]")
-    gh("pr create", out: "#{URL}\n")
-    gh("pr view", out: JSON.generate(pr))
-    gh("pr merge")
-    gh("pr view", out: JSON.generate(pr("state" => "MERGED", "mergeCommit" => { "oid" => MERGE })))
-    gh("pr view 8", out: JSON.generate(pr("number" => 8)))
-    gh("pr merge 8", err: "GraphQL: nicholas does not have the correct permissions to execute `MergePullRequest` (mergePullRequest)\n", status: 1)
-    @server.hand_again = true
-    agent.turn
-    events = @server.events.select { |event| event["kind"] == "command_result" }
-    assert_equal [
-      { "key" => "pr-open-1", "ok" => true, "result" => { "number" => 7, "url" => URL, "opened" => true, "base" => "main", "draft" => false } },
-      { "key" => "pr-merge-1", "ok" => true, "result" => { "number" => 7, "url" => URL, "merged" => true, "merge_commit" => MERGE } },
-      { "key" => "pr-merge-2", "ok" => false, "class" => "refused",
-        "error" => "gh pr merge: GraphQL: nicholas does not have the correct permissions to execute `MergePullRequest` (mergePullRequest)" }
-    ], events.map { |event| event["payload"] }
-    assert_equal events.map { |event| event["seq"] }.sort, events.map { |event| event["seq"] }
-    assert events.all? { |event| event["seq"].is_a?(Integer) }
-
-    count = ran.size
-    agent.turn # handed out again: said again from what was kept, and gh is not run
-    assert_equal count, ran.size
-    assert_equal 6, @server.results.size
-    assert_equal @server.results.first(3), @server.results.last(3)
-  end
-
   test "capabilities say it does these operations, and the GitHub login gh is signed in as: none when it is not signed in" do
     gh("--version", out: "gh version 2.45.0 (2025-07-18)\nhttps://github.com/cli/cli/releases/tag/v2.45.0\n")
     gh("auth status", out: "github.com\n  ✓ Logged in to github.com account octocat (keyring)\n")

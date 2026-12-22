@@ -329,7 +329,7 @@ class MachineAgentTest < ClientTest
 
   test "capabilities say each tool, whether gh is signed in, whether Paneyard answers, and gembani's own Paneyard" do
     found = Role::Capabilities.discover(paneyard: paneyard_client, bundled: "c7c99b9af6a5844f2a7f13f971d3ce835cbca39b")
-    assert_equal %w[git gh claude codex paneyard trials gembani work_refs input_files check_output pull_requests], found.keys
+    assert_equal %w[git gh claude codex paneyard trials gembani work_refs input_files check_output pull_requests files_commit], found.keys
     assert_equal true, found["input_files"], "queue_job's and run_check's inputs take files: the files of the results taken are fetched here"
     assert_equal true, found["check_output"], "a check's whole output goes up as a file"
     assert_equal true, found["work_refs"], "push_branch and add_to_branch take work_ref: a run's work kept beside origin's branches"
@@ -390,7 +390,6 @@ class MachineAgentTest < ClientTest
     @disk = { "free" => 231 * 1024**2, "size" => 127 * GB, "path" => "/" }
     machine = agent
     machine.turn
-    assert_equal({ "free" => 231 * 1024**2, "size" => 127 * GB }, @server.claims.last["disk"], "the path stays here")
     assert_equal 1, @said.grep(/the disk is low: 231 MB free of 127 GB \(Lab is told\)/).size, @said.join("\n")
     machine.turn
     assert_equal 1, @said.grep(/the disk is low/).size

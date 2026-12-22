@@ -41,7 +41,7 @@ command:                 # or `commands: [ ... ]`, a sequence on one world, hand
   arguments: { key: $key, repository: sim, name: tests, commit: change, ... }
 then:                    # the events and uploads the agent sent, in the order it sent them
   - event: { kind: check, payload: { key: $key, state: passed, ... } }
-leaves: { origin: {}, github: [], paneyard: [] }   # what differs in the world afterwards
+leaves: { origin: {}, github: [], paneyard: [], machine: {} }   # what differs in the world afterwards
 ```
 
 ### The world
@@ -63,7 +63,11 @@ leaves: { origin: {}, github: [], paneyard: [] }   # what differs in the world a
 * `paneyard`: `runs` (runs it already has, by id), `queued_run` (what a run queued there becomes:
   `files` it ends with, saved as its artifacts, and the `commit` it ends at), `subscription_usage`.
   Runs queued there are named `run-new-1`, `run-new-2`, ...
-* `server.budget_drivers`: drivers the server asks the budget of.
+* `server.budget_drivers`: drivers the server asks the budget of. `server.result_files`: the files of
+  results the server holds, `{ "512": { "notes/a.txt": "text" } }`, which a job's or a check's `inputs` name.
+* `disk`: `{ free, size }`, the room the machine's disk has, in bytes (none: it cannot measure it).
+* `bundled: true`: Paneyard is gembani's own, which knows no workspace but those `paneyard.workspaces`
+  names (`[ { name, repositoryPath } ]`) and whose workspaces the agent makes itself, under `workspaces/`.
 * `agent: fresh`: the agent has not run before the case, so what it says on starting (its
   capabilities, where origin stands) is in `then`. Otherwise it has run one turn with no commands.
 
@@ -71,16 +75,31 @@ leaves: { origin: {}, github: [], paneyard: [] }   # what differs in the world a
 
 The agent takes turns until one sends nothing and no check is still running. Then:
 
-1. **`then`** is exactly the events and uploads sent, in order. An event is
+1. **`then`** is exactly what the agent sent and asked, in order. An event is
    `{ kind, payload }` (its sequence number is only checked to count up by one). An upload is
-   `{ launch, path, content }` for a job's file and `{ check, path, content }` for a check's.
+   `{ launch, path, content }` for a job's file and `{ check, path, content }` for a check's. A
+   `{ fetch: <path> }` is a file of a result it fetched from the server for `inputs`, and a
+   `{ claim: { disk } }` is a call in that told the server how much room the disk has (only when it
+   can say).
 2. **`leaves`** is exactly what differs from `world`: `origin` maps a ref to the commit it is now
    at (`null` when it is gone; a commit no label names is `{ is, parents, files }`, the files
    being those it changes against its first parent); `github` lists the PR rows that changed (`number` and the
    fields that differ, every field for a new PR); `paneyard` lists the calls that change
    something there (`queue_run`, `cancel_run`, `close_session`, ...), each `{ call, arguments }`.
-3. The same commands handed out a second time change nothing and send nothing new: the agent
-   says each `command_result` again, as it was, and does nothing again.
+   A commit that no label names is also given its `subject`.
+   **`machine`** is what differs on the agent's own disk, and is compared only when a case has the
+   key (`machine: {}` says nothing was left). It has up to three parts, each only when something
+   differs: `files`, a path under the sandbox (`repos/`, `workspaces/`, and a check's `checks/<key>/code/`;
+   git's own directories left out) and what is there now, `{ content }` (or `{ sha256 }` when it is
+   not text) and `mode: "0444"` when it is not writable, or `null` when it is gone; `refs`, for each
+   git repository there (and the developer's checkout), its refs by full name and the commit each is
+   at (`HEAD: detached` for a checkout with no branch), `null` when gone; and `remotes`, the URL of each
+   remote it has. What the agent only holds while it works (a check's scratch clone) is shown by the
+   check's own command writing it (`pwd`, `git rev-parse HEAD` into `$FACTORY_OUT`), and its being
+   gone, by `machine` having no file of it.
+3. The same commands handed out a second time change nothing, on origin or on its own disk, and
+   send and fetch nothing new: the agent says each `command_result` again, as it was, and does
+   nothing again.
 4. Changing any one field of `then` or `leaves` (a value, a key, an element, the order) makes
    the comparison fail. A case that cannot fail is not a case.
 
