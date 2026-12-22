@@ -46,7 +46,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.13"
+  VERSION = "2.15"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -121,6 +121,21 @@ module Gembani
   end
 
   class Problem < StandardError; end
+
+  # A file another process or turn may read at any moment: written whole to a temporary file
+  # beside it, then renamed into place (atomic on one filesystem), so a reader sees the old
+  # file or the new one, never an empty or half-written one.
+  def self.write_file(path, text)
+    fresh = "#{path}.#{Process.pid}.#{Thread.current.object_id}.tmp"
+    File.write(fresh, text)
+    File.rename(fresh, path)
+  ensure
+    FileUtils.rm_f(fresh) if fresh
+  end
+
+  # How the machine agent ends when it has found a newer gembani and nothing it started runs:
+  # `work` (Supervisor) then moves to it.
+  MOVE_STATUS = 75
 
   # What an older version (named factory) kept where this one keeps it now, moved once:
   # renamed, never copied, never over something already at the new place, and a link left
@@ -631,7 +646,7 @@ module Gembani
       entry.merge!(work.slice("run_id", "result_id", "result_name")) if work
       entry["pull_request"] = ref[%r{\Arefs/pull/(\d+)/head\z}, 1].to_i if ref.start_with?("refs/pull/")
       entry["branch"] = ref.sub(%r{\Arefs/heads/}, "") if ref.start_with?("refs/heads/")
-      File.write(File.join(directory, "preview.json"), JSON.pretty_generate(entry))
+      Gembani.write_file(File.join(directory, "preview.json"), JSON.pretty_generate(entry))
       unless answers?(port, pid, wait)
         ended = alive?(entry) ? "" : " (it ended)"
         stop_one(entry)
@@ -644,7 +659,11 @@ module Gembani
     # moved on GitHub since it started (`moved_to`), when that can be asked.
     def list(look: true)
       Dir.glob(File.join(root, "*", "preview.json")).sort.map do |file|
-        entry = JSON.parse(File.read(file))
+        entry = begin
+          JSON.parse(File.read(file))
+        rescue SystemCallError, JSON::ParserError
+          next # being written (or just removed): the next look sees it
+        end
         entry["running"] = alive?(entry)
         if look && !entry["result_id"] # a run's or a result's commit is exact: no head on GitHub to move
           now = begin
@@ -732,6 +751,8 @@ module Gembani
     def record(id)
       file = File.join(root, id, "preview.json")
       File.file?(file) ? JSON.parse(File.read(file)) : nil
+    rescue SystemCallError, JSON::ParserError
+      nil
     end
 
     def alive?(entry)
@@ -1554,15 +1575,88 @@ module Gembani
       response = @server.mcp(trial ? trial[:line] : line)
       # Lab refused the run, so nothing will use the copy: it is removed. A call that got no answer keeps it.
       @trials.remove(trial[:id]) if trial && refused?(response)
-      return unless id # a notification: nothing to say back
+      unless id # a notification: nothing to say back
+        notify_tools_changed if look_for_update
+        return
+      end
 
       case response.code.to_i
-      when 200 then @output.puts(message["method"] == "tools/list" ? with_tool(response.body.to_s.strip) : response.body.to_s.strip)
+      when 200
+        body = response.body.to_s.strip
+        if message["method"] == "tools/list"
+          @tools_digest = Digest::SHA256.hexdigest(body)
+          body = with_tool(body)
+        end
+        body = connected(message, body) if message["method"] == "initialize"
+        changed = look_for_update
+        body = with_update_notice(body) if message["method"] == "tools/call" && @update_notice
+        @output.puts(body)
+        notify_tools_changed if changed
       when 401 then refuse(id, Server::REFUSED)
       else refuse(id, Server.said(response).empty? ? "Factory answered #{response.code}." : Server.said(response))
       end
     rescue Problem => error
       refuse(id, error.message)
+    end
+
+    # What the session connected to (Factory's version as initialize answered it, serverInfo.version,
+    # and a digest of the tools it was given), and how it is told when Factory has changed: the
+    # server is asked initialize again (a message it already answers) at most once a minute, on a
+    # call that is being relayed anyway.
+    UPDATE_CHECK_SECONDS = 60
+
+    def connected(message, body)
+      answer = JSON.parse(body)
+      return body unless answer.is_a?(Hash) && answer["result"].is_a?(Hash)
+
+      @initialize_params = message["params"]
+      @connected_version = answer.dig("result", "serverInfo", "version")&.to_s
+      @known_version = @connected_version
+      @update_notice = nil
+      @last_check = Time.now
+      @tools_digest = nil
+      capabilities = answer["result"]["capabilities"].is_a?(Hash) ? answer["result"]["capabilities"] : {}
+      tools = capabilities["tools"].is_a?(Hash) ? capabilities["tools"] : {}
+      answer["result"]["capabilities"] = capabilities.merge("tools" => tools.merge("listChanged" => true))
+      JSON.generate(answer)
+    rescue JSON::ParserError
+      body
+    end
+
+    # True once for each change of version. Quiet about anything it cannot ask or read.
+    def look_for_update
+      return false unless @connected_version && Time.now - @last_check >= (Gembani.env("UPDATE_CHECK_SECONDS") || UPDATE_CHECK_SECONDS).to_f
+
+      @last_check = Time.now
+      params = @initialize_params.is_a?(Hash) ? @initialize_params : { "protocolVersion" => "2025-03-26", "capabilities" => {}, "clientInfo" => { "name" => PROGRAM } }
+      response = @server.mcp(JSON.generate("jsonrpc" => "2.0", "id" => "#{PROGRAM}-version", "method" => "initialize", "params" => params))
+      return false unless response.code.to_i == 200
+
+      now = JSON.parse(response.body.to_s).dig("result", "serverInfo", "version")&.to_s
+      return false if now.nil? || now == @known_version
+
+      @known_version = now
+      @update_notice = "Factory was updated since this session connected (#{@connected_version} → #{now}). Your tool list and instructions may be stale: reconnect (in Claude Code, /mcp) to read the current ones."
+      true
+    rescue Problem, JSON::ParserError, NoMethodError
+      false
+    end
+
+    def notify_tools_changed
+      @output.puts(JSON.generate("jsonrpc" => "2.0", "method" => "notifications/tools/list_changed"))
+    end
+
+    # The line goes in as one more text item after the server's own content, once.
+    def with_update_notice(body)
+      answer = JSON.parse(body)
+      content = answer.dig("result", "content")
+      return body unless content.is_a?(Array)
+
+      answer["result"]["content"] = content + [ { "type" => "text", "text" => @update_notice } ]
+      @update_notice = nil
+      JSON.generate(answer)
+    rescue JSON::ParserError
+      body
     end
 
     # start_run with factory_file: the file is read and kept (Trials), with the agent files beside
@@ -1783,7 +1877,7 @@ module Gembani
       chosen ||= free_port
       say.call("Port #{kept} is taken by something else: gembani's Paneyard moves to #{chosen} (a session started on #{kept} loses Paneyard's tools).") if kept && kept.positive? && kept != chosen
       FileUtils.mkdir_p(state)
-      File.write(port_file, "#{chosen}\n")
+      Gembani.write_file(port_file, "#{chosen}\n")
       chosen
     end
 
@@ -1812,7 +1906,7 @@ module Gembani
       pid = Process.spawn(environment(chosen), ruby, File.join(checkout, "bin", "production"), chdir: checkout, pgroup: true, unsetenv_others: true,
         in: File::NULL, out: log, err: log)
       log.close
-      File.write(pid_file, "#{pid}\n")
+      Gembani.write_file(pid_file, "#{pid}\n")
       seconds = (Gembani.env("PANEYARD_START_SECONDS") || START_SECONDS).to_f
       deadline = Time.now + seconds
       until answers?(url(chosen))
@@ -1828,8 +1922,8 @@ module Gembani
         end
         sleep 0.2
       end
-      File.write(File.join(state, "url"), "#{url(chosen)}\n")
-      File.write(running_file, JSON.generate("commit" => commit, "pid" => pid, "port" => chosen, "url" => url(chosen), "started_at" => Time.now.utc.iso8601))
+      Gembani.write_file(File.join(state, "url"), "#{url(chosen)}\n")
+      Gembani.write_file(running_file, JSON.generate("commit" => commit, "pid" => pid, "port" => chosen, "url" => url(chosen), "started_at" => Time.now.utc.iso8601))
       said = process_backend(url(chosen))
       say.call("Paneyard #{short} answers at #{url(chosen)} (#{slots} job slots, process backend#{"; #{said}" if said}); its log: #{log_file}")
       pid
@@ -2031,11 +2125,12 @@ module Gembani
       @paneyard.install!(method(:say))
       start(:paneyard)
       start(:machine) if @children[:paneyard] # the agent starts once its Paneyard answers
-      until @stopping
+      until @stopping || @moving
         sleep 0.2
-        %i[paneyard machine].each { |which| check(which) unless @stopping }
+        %i[paneyard machine].each { |which| check(which) unless @stopping || @moving }
       end
       stop
+      @moving ? :move : nil
     end
 
     private
@@ -2071,7 +2166,7 @@ module Gembani
       pid = Process.spawn(env, *@machine, in: File::NULL)
       if @pid_file
         FileUtils.mkdir_p(File.dirname(@pid_file))
-        File.write(@pid_file, "#{pid}\n")
+        Gembani.write_file(@pid_file, "#{pid}\n")
       end
       pid
     end
@@ -2092,6 +2187,10 @@ module Gembani
         return unless Process.waitpid(pid, Process::WNOHANG)
 
         status = $?
+        if which == :machine && status.exitstatus == MOVE_STATUS
+          @moving = true # a newer gembani, and nothing running: `run` returns :move once both are stopped
+          return
+        end
         @paneyard.stop_group(pid) if which == :paneyard # what it left running in its group
         wait = later(which)
         say("#{name_of(which)} ended (#{status.exitstatus ? "exit #{status.exitstatus}" : "signal #{status.termsig}"}): starting it again in #{wait} seconds.")
@@ -2104,7 +2203,8 @@ module Gembani
     end
 
     def stop
-      say("Stopping: the machine agent, then Paneyard #{@paneyard.short} (its agent sessions go on).")
+      say(@moving ? "Moving to a newer #{PROGRAM}: Paneyard #{@paneyard.short} is stopped (its agent sessions go on) and `#{PROGRAM} work` starts again." :
+        "Stopping: the machine agent, then Paneyard #{@paneyard.short} (its agent sessions go on).")
       if (pid = @children[:machine])
         begin
           Process.kill("TERM", pid)
@@ -3724,6 +3824,100 @@ module Gembani
   # `gembani work` runs it (as `gembani machine`, not in USAGE) and starts it again when it
   # ends (Supervisor); nothing of Lab's is read or needed.
   # ==========================================================================================
+  # Whether a newer gembani than the one running is there for the program `work` was started
+  # as, and how to run it. Two ways a machine has it:
+  # - an installed copy (`update`, install.sh): the version the server serves now (GET
+  #   /client/gembani); moving replaces this file with it, as `update` does, then runs it.
+  #   A copy inside a git checkout is never replaced: there is nothing to notice.
+  # - Lab's own machine: this file is <lab>/tmp/client/gembani, which Lab's bin/gembani writes
+  #   from origin main of the gembani clone and runs. That wrapper is the program it was started
+  #   as: `bin/gembani version` writes the file again and says the version it now runs, and
+  #   moving runs `bin/gembani work` again.
+  class Movement
+    # `paneyard`: gembani's own Paneyard that `work` runs beside the agent (MachineRole::Paneyard),
+    # which moving stops and starts again; nil when `work` runs none.
+    attr_accessor :paneyard
+
+    def initialize(program: File.realpath(__FILE__), running: VERSION, server: nil)
+      @program = program
+      @running = running
+      @server = server
+    end
+
+    # Jobs queued or running in that Paneyard, the agent's or not: moving waits for none, as
+    # `update` does before it restarts it. 0 with no Paneyard, or one that does not answer.
+    def busy
+      @paneyard ? @paneyard.in_flight : 0
+    end
+
+    # The newer version's number, or nil (none, or it could not be asked: tried again later).
+    def newer
+      found = wrapper ? from_wrapper : from_server
+      found if found && Gem::Version.correct?(found) && Gem::Version.new(found) > Gem::Version.new(@running)
+    rescue StandardError, Timeout::Error
+      nil
+    end
+
+    # Puts the newer program where it runs from (nothing to do for Lab's wrapper: `newer` did).
+    def prepare!
+      return if wrapper
+
+      body = @server.file("/client/#{PROGRAM}")
+      raise Problem, "What the server sent is not #{PROGRAM}." unless body[/^\s*VERSION = "([^"]+)"/, 1]
+
+      Program.replace(@program, body, like: @program)
+      Open3.capture2e(RbConfig.ruby, @program, "skill") # the skill moves with the program, as in `update`
+    end
+
+    # What `work` becomes, given its own arguments.
+    def command(arguments)
+      wrapper ? [ RbConfig.ruby, wrapper, *arguments ] : [ RbConfig.ruby, @program, *arguments ]
+    end
+
+    private
+
+    def wrapper
+      return unless @program.end_with?("/tmp/client/gembani")
+
+      file = File.join(File.dirname(@program, 3), "bin", PROGRAM)
+      file if File.file?(file)
+    end
+
+    def from_wrapper
+      out, _, status = Timeout.timeout(120) { Open3.capture3(RbConfig.ruby, wrapper, "version") }
+      out.lines.first.to_s.strip if status.success?
+    end
+
+    def from_server
+      return unless @server
+
+      _, tracked = Open3.capture2e("git", "-C", File.dirname(@program), "ls-files", "--error-unmatch", File.basename(@program))
+      return if tracked.success?
+
+      @server.file("/client/#{PROGRAM}")[/^\s*VERSION = "([^"]+)"/, 1]
+    end
+  end
+
+  # A program file replaced whole: written beside it, checked, then renamed over it, so it is
+  # the old one or the new one, never half of either.
+  module Program
+    def self.replace(target, body, like:)
+      fresh = File.join(File.dirname(target), ".#{File.basename(target)}.#{Process.pid}")
+      begin
+        File.open(fresh, File::WRONLY | File::CREAT | File::EXCL, 0o755) { |out| out.write(body) }
+        checked, status = Open3.capture2e(RbConfig.ruby, "-c", fresh)
+        raise Problem, "What the server sent does not run here: #{checked.strip}" unless status.success?
+
+        File.chmod(File.stat(File.exist?(target) ? target : like).mode & 0o777 | 0o500, fresh)
+        File.rename(fresh, target)
+      rescue SystemCallError => error
+        raise Problem, "#{target} could not be replaced: #{error.message}"
+      ensure
+        FileUtils.rm_f(fresh)
+      end
+    end
+  end
+
   module MachineRole
     STATE_FILE = "~/.local/state/factory/machine.json"
 
@@ -4002,6 +4196,15 @@ module Gembani
         call("list_runs", workspace: workspace, includeFinished: true, limit: limit).fetch("runs")
       end
 
+      # Jobs queued or running here: what list_runs counts as in flight (its capacity) or lists
+      # as active. 0 when it does not answer.
+      def in_flight
+        found = call("list_runs", {})
+        [ found.dig("capacity", "in_flight").to_i, Array(found["runs"]).size ].max
+      rescue Error
+        0
+      end
+
       # Every registered workspace, as list_workspaces answers.
       def list_workspaces
         call("list_workspaces").fetch("workspaces")
@@ -4167,6 +4370,8 @@ module Gembani
         found["paneyard"].merge!("bundled" => true, "version" => bundled) if bundled
         # A start_run with factory_file (Trials): its check's command is read from a copy here.
         found["trials"] = true
+        # The gembani this machine runs, for the Machines page; moving_to is added while it waits to move to a newer one.
+        found["gembani"] = { "version" => VERSION }
         # push_branch and add_to_branch take `work_ref`: a run's work kept on origin beside its branches (Repositories::WORK).
         found["work_refs"] = true
         # queue_job's and run_check's `inputs` take `files`: the files of the results taken, fetched here (InputFiles).
@@ -4883,7 +5088,21 @@ module Gembani
       # pid is written down, for stop!.
       def self.run_line(command_file, pid_file, serve:)
         line = "CODE_DIR=\"$code_dir\" timeout --kill-after=30 #{serve ? SERVE_TIMEOUT : TIMEOUT} sh #{command_file.shellescape}"
-        serve ? "#{line} &\necho $! > #{pid_file.shellescape}\nwait $!" : line
+        serve ? "#{line} &\necho $! > #{pid_file.shellescape}.tmp && mv #{pid_file.shellescape}.tmp #{pid_file.shellescape}\nwait $!" : line
+      end
+
+      # The shell line that says how a check ended: the code goes to a temporary file, which is
+      # renamed to the status file, so `state` never meets the file empty or half written.
+      def self.status_line(code, status_file)
+        "echo #{code} > #{status_file.shellescape}.tmp && mv #{status_file.shellescape}.tmp #{status_file.shellescape}"
+      end
+
+      # What a status file's text says: "passed" (0), "failed" (any other whole exit code), or nil
+      # while it is not a whole line ending in a newline with an integer (still being written).
+      def self.verdict(text)
+        return unless text.to_s.match?(/\A\d+\n\z/)
+
+        text.to_i.zero? ? "passed" : "failed"
       end
 
       def initialize(root:)
@@ -4900,21 +5119,21 @@ module Gembani
       def start!(key, source:, command:, commit:, base_branch:, serve: false, inputs: nil)
         directory = directory(key)
         FileUtils.mkdir_p(directory)
-        FileUtils.rm_f([ file(key, "status"), file(key, "log"), file(key, "pid"), file(key, "port"), file(key, "command.pid") ])
-        File.write(file(key, "port"), self.class.free_port.to_s) if serve
+        FileUtils.rm_f([ file(key, "status"), file(key, "status.tmp"), file(key, "command.pid.tmp"), file(key, "log"), file(key, "pid"), file(key, "port"), file(key, "command.pid") ])
+        Gembani.write_file(file(key, "port"), self.class.free_port.to_s) if serve
         File.write(file(key, "command.sh"), "#{command}\n")
         File.write(file(key, "run.sh"), <<~SH)
           code_dir=#{file(key, 'code').shellescape}
           rm -rf "$code_dir"
           { git clone --quiet --shared --no-checkout "$REPO" "$code_dir" && git -C "$code_dir" checkout --quiet --detach "$COMMIT"; } ||
-            { echo "could not check out $COMMIT"; rm -rf "$code_dir"; echo 2 > #{file(key, 'status').shellescape}; exit 2; }
+            { echo "could not check out $COMMIT"; rm -rf "$code_dir"; #{self.class.status_line("2", file(key, 'status'))}; exit 2; }
           cd "$code_dir"
           mkdir -p "$FACTORY_OUT"
           #{self.class.run_line(file(key, 'command.sh'), file(key, 'command.pid'), serve: serve).gsub("\n", "\n          ")}
           code=$?
           cd / && rm -rf "$code_dir"
           echo "exit status: $code"
-          echo "$code" > #{file(key, 'status').shellescape}
+          #{self.class.status_line('"$code"', file(key, 'status'))}
         SH
         FileUtils.rm_rf(file(key, "out"))
         own = ENV.keys.grep(OWN_SETTINGS).map { |name| [ name, nil ] }.to_h
@@ -4923,7 +5142,7 @@ module Gembani
                                 "GIT_TERMINAL_PROMPT" => "0", "RAILS_ENV" => nil, "FACTORY_PORT" => port && port.to_s)
         pid = Process.spawn(environment, "sh", file(key, "run.sh"), chdir: directory, pgroup: true,
                             in: File::NULL, out: [ file(key, "log"), "a" ], err: [ :child, :out ])
-        File.write(file(key, "pid"), pid.to_s)
+        Gembani.write_file(file(key, "pid"), pid.to_s)
         Process.detach(pid)
       rescue SystemCallError => error
         raise Error, error.message
@@ -4931,14 +5150,21 @@ module Gembani
 
       # "running", "passed", "failed" or "interrupted" (it stopped without saying).
       def state(key)
-        status = file(key, "status")
-        return (File.read(status).strip == "0" ? "passed" : "failed") if File.exist?(status)
-        return "interrupted" unless File.exist?(file(key, "pid"))
+        ended(key) || begin
+          return "interrupted" unless File.exist?(file(key, "pid"))
 
-        Process.kill(0, Integer(File.read(file(key, "pid")).strip))
-        "running"
-      rescue Errno::ESRCH, Errno::EPERM, ArgumentError
-        File.exist?(status) ? state(key) : "interrupted"
+          Process.kill(0, Integer(File.read(file(key, "pid")).strip))
+          "running"
+        rescue Errno::ESRCH, Errno::EPERM, ArgumentError
+          ended(key) || "interrupted"
+        end
+      end
+
+      # "passed" or "failed" once the status file holds a whole exit code, else nil.
+      def ended(key)
+        self.class.verdict(File.read(file(key, "status")))
+      rescue Errno::ENOENT
+        nil
       end
 
       # The end of what it said.
@@ -5276,13 +5502,17 @@ module Gembani
       DISK_EVERY = 60
       BUDGET_EVERY = 60
       TRIALS_EVERY = 3600
+      NEWER_EVERY = 60
 
       # `disk`: how much room there is ({ "free", "size" } in bytes, or nil), told to the
       # server with each call in. `repositories` and `checks`: the machine's clones and its
       # checks, when it keeps them (nil: it keeps none, and says it looked at none).
       # `trials`: the copies of factory.yml kept for trial runs, whose old ones it removes.
+      # `movement`: when `work` runs this agent (Movement; nil: it does not move). Once it finds a
+      # newer gembani it takes no more work, and `run` returns :move as soon as nothing it started runs.
       def initialize(server:, state:, worker: Worker.new, repositories: nil, checks: nil, capabilities: -> { Capabilities.discover },
-                     disk: -> { nil }, log: ->(line) { puts line }, trials: nil)
+                     disk: -> { nil }, log: ->(line) { puts line }, trials: nil, movement: nil)
+        @movement = movement
         @disk = disk
         @repositories = repositories
         @checks = checks
@@ -5301,6 +5531,7 @@ module Gembani
           begin
             turn
             @failed = nil
+            return :move if @move_ready
           rescue StandardError => error
             said = MachineRole.cut("#{error.class}: #{error.message}", 300)
             say("this turn failed (#{said}); trying again") unless said == @failed
@@ -5312,16 +5543,20 @@ module Gembani
 
       def turn
         @state.save if @state.unsaved? # a write that failed is tried again every turn
+        look_for_newer
         report_capabilities
         flush
-        asked = @server.claim(looked: (@repositories && @repositories.looked) || {}, disk: disk)
-        take_commands(asked.fetch("commands"))
-        report_budget(asked["budget_drivers"])
-        sync_repositories(asked["repositories"])
-        sweep_trials
+        unless @moving # once it will move, it takes nothing new: what is queued waits for the new version
+          asked = @server.claim(looked: (@repositories && @repositories.looked) || {}, disk: disk)
+          take_commands(asked.fetch("commands"))
+          report_budget(asked["budget_drivers"])
+          sync_repositories(asked["repositories"])
+          sweep_trials
+        end
         watch
         watch_checks
         flush
+        ready_to_move
         say("server is back") if @away
         @away = false
       rescue ServerClient::Unreachable => error
@@ -5332,6 +5567,36 @@ module Gembani
       end
 
       private
+
+      # Once a minute, until one is found: is there a newer gembani for the program `work` was
+      # started as? Found, it is said and told to the server (capabilities), and nothing new is taken.
+      def look_for_newer
+        return if !@movement || @moving || (@newer_at && @newer_at > Time.now - NEWER_EVERY)
+
+        @newer_at = Time.now
+        found = @movement.newer or return
+        @moving = found
+        @capabilities_at = nil # told at once
+        say("gembani #{found} is there (this is #{VERSION}): taking no new work; it moves once no job or check runs")
+      end
+
+      # Moving once nothing this agent started runs: no job followed, no check watched, and
+      # everything it said has reached the server.
+      def ready_to_move
+        return unless @moving && @state.watching.empty? && (@state["checks"] || {}).empty? && @state.outbox.empty?
+
+        # Moving restarts gembani's own Paneyard: not while a job is queued or running there, one
+        # this agent does not follow included (queued by hand, or by an agent before it).
+        busy = @movement.busy
+        if busy.positive?
+          say("#{busy} job#{'s' if busy != 1} queued or running in Paneyard: it moves once they have ended") unless busy == @busy_said
+          @busy_said = busy
+          return
+        end
+
+        say("nothing runs: moving to gembani #{@moving}")
+        @move_ready = true
+      end
 
       # Looked at once a minute; said here when it becomes low and when it is not any more.
       def disk
@@ -5546,6 +5811,7 @@ module Gembani
 
         @capabilities_at = Time.now
         found = @capabilities.call
+        found = found.merge("gembani" => found.fetch("gembani", {}).merge("moving_to" => @moving)) if @moving
         digest = Digest::SHA256.hexdigest(JSON.generate(found))
         return if digest == @state["capabilities"]
 
@@ -5556,7 +5822,7 @@ module Gembani
 
     # `gembani machine`: the agent as bin/machine ran it, from this machine's settings. Runs
     # until it is stopped.
-    def self.run(settings, out: $stdout)
+    def self.run(settings, out: $stdout, movement: nil)
       raise Problem, "This machine is not signed in to Factory: run `#{PROGRAM} setup` (or `#{PROGRAM} login`)." unless settings.connected?
 
       out.sync = true
@@ -5579,11 +5845,12 @@ module Gembani
       checks = Checks.new(root: File.expand_path(Gembani.env("CHECKS") || Checks::DIRECTORY))
       trials = Trials.new
       server = ServerClient.new(url: settings.url, token: settings.token)
+      movement.paneyard = Paneyard.new(url: paneyard_url, timeout: 10) if movement && bundled && paneyard_url
       worker = Worker.new(paneyard: Paneyard.new(url: paneyard_url, timeout: 30), repositories: repositories, checks: checks, workspaces: workspaces,
                           bundled: !bundled.nil?, before: before, trials: trials, server: server)
       Agent.new(server: server, state: state, worker: worker, repositories: repositories, checks: checks,
                 capabilities: -> { Capabilities.discover(paneyard: Paneyard.new(url: paneyard_url, timeout: 5), bundled: bundled) },
-                disk: -> { Disk.measure(state_file) }, log: ->(line) { out.puts line }, trials: trials).run
+                disk: -> { Disk.measure(state_file) }, log: ->(line) { out.puts line }, trials: trials, movement: movement).run
     end
   end
 
@@ -5636,7 +5903,8 @@ module Gembani
       when "work" then work
       when "preview" then preview
       when "checkout" then checkout
-      when "machine" then MachineRole.run(@settings, out: @out) # not in USAGE: what `work` runs beside its Paneyard
+      when "machine" # not in USAGE: what `work` runs beside its Paneyard; it ends with MOVE_STATUS to ask `work` to move
+        exit MOVE_STATUS if MachineRole.run(@settings, out: @out, movement: (movement if Gembani.env("WORK_MOVES") == "1")) == :move
       when "version", "--version" then @out.puts VERSION
       else
         @out.puts USAGE
@@ -5798,19 +6066,7 @@ module Gembani
         return paneyard_follows(target, newer, replaced: false)
       end
 
-      fresh = File.join(File.dirname(target), ".#{File.basename(target)}.#{Process.pid}")
-      begin
-        File.open(fresh, File::WRONLY | File::CREAT | File::EXCL, 0o755) { |out| out.write(body) }
-        checked, status = Open3.capture2e(RbConfig.ruby, "-c", fresh)
-        raise Problem, "What the server sent does not run here: #{checked.strip}" unless status.success?
-
-        File.chmod(File.stat(File.exist?(target) ? target : running).mode & 0o777 | 0o500, fresh)
-        File.rename(fresh, target)
-      rescue SystemCallError => error
-        raise Problem, "#{target} could not be replaced: #{error.message}"
-      ensure
-        FileUtils.rm_f(fresh)
-      end
+      Program.replace(target, body, like: running)
       if target == running
         @out.puts "Updated #{PROGRAM} from #{VERSION} to #{newer} (#{target})."
       else
@@ -6241,10 +6497,7 @@ module Gembani
     def jobs_in_flight(running)
       return 0 unless running && running["url"]
 
-      found = MachineRole::Paneyard.new(url: running["url"], timeout: 10).call("list_runs", {})
-      [ found.dig("capacity", "in_flight").to_i, Array(found["runs"]).size ].max
-    rescue MachineRole::Paneyard::Error
-      0
+      MachineRole::Paneyard.new(url: running["url"], timeout: 10).in_flight
     end
 
     # `work --prepare`: the pinned Paneyard installed, nothing started (what `update` runs with the new program).
@@ -6294,13 +6547,36 @@ module Gembani
       utf8_locale!
       pid_file = File.join(machine_state_directory, "machine.pid")
       unless bundled # this machine's own Paneyard: the agent alone, in this process
-        File.write(pid_file, "#{Process.pid}\n")
-        return MachineRole.run(@settings, out: @out)
+        Gembani.write_file(pid_file, "#{Process.pid}\n")
+        return move_to_newer if MachineRole.run(@settings, out: @out, movement: movement) == :move
+        return
       end
 
       own = OwnPaneyard.new
-      environment = { "GEMBANI_URL" => @settings.url, "GEMBANI_TOKEN" => @settings.token }
-      Supervisor.new(paneyard: own, machine: machine_command, environment: environment, before: paneyard_before(own), pid_file: pid_file, out: @out).run
+      environment = { "GEMBANI_URL" => @settings.url, "GEMBANI_TOKEN" => @settings.token, "GEMBANI_WORK_MOVES" => "1" }
+      moved = Supervisor.new(paneyard: own, machine: machine_command, environment: environment, before: paneyard_before(own), pid_file: pid_file, out: @out).run
+      move_to_newer if moved == :move
+    end
+
+    def movement
+      Movement.new(server: server)
+    end
+
+    # `work` becomes the newer gembani, in this same process (so under a service or a nohup it is
+    # the same pid): its lock is let go, and the newer one takes it, the pid file and Paneyard again
+    # (a Paneyard already running is stopped by now; its runs are followed as after any restart).
+    def move_to_newer
+      moving = movement
+      begin
+        moving.prepare!
+      rescue Problem => error
+        @out.puts "#{PROGRAM} could not be replaced (#{error.message}): `#{PROGRAM} work` starts again as it was."
+      end
+      arguments = @arguments - %w[--bundled --own-paneyard]
+      @out.puts "#{Time.now.strftime('%H:%M:%S')} Starting again: #{moving.command(arguments).join(' ')}"
+      @out.flush
+      @work_lock&.close
+      exec(*moving.command(arguments))
     end
 
     def service

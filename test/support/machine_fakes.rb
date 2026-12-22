@@ -74,6 +74,8 @@ class FakeFactory
   attr_accessor :down, :deaf
   # `hand_again`: commands are handed out even once answered (as to a machine whose answer the server never got).
   attr_accessor :hand_again
+  # `client`: the program it serves at /client/gembani (nil: none).
+  attr_accessor :client
 
   def initialize
     @requests = []
@@ -138,6 +140,7 @@ class FakeFactory
       @uploads << query.merge("bytes" => body, "route" => route)
       [ "204 No Content", "text/plain", "" ]
     else
+      return [ "200 OK", "text/plain", client ] if method == "GET" && route == "/client/gembani" && client
       if method == "GET" && (result = route[%r{\A/machine/results/(\d+)/files\z}, 1])
         bytes = result_files[[ result.to_i, query["path"] ]] or return json(404, "error" => "result #{result} has no file #{query['path']}")
         return [ "200 OK", "application/octet-stream", bytes, { "X-Sha256" => Digest::SHA256.hexdigest(bytes) } ]

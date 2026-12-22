@@ -218,6 +218,7 @@ class GembaniPaneyardTest < ClientTest
   test "update does not restart a Paneyard that has a job queued or running, and does once none is" do
     File.write(@file, "GEMBANI_PANEYARD=bundled\n", mode: "a")
     File.write(@client, File.read(@client).sub(/VERSION = "[^"]+"/, 'VERSION = "2.3"'))
+    @served = File.read(@client) # until `update` below, the server serves the version that runs: `work` does not move by itself here
     start_work
     wait_for(/Paneyard #{@first[0, 12]} answers/)
     storage = File.join(@state, "storage")

@@ -349,6 +349,48 @@ class MachineChecksTest < ClientTest
     assert_not @server.kinds.include?("check")
   end
 
+  test "a status file that is empty or partial is still running, a whole exit code decides" do
+    assert_nil Role::Checks.verdict("")
+    assert_nil Role::Checks.verdict("0")
+    assert_nil Role::Checks.verdict("1")
+    assert_nil Role::Checks.verdict("\n")
+    assert_equal "passed", Role::Checks.verdict("0\n")
+    assert_equal "failed", Role::Checks.verdict("1\n")
+    assert_equal "failed", Role::Checks.verdict("124\n")
+
+    directory = File.join(@checks_root, "check-step-1")
+    FileUtils.mkdir_p(directory)
+    File.write(File.join(directory, "pid"), Process.pid.to_s)
+    File.write(File.join(directory, "status"), "")
+    assert_equal "running", checks.state("check-step-1")
+    File.write(File.join(directory, "status"), "0")
+    assert_equal "running", checks.state("check-step-1")
+    File.write(File.join(directory, "status"), "0\n")
+    assert_equal "passed", checks.state("check-step-1")
+    File.write(File.join(directory, "status"), "1\n")
+    assert_equal "failed", checks.state("check-step-1")
+    File.write(File.join(directory, "status"), "")
+    File.delete(File.join(directory, "pid"))
+    assert_equal "interrupted", checks.state("check-step-1")
+  end
+
+  test "a check whose command is true is never read as failed while it ends" do
+    commit = @start
+    seen = []
+    200.times do |n|
+      key = "check-race-#{n % 4}"
+      checks.start!(key, source: @checkout, command: "true", commit: commit, base_branch: "main")
+      deadline = Time.now + 20
+      loop do
+        state = checks.state(key)
+        seen << state
+        break if state != "running" || Time.now > deadline
+      end
+    end
+    assert_empty seen - %w[running passed], "no check was reported failed or interrupted"
+    assert_includes seen, "passed"
+  end
+
   private
 
   def check_arguments(commit, name: "tests", key: "check-step-1")
