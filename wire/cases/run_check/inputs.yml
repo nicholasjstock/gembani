@@ -6,7 +6,7 @@ world:
     base: { files: { "README.md": "x\n" } }
   workspace: { paneyard/job-1: base }
   origin:
-    sim: { main: base, factory.yml: { commands: { later: 'sleep 2; echo "in=$(basename "${FACTORY_IN:-none}")"; test -z "$FACTORY_IN" || cat "$FACTORY_IN/make-512/notes/a.txt"', tests: 'echo "in=$(basename "${FACTORY_IN:-none}")"; test -z "$FACTORY_IN" || cat "$FACTORY_IN/make-512/notes/a.txt"' } } }
+    sim: { main: base, factory.yml: { commands: { later: 'sleep 3; echo "in=$(basename "${FACTORY_IN:-none}")"; test -z "$FACTORY_IN" || cat "$FACTORY_IN/make-512/notes/a.txt"', tests: 'sleep 1; echo "in=$(basename "${FACTORY_IN:-none}")"; test -z "$FACTORY_IN" || cat "$FACTORY_IN/make-512/notes/a.txt"' } } }
   server:
     result_files:
       "512": { "notes/a.txt": "from-the-result\n" }
@@ -42,7 +42,7 @@ then:
       ok: true
       result:
         started: true
-        run: echo "in=$(basename "${FACTORY_IN:-none}")"; test -z "$FACTORY_IN" || cat "$FACTORY_IN/make-512/notes/a.txt"
+        run: sleep 1; echo "in=$(basename "${FACTORY_IN:-none}")"; test -z "$FACTORY_IN" || cat "$FACTORY_IN/make-512/notes/a.txt"
         from: repository
 - event:
     kind: command_result
@@ -51,7 +51,7 @@ then:
       ok: true
       result:
         started: true
-        run: sleep 2; echo "in=$(basename "${FACTORY_IN:-none}")"; test -z "$FACTORY_IN" || cat "$FACTORY_IN/make-512/notes/a.txt"
+        run: sleep 3; echo "in=$(basename "${FACTORY_IN:-none}")"; test -z "$FACTORY_IN" || cat "$FACTORY_IN/make-512/notes/a.txt"
         from: repository
 - upload:
     check: check-step-1
