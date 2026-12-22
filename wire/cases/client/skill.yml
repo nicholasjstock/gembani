@@ -1,0 +1,20 @@
+says: the skill is the server's file, fetched with no token, and written for Claude Code
+kind: call
+since: "2.17"
+world: { signed_in: true }
+run: { argv: [skill] }
+calls:
+  - request:
+      method: GET
+      path: /client/skills/gembani
+      headers: { x-gembani-client: $client_version }
+      body: null
+    answer: { status: 200, text: "a skill\n" }
+then:
+  exit: 0
+  output: |
+    Wrote the gembani skill for Claude Code: <sandbox>/home/.claude/skills/gembani/SKILL.md.
+    Codex is not on this machine: no skill was written for it.
+  settings:
+    GEMBANI_URL: "<server>"
+    GEMBANI_TOKEN: fm_example

@@ -1,0 +1,32 @@
+says: status asks the server for its current and oldest supported version, and says to update when this one is older
+kind: call
+since: "2.17"
+world: { signed_in: true }
+run: { argv: [status], program: copy }
+calls:
+  - request:
+      method: GET
+      path: /client/version
+      headers: { x-gembani-client: $client_version }
+      body: null
+    answer: { status: 200, body: { version: "99.0", oldest: "98.0" } }
+  - request:
+      method: GET
+      path: /machine/repositories
+      headers: { authorization: Bearer fm_example, x-gembani-client: $client_version }
+      body: null
+    answer: { status: 404, body: {} }
+  - request:
+      method: GET
+      path: /machine/repositories
+      headers: { authorization: Bearer fm_example, x-gembani-client: $client_version }
+      body: null
+    answer: { status: 404, body: {} }
+then:
+  exit: 0
+  output_lines:
+    - "  An update is available: 99.0. Run `gembani update`."
+    - "  The server no longer accepts this version (98.0 or newer): run `gembani update`."
+  settings:
+    GEMBANI_URL: "<server>"
+    GEMBANI_TOKEN: fm_example

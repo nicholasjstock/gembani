@@ -1,0 +1,35 @@
+says: gembani mcp looks at the projects once, passes each message on to the server's /mcp with the machine's token (adding what only it has), and answers only a message that has an id
+kind: call
+since: "2.17"
+world: { signed_in: true }
+run:
+  argv: [mcp]
+  stdin:
+    - { jsonrpc: "2.0", id: 1, method: initialize, params: { protocolVersion: "2025-03-26" } }
+    - { jsonrpc: "2.0", method: notifications/initialized }
+calls:
+  - request:
+      method: GET
+      path: /machine/repositories
+      headers: { authorization: Bearer fm_example, x-gembani-client: $client_version }
+      body: null
+    answer: { status: 200, body: { machine: example-machine, repositories: [] } }
+  - request:
+      method: POST
+      path: /mcp
+      headers: { authorization: Bearer fm_example, content-type: application/json, x-gembani-client: $client_version }
+      body: { jsonrpc: "2.0", id: 1, method: initialize, params: { protocolVersion: "2025-03-26" } }
+    answer: { status: 200, body: { jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-03-26", serverInfo: { name: factory, version: "7" } } } }
+  - request:
+      method: POST
+      path: /mcp
+      headers: { authorization: Bearer fm_example, content-type: application/json, x-gembani-client: $client_version }
+      body: { jsonrpc: "2.0", method: notifications/initialized }
+    answer: { status: 202, body: {} }
+then:
+  exit: 0
+  output: |
+    {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"factory","version":"7"},"capabilities":{"tools":{"listChanged":true}}}}
+  settings:
+    GEMBANI_URL: "<server>"
+    GEMBANI_TOKEN: fm_example
