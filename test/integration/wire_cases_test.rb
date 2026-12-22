@@ -278,7 +278,10 @@ class WireCasesTest < ClientTest
         end
       end
       tree = git(forge, "write-tree", env: env)
-      @labels[label] = git(forge, "commit-tree", tree, *([ "-p", parent ] if parent), "-m", label, env: env)
+      # A commit may say its `message`, `date` and `author`, so that it has the hash a machine makes from the same data.
+      env = env.merge("GIT_AUTHOR_DATE" => spec["date"], "GIT_COMMITTER_DATE" => spec["date"], "GIT_AUTHOR_NAME" => spec.dig("author", "name"), "GIT_COMMITTER_NAME" => spec.dig("author", "name"),
+                      "GIT_AUTHOR_EMAIL" => spec.dig("author", "email"), "GIT_COMMITTER_EMAIL" => spec.dig("author", "email")).compact if spec["date"]
+      @labels[label] = git(forge, "commit-tree", tree, *([ "-p", parent ] if parent), "-m", spec["message"] || label, env: env)
     end
     world.fetch("commits").each_key { |label| build.(label) }
     @forge = forge

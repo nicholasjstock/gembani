@@ -29,11 +29,12 @@ then:
           herdr: false
         trials: true
         gembani:
-          version: '2.17'
+          version: $client_version
         work_refs: true
         input_files: true
         check_output: true
         pull_requests: true
+        files_commit: true
 - event:
     kind: refs
     payload:
