@@ -122,6 +122,17 @@ module Gembani
 
   class Problem < StandardError; end
 
+  # A file another process or turn may read at any moment: written whole to a temporary file
+  # beside it, then renamed into place (atomic on one filesystem), so a reader sees the old
+  # file or the new one, never an empty or half-written one.
+  def self.write_file(path, text)
+    fresh = "#{path}.#{Process.pid}.#{Thread.current.object_id}.tmp"
+    File.write(fresh, text)
+    File.rename(fresh, path)
+  ensure
+    FileUtils.rm_f(fresh) if fresh
+  end
+
   # What an older version (named factory) kept where this one keeps it now, moved once:
   # renamed, never copied, never over something already at the new place, and a link left
   # at the old place so sessions and tools that know it keep working (for one version).
@@ -631,7 +642,7 @@ module Gembani
       entry.merge!(work.slice("run_id", "result_id", "result_name")) if work
       entry["pull_request"] = ref[%r{\Arefs/pull/(\d+)/head\z}, 1].to_i if ref.start_with?("refs/pull/")
       entry["branch"] = ref.sub(%r{\Arefs/heads/}, "") if ref.start_with?("refs/heads/")
-      File.write(File.join(directory, "preview.json"), JSON.pretty_generate(entry))
+      Gembani.write_file(File.join(directory, "preview.json"), JSON.pretty_generate(entry))
       unless answers?(port, pid, wait)
         ended = alive?(entry) ? "" : " (it ended)"
         stop_one(entry)
@@ -644,7 +655,11 @@ module Gembani
     # moved on GitHub since it started (`moved_to`), when that can be asked.
     def list(look: true)
       Dir.glob(File.join(root, "*", "preview.json")).sort.map do |file|
-        entry = JSON.parse(File.read(file))
+        entry = begin
+          JSON.parse(File.read(file))
+        rescue SystemCallError, JSON::ParserError
+          next # being written (or just removed): the next look sees it
+        end
         entry["running"] = alive?(entry)
         if look && !entry["result_id"] # a run's or a result's commit is exact: no head on GitHub to move
           now = begin
@@ -732,6 +747,8 @@ module Gembani
     def record(id)
       file = File.join(root, id, "preview.json")
       File.file?(file) ? JSON.parse(File.read(file)) : nil
+    rescue SystemCallError, JSON::ParserError
+      nil
     end
 
     def alive?(entry)
@@ -1783,7 +1800,7 @@ module Gembani
       chosen ||= free_port
       say.call("Port #{kept} is taken by something else: gembani's Paneyard moves to #{chosen} (a session started on #{kept} loses Paneyard's tools).") if kept && kept.positive? && kept != chosen
       FileUtils.mkdir_p(state)
-      File.write(port_file, "#{chosen}\n")
+      Gembani.write_file(port_file, "#{chosen}\n")
       chosen
     end
 
@@ -1812,7 +1829,7 @@ module Gembani
       pid = Process.spawn(environment(chosen), ruby, File.join(checkout, "bin", "production"), chdir: checkout, pgroup: true, unsetenv_others: true,
         in: File::NULL, out: log, err: log)
       log.close
-      File.write(pid_file, "#{pid}\n")
+      Gembani.write_file(pid_file, "#{pid}\n")
       seconds = (Gembani.env("PANEYARD_START_SECONDS") || START_SECONDS).to_f
       deadline = Time.now + seconds
       until answers?(url(chosen))
@@ -1828,8 +1845,8 @@ module Gembani
         end
         sleep 0.2
       end
-      File.write(File.join(state, "url"), "#{url(chosen)}\n")
-      File.write(running_file, JSON.generate("commit" => commit, "pid" => pid, "port" => chosen, "url" => url(chosen), "started_at" => Time.now.utc.iso8601))
+      Gembani.write_file(File.join(state, "url"), "#{url(chosen)}\n")
+      Gembani.write_file(running_file, JSON.generate("commit" => commit, "pid" => pid, "port" => chosen, "url" => url(chosen), "started_at" => Time.now.utc.iso8601))
       said = process_backend(url(chosen))
       say.call("Paneyard #{short} answers at #{url(chosen)} (#{slots} job slots, process backend#{"; #{said}" if said}); its log: #{log_file}")
       pid
@@ -2071,7 +2088,7 @@ module Gembani
       pid = Process.spawn(env, *@machine, in: File::NULL)
       if @pid_file
         FileUtils.mkdir_p(File.dirname(@pid_file))
-        File.write(@pid_file, "#{pid}\n")
+        Gembani.write_file(@pid_file, "#{pid}\n")
       end
       pid
     end
@@ -4883,7 +4900,21 @@ module Gembani
       # pid is written down, for stop!.
       def self.run_line(command_file, pid_file, serve:)
         line = "CODE_DIR=\"$code_dir\" timeout --kill-after=30 #{serve ? SERVE_TIMEOUT : TIMEOUT} sh #{command_file.shellescape}"
-        serve ? "#{line} &\necho $! > #{pid_file.shellescape}\nwait $!" : line
+        serve ? "#{line} &\necho $! > #{pid_file.shellescape}.tmp && mv #{pid_file.shellescape}.tmp #{pid_file.shellescape}\nwait $!" : line
+      end
+
+      # The shell line that says how a check ended: the code goes to a temporary file, which is
+      # renamed to the status file, so `state` never meets the file empty or half written.
+      def self.status_line(code, status_file)
+        "echo #{code} > #{status_file.shellescape}.tmp && mv #{status_file.shellescape}.tmp #{status_file.shellescape}"
+      end
+
+      # What a status file's text says: "passed" (0), "failed" (any other whole exit code), or nil
+      # while it is not a whole line ending in a newline with an integer (still being written).
+      def self.verdict(text)
+        return unless text.to_s.match?(/\A\d+\n\z/)
+
+        text.to_i.zero? ? "passed" : "failed"
       end
 
       def initialize(root:)
@@ -4900,21 +4931,21 @@ module Gembani
       def start!(key, source:, command:, commit:, base_branch:, serve: false, inputs: nil)
         directory = directory(key)
         FileUtils.mkdir_p(directory)
-        FileUtils.rm_f([ file(key, "status"), file(key, "log"), file(key, "pid"), file(key, "port"), file(key, "command.pid") ])
-        File.write(file(key, "port"), self.class.free_port.to_s) if serve
+        FileUtils.rm_f([ file(key, "status"), file(key, "status.tmp"), file(key, "command.pid.tmp"), file(key, "log"), file(key, "pid"), file(key, "port"), file(key, "command.pid") ])
+        Gembani.write_file(file(key, "port"), self.class.free_port.to_s) if serve
         File.write(file(key, "command.sh"), "#{command}\n")
         File.write(file(key, "run.sh"), <<~SH)
           code_dir=#{file(key, 'code').shellescape}
           rm -rf "$code_dir"
           { git clone --quiet --shared --no-checkout "$REPO" "$code_dir" && git -C "$code_dir" checkout --quiet --detach "$COMMIT"; } ||
-            { echo "could not check out $COMMIT"; rm -rf "$code_dir"; echo 2 > #{file(key, 'status').shellescape}; exit 2; }
+            { echo "could not check out $COMMIT"; rm -rf "$code_dir"; #{self.class.status_line("2", file(key, 'status'))}; exit 2; }
           cd "$code_dir"
           mkdir -p "$FACTORY_OUT"
           #{self.class.run_line(file(key, 'command.sh'), file(key, 'command.pid'), serve: serve).gsub("\n", "\n          ")}
           code=$?
           cd / && rm -rf "$code_dir"
           echo "exit status: $code"
-          echo "$code" > #{file(key, 'status').shellescape}
+          #{self.class.status_line('"$code"', file(key, 'status'))}
         SH
         FileUtils.rm_rf(file(key, "out"))
         own = ENV.keys.grep(OWN_SETTINGS).map { |name| [ name, nil ] }.to_h
@@ -4923,7 +4954,7 @@ module Gembani
                                 "GIT_TERMINAL_PROMPT" => "0", "RAILS_ENV" => nil, "FACTORY_PORT" => port && port.to_s)
         pid = Process.spawn(environment, "sh", file(key, "run.sh"), chdir: directory, pgroup: true,
                             in: File::NULL, out: [ file(key, "log"), "a" ], err: [ :child, :out ])
-        File.write(file(key, "pid"), pid.to_s)
+        Gembani.write_file(file(key, "pid"), pid.to_s)
         Process.detach(pid)
       rescue SystemCallError => error
         raise Error, error.message
@@ -4931,14 +4962,21 @@ module Gembani
 
       # "running", "passed", "failed" or "interrupted" (it stopped without saying).
       def state(key)
-        status = file(key, "status")
-        return (File.read(status).strip == "0" ? "passed" : "failed") if File.exist?(status)
-        return "interrupted" unless File.exist?(file(key, "pid"))
+        ended(key) || begin
+          return "interrupted" unless File.exist?(file(key, "pid"))
 
-        Process.kill(0, Integer(File.read(file(key, "pid")).strip))
-        "running"
-      rescue Errno::ESRCH, Errno::EPERM, ArgumentError
-        File.exist?(status) ? state(key) : "interrupted"
+          Process.kill(0, Integer(File.read(file(key, "pid")).strip))
+          "running"
+        rescue Errno::ESRCH, Errno::EPERM, ArgumentError
+          ended(key) || "interrupted"
+        end
+      end
+
+      # "passed" or "failed" once the status file holds a whole exit code, else nil.
+      def ended(key)
+        self.class.verdict(File.read(file(key, "status")))
+      rescue Errno::ENOENT
+        nil
       end
 
       # The end of what it said.
@@ -6294,7 +6332,7 @@ module Gembani
       utf8_locale!
       pid_file = File.join(machine_state_directory, "machine.pid")
       unless bundled # this machine's own Paneyard: the agent alone, in this process
-        File.write(pid_file, "#{Process.pid}\n")
+        Gembani.write_file(pid_file, "#{Process.pid}\n")
         return MachineRole.run(@settings, out: @out)
       end
 
