@@ -130,12 +130,47 @@ class MachineChecksTest < ClientTest
     ended = settle(machine, "check-step-7")
 
     assert_equal [ "passed", 2 ], ended.values_at("state", "files")
-    uploads = @server.uploads.map { |upload| upload.values_at("route", "key", "path", "bytes") }
+    uploads = @server.uploads.reject { |upload| upload["path"] == Role::Checks::OUTPUT }.map { |upload| upload.values_at("route", "key", "path", "bytes") }
     assert_equal [ [ "/machine/check_artifacts", "check-step-7", "players/one.txt", "played\n" ],
                    [ "/machine/check_artifacts", "check-step-7", "summary.json", "{\"ok\":true}\n" ] ], uploads, "regular files only: no link"
     upload_at = @server.requests.index { |request| request["path"].start_with?("/machine/check_artifacts") }
     said_at = @server.requests.index { |request| request["path"] == "/machine/events" && request["body"].include?("\"kind\":\"check\"") }
     assert upload_at < said_at, "the files go up first"
+  end
+
+  test "a check that prints more than the tail uploads its whole output, byte for byte, before it ends" do
+    publish("commands" => { "big" => 'echo FAILED-EARLY; seq 1 3000; echo kept > "$FACTORY_OUT/own.txt"; exit 1' })
+    machine = agent
+    machine.turn
+    @server.add_command("check-step-8", "run_check", check_arguments(@start, key: "check-step-8", name: "big"))
+    ended = settle(machine, "check-step-8")
+
+    assert_equal [ "failed", 1 ], ended.values_at("state", "files"), "files counts only $FACTORY_OUT's"
+    whole = File.binread(File.join(@checks_root, "check-step-8", "log"))
+    assert whole.length > 4000
+    assert_match "FAILED-EARLY", whole
+    assert_equal whole.scrub[-4000..-1], ended["log"], "the tail stays in the event"
+    up = only(@server.uploads.select { |upload| upload["path"] == Role::Checks::OUTPUT })
+    assert_equal whole, up["bytes"].b
+    assert_equal({ "path" => ".gembani/check-output.log", "bytes" => whole.bytesize, "sha256" => Digest::SHA256.hexdigest(whole) }, ended["output_file"])
+    assert_equal 1, @server.uploads.count { |upload| upload["path"] == "own.txt" }
+    upload_at = @server.requests.index { |request| request["path"].include?("check-output.log") }
+    said_at = @server.requests.index { |request| request["path"] == "/machine/events" && request["body"].include?("\"kind\":\"check\"") }
+    assert upload_at < said_at
+  end
+
+  test "when the whole output cannot be kept, it is said and the check still ends with its tail" do
+    publish("commands" => { "tests" => "echo tail-here" })
+    @server.refuse_path = Role::Checks::OUTPUT
+    machine = agent
+    machine.turn
+    @server.add_command("check-step-6", "run_check", check_arguments(@start, key: "check-step-6"))
+    ended = settle(machine, "check-step-6")
+
+    assert_equal "passed", ended["state"]
+    assert_match "tail-here", ended["log"]
+    assert_not ended.key?("output_file")
+    assert @said.any? { |line| line.include?("check-step-6: its whole output was not kept") }, @said.inspect
   end
 
   test "a run_check delivered twice starts the command once" do
@@ -254,7 +289,7 @@ class MachineChecksTest < ClientTest
     ended = @server.events.find { |event| event["kind"] == "check" }
     assert ended, File.read(out)
     assert_equal "passed", ended["payload"]["state"], File.read(out)
-    where = only(@server.uploads)["bytes"].strip
+    where = only(@server.uploads.select { |upload| upload["path"] == "where.txt" })["bytes"].strip
     assert where.start_with?(File.join(checks_dir, "check-step-9")), where
     assert_not File.exist?(File.join(ENV["HOME"], ".local", "share", "gembani", "previews")), "a run's check is not a preview"
   end
