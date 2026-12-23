@@ -403,6 +403,7 @@ class WireCasesTest < ClientTest
     paneyard.fetch("runs", {}).each do |id, own|
       @paneyard.runs[id] = { "runId" => id, "status" => "queued", "backend" => "process", "arguments" => { "workspace" => "sim" } }.merge(own)
     end
+    @paneyard.takes_files = paneyard["takes_files"] unless paneyard["takes_files"].nil?
     @paneyard.becomes = paneyard["queued_run"]
     @paneyard.commit = @labels[paneyard.dig("queued_run", "commit")]
     @paneyard.candidates = sha_of(paneyard.dig("queued_run", "candidates"))

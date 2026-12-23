@@ -78,10 +78,10 @@ registered repository of the workspace).
   `title`, `body`), `merges_as` (the commit a merge makes), `fails` (a `gh` subcommand such as
   `pr create`, and what it says when it fails), `login`, `signed_in`.
 * `paneyard`: `runs` (runs it already has, by id), `queued_run` (what a run queued there becomes:
-  `files` it ends with, saved as its artifacts, and the `commit` it ends at), `subscription_usage`.
+  `files` it ends with, saved as its artifacts, and the `commit` it ends at), `subscription_usage`, and `takes_files: false` (its `queue_run` takes no `files`, which a job's `brief` needs).
   Runs queued there are named `run-new-1`, `run-new-2`, ...
 * `server.budget_drivers`: drivers the server asks the budget of. `server.result_files`: the files of
-  results the server holds, `{ "512": { "notes/a.txt": "text" } }`, which a job's or a check's `inputs` name.
+  results the server holds, `{ "512": { "notes/a.txt": "text" } }`, which a job's or a check's `inputs` name. A status number in place of the text (`409`) is the server refusing that file with it.
 * `disk`: `{ free, size }`, the room the machine's disk has, in bytes (none: it cannot measure it).
 * `bundled: true`: Paneyard is gembani's own, which knows no workspace but those `paneyard.workspaces`
   names (`[ { name, repositoryPath } ]`) and whose workspaces the agent makes itself, under `workspaces/`.

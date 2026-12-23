@@ -1,0 +1,32 @@
+says: where somebody pushed to the branch beyond what the work ref holds, so that either would be forced, the change is merged but pushed to neither
+since: "2.17"
+needs: [work_refs]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    side: { parent: base, files: { "side.txt": "aside\n" } }
+    theirs: { parent: base, files: { "theirs.txt": "t\n" } }
+    mine: { parent: base, files: { "mine.txt": "m\n" } }
+  origin:
+    sim: { main: base, lab/pr-greet: theirs, refs/factory/work/lab/pr-greet: change }
+  workspace: { paneyard/job-2: side }
+command:
+  op: add_to_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: lab/pr-greet, commit: side, start: base, label: the side change, work_ref: true }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: origin's lab/pr-greet has commits this one lacks (change); it is not forced over
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  machine:
+    refs:
+      repos/sim.git:
+        refs/factory/workspace/paneyard/job-2: side

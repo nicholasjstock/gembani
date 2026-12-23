@@ -170,6 +170,7 @@ class FakeFactory
       return [ "200 OK", "text/plain", client ] if method == "GET" && %w[/client/gembani /client/factory].include?(route) && client
       if method == "GET" && (result = route[%r{\A/machine/results/(\d+)/files\z}, 1])
         bytes = result_files[[ result.to_i, query["path"] ]] or return json(404, "error" => "result #{result} has no file #{query['path']}")
+        return json(bytes, "error" => "result #{result}'s file #{query['path']} is not ready: the run has not finished") if bytes.is_a?(Integer) # a case says a status instead of the file
         return [ "200 OK", "application/octet-stream", bytes, { "X-Sha256" => Digest::SHA256.hexdigest(bytes) } ]
       end
       json(404, "error" => "no such page")

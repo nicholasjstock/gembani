@@ -1,0 +1,35 @@
+says: an input file the server answers 409 for (its run has not finished) is not placed and queues nothing, and the refusal names the file and says what the server said
+since: "2.17"
+needs: [paneyard, input_files]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  server:
+    result_files:
+      "512": { "a.txt": 409 }
+command:
+  op: queue_job
+  arguments:
+    launch: lab-1
+    repository: sim
+    inputs:
+      key: run-7
+      files:
+      - { result: 512, directory: make-512, files: [ { path: a.txt, bytes: 4, sha256: 2c8b08da5ce60398e1f19af0e5dccc744df274b826abe585eaba68c525434806 } ] }
+    queue_arguments: { workspace: sim, task: "Build: lab-1", instructions: "Read {{LAB_INPUTS}}.", driver: claude, backend: process, baseBranch: main }
+then:
+- fetch: "/machine/results/512/files?path=a.txt"
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: 'result 512''s file a.txt could not be fetched: result 512''s file a.txt is not ready: the run has not finished'
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  machine: {}

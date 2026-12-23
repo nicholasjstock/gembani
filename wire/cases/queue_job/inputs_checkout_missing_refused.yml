@@ -1,0 +1,44 @@
+says: a checkout of a repository this machine has no clone of, or of a commit it has not, queues nothing, and the refusal says which
+since: "2.17"
+needs: [paneyard]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    elsewhere: { files: { "other.txt": "o\n" } }
+  origin:
+    sim: { main: base }
+commands:
+- op: queue_job
+  key: cmd-1
+  arguments:
+    launch: lab-1
+    repository: sim
+    inputs: { key: run-7, checkouts: [ { repository: ghost, commit: base, workspace: sim } ] }
+    queue_arguments: { workspace: sim, task: "Build: lab-1", instructions: "Read {{LAB_INPUTS}}/ghost-base.", driver: claude, backend: process, baseBranch: main }
+- op: queue_job
+  key: cmd-2
+  arguments:
+    launch: lab-2
+    repository: sim
+    inputs: { key: run-8, checkouts: [ { repository: sim, commit: elsewhere, workspace: sim } ] }
+    queue_arguments: { workspace: sim, task: "Build: lab-2", instructions: "Read {{LAB_INPUTS}}/sim-elsewhere.", driver: claude, backend: process, baseBranch: main }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: 'git fetch failed: fatal: cannot change to ''<sandbox>/repos/ghost.git'': No such file or directory'
+- event:
+    kind: command_result
+    payload:
+      key: cmd-2
+      ok: false
+      class: refused
+      error: elsewhere is not on origin, nor on a branch of sim's repository on this machine
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  machine: {}
