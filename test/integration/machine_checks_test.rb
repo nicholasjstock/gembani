@@ -193,6 +193,36 @@ class MachineChecksTest < ClientTest
     assert_not File.exist?(File.join(directory, "code")), "its scratch clone is gone"
   end
 
+  test "a check's beside repositories are scratch clones at the commits named, beside the code, and gone when it ends or is stopped (what it says is wire/cases/run_check/beside.yml)" do
+    publish("commands" => { "tests" => "git -C ../sim rev-parse HEAD > \"$FACTORY_OUT/beside.txt\"; ls .. > \"$FACTORY_OUT/ls.txt\"" })
+    machine = agent
+    machine.turn
+    job = commit_on(@checkout, "paneyard/job-1", "ok.txt" => "yes")
+    @server.add_command("check-step-1", "run_check", check_arguments(job, key: "check-step-1").merge("beside" => [ { "repository" => "sim", "commit" => @start } ]))
+    settle(machine, "check-step-1")
+    assert_equal "passed", @server.events.select { |event| event["kind"] == "check" }.last["payload"]["state"]
+    assert_equal @start, File.read(File.join(@checks_root, "check-step-1", "out", "beside.txt")).strip, "at exactly the commit named, not the one under test"
+    assert_includes File.read(File.join(@checks_root, "check-step-1", "out", "ls.txt")).split, "sim", "at ../sim"
+    assert_equal [], Dir.children(File.join(@checks_root, "check-step-1")) & %w[code sim], "the code and the clone beside it are gone"
+  end
+
+  test "a beside repository the machine cannot have is refused naming it, as is a name that would be one of the check's own files, before anything runs" do
+    publish("commands" => { "tests" => "true" })
+    synced
+    machine = worker
+    nowhere = "d" * 40
+    {
+      [ { "repository" => "sim", "commit" => nowhere } ] => /beside: #{nowhere[0, 12]} is not on origin, nor on a branch of sim/,
+      [ { "repository" => "nothere", "commit" => @start } ] => /beside: this machine has no clone of nothere/,
+      [ { "repository" => "out", "commit" => @start } ] => /beside: out is not a name/,
+      [ { "repository" => "sim", "commit" => @start }, { "repository" => "sim", "commit" => @start } ] => /beside: sim is named twice/
+    }.each do |beside, message|
+      error = assert_raises(Role::Worker::Refused) { machine.execute("run_check", check_arguments(@start, key: "check-step-9").merge("beside" => beside)) }
+      assert_match message, error.message
+      assert_not File.exist?(File.join(@checks_root, "check-step-9")), "nothing was started"
+    end
+  end
+
   test "stop_check never ends a process it did not start: an unknown key, a path, a finished check or a preview" do
     publish("commands" => { "tests" => "true" })
     synced

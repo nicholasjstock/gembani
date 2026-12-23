@@ -1,0 +1,96 @@
+says: a job of several repositories gets a checkout of each under the workspace's own directory, each base branch at its base commit, the workspace registered with all of them, and one run queued; the answer names the repositories
+since: "2.19"
+needs: [paneyard, paneyard.bundled, repository_sets]
+world:
+  bundled: true
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    libbase: { files: { "lib.rb": "y\n" } }
+  origin:
+    sim: { main: base }
+    lib: { main: libbase }
+commands:
+- op: queue_job
+  arguments:
+    launch: lab-1
+    repository: sim
+    base_commit: base
+    repositories:
+    - { name: sim, base_branch: main, base_commit: base }
+    - { name: lib, base_branch: main, base_commit: libbase }
+    queue_arguments: { workspace: proj, task: "Build: lab-1", instructions: Write one line., driver: claude, backend: process, baseBranch: { sim: main, lib: main } }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        run_id: run-new-1
+        status: queued
+        workspace: proj
+        repositories:
+        - sim
+        - lib
+        via: bundled
+- event:
+    kind: job
+    payload:
+      run:
+        runId: run-new-1
+        status: queued
+        driver: claude
+        backend: process
+        checkpoints: []
+leaves:
+  origin: {}
+  github: []
+  paneyard:
+  - call: register_workspace
+    arguments:
+      path: "<sandbox>/workspaces/sim"
+      name: proj
+      defaultBaseBranch: main
+  - call: register_workspace
+    arguments:
+      path: "<sandbox>/workspaces/lib"
+      name: lib
+      defaultBaseBranch: main
+      addTo: proj
+  - call: queue_run
+    arguments:
+      workspace: proj
+      task: 'Build: lab-1'
+      instructions: Write one line.
+      driver: claude
+      backend: process
+      baseBranch:
+        sim: main
+        lib: main
+      clientKey: lab-1
+  origins:
+    lib: {}
+  machine:
+    files:
+      workspaces/lib/lib.rb:
+        content: 'y
+
+          '
+      workspaces/sim/README.md:
+        content: 'x
+
+          '
+    refs:
+      workspaces/lib:
+        HEAD: detached
+        refs/factory/machine/remotes/origin/main: libbase
+        refs/heads/main: libbase
+      workspaces/sim:
+        HEAD: detached
+        refs/factory/machine/remotes/origin/main: base
+        refs/heads/main: base
+    remotes:
+      workspaces/lib:
+        origin: "<sandbox>/github/lib.git"
+      workspaces/sim:
+        origin: "<sandbox>/github/sim.git"

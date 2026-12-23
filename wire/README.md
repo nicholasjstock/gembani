@@ -44,6 +44,23 @@ then:                    # the events and uploads the agent sent, in the order i
 leaves: { origin: {}, github: [], paneyard: [], machine: {} }   # what differs in the world afterwards
 ```
 
+### Several repositories (2.19, capability `repository_sets`)
+
+`queue_job` may carry `repositories` (every repository of the project, the primary first: `{ name, base_branch, base_commit }`; `repository` and `base_commit` stay
+the primary's, and `queue_arguments.baseBranch` is the map `{ name: branch }` Paneyard takes, passed on as given). With gembani's own Paneyard (`bundled`) the agent
+makes a checkout of each under `workspaces/`, puts each base branch at its base commit (forward only), and registers the workspace with all of them
+(`register_workspace`, and `addTo` for each but the first). All or nothing: a repository it cannot prepare is a refusal naming it, with nothing made or queued.
+The answer adds `repositories: [names]`. Without `repositories` everything is as before; a machine on another Paneyard refuses it.
+
+The `job` event carries `handoff.candidates: [{ name, branch, commit }]` as Paneyard gives them (`handoff.commit` is the primary's, the files its worktree's); what is
+private still never leaves. `push_branch` and `add_to_branch` stay one repository each: `repository` may name any member of the job's workspace (its checkout is
+where the commit is brought from), and a name the workspace has not is refused. `run_check` may carry `beside: [{ repository, commit }]`: each a scratch clone at exactly
+that commit at `../<name>` from the checkout the command runs in; a repository or commit the machine lacks is a refusal naming it, before the command runs.
+
+In a case's world: `origin` may name other repositories than `sim` (their changes are `leaves.origins.<name>`); `workspaces: { lib: { branch: commit } }` are the job's
+workspace's other repositories' own checkouts (non-bundled); `paneyard.queued_run` may say `candidates` and `branches: { repository: { branch: commit } }` (landed in each
+registered repository of the workspace).
+
 ### The world
 
 * `commits`: made with real git, in a temporary directory. A commit is named by its label

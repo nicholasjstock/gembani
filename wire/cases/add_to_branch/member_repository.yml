@@ -1,0 +1,56 @@
+says: add_to_branch for a repository of the job's workspace that is not the primary merges the commit from that repository's checkout into the branch of that repository, and pushes it there
+since: "2.19"
+needs: [repository_sets]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    libbase: { files: { "lib.rb": "y\n" } }
+    libchange: { parent: libbase, files: { "lib2.rb": "z\n" } }
+    libside: { parent: libbase, files: { "side.rb": "s\n" } }
+  origin:
+    sim: { main: base }
+    lib: { main: libbase, lab/pr-greet: libside }
+  workspace: {}
+  workspaces:
+    lib: { paneyard/job-1: libchange }
+command:
+  op: add_to_branch
+  arguments: { repository: lib, base_branch: main, workspace: sim, branch: lab/pr-greet, commit: libchange, start: libbase, label: the library change }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        head: cc769f7981fad290919bf6f3168101ae02b8836a
+- event:
+    kind: refs
+    payload:
+      repository: lib
+      origin: "<sandbox>/github/lib.git"
+      path: "<sandbox>/repos/lib.git"
+      refs:
+        main: libbase
+        lab/pr-greet: cc769f7981fad290919bf6f3168101ae02b8836a
+      commands: {}
+      services: {}
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  origins:
+    lib:
+      lab/pr-greet:
+        is: cc769f7981fad290919bf6f3168101ae02b8836a
+        parents:
+        - libside
+        - libchange
+        subject: Merge the library change
+        files:
+          lib2.rb: z
+  machine:
+    refs:
+      repos/lib.git:
+        refs/factory/workspace/paneyard/job-1: libchange
+        refs/remotes/origin/lab/pr-greet: cc769f7981fad290919bf6f3168101ae02b8836a

@@ -196,6 +196,57 @@ class MachineClonesTest < ClientTest
     before&.stop
   end
 
+  test "a job of several repositories gets a checkout of each, every base branch at its base commit and moved forward only, and the workspace registered with all of them (the wire is wire/cases/queue_job/repositories_prepared.yml)" do
+    lib = second_repository
+    first = lib[:start]
+    @paneyard.workspaces.clear
+    machine = bundled_worker
+    answer = machine.execute("queue_job", set_job("lab-1", { "sim" => @start, "lib" => first }))
+    assert_equal [ [ "sim", "lib" ], "proj" ], answer.values_at("repositories", "workspace")
+    sim_directory = File.join(@sandbox, "workspaces", "sim")
+    lib_directory = File.join(@sandbox, "workspaces", "lib")
+    assert_equal [ @start, first ], [ git(sim_directory, "rev-parse", "refs/heads/main"), git(lib_directory, "rev-parse", "refs/heads/main") ]
+    assert_equal [ lib[:origin], "HEAD" ], [ git(lib_directory, "remote", "get-url", "origin"), git(lib_directory, "rev-parse", "--abbrev-ref", "HEAD") ]
+    listed = only(@paneyard.workspaces)
+    assert_equal [ "proj", sim_directory, [ "sim", "lib" ], [ sim_directory, lib_directory ] ],
+                 [ listed["name"], listed["repositoryPath"], listed["repositories"].map { |each| each["name"] }, listed["repositories"].map { |each| each["repositoryPath"] } ]
+    assert_equal "main", only(@paneyard.queued)["baseBranch"]["lib"]
+
+    moved = commit(lib[:checkout], "more.txt" => "x")
+    git(lib[:checkout], "push", "--quiet", "origin", "main")
+    repositories.sync([ wanted, lib[:wanted] ])
+    machine.execute("queue_job", set_job("lab-2", { "sim" => @start, "lib" => moved }))
+    assert_equal moved, git(lib_directory, "rev-parse", "refs/heads/main"), "moved forward"
+    assert_equal 2, @paneyard.names.count("register_workspace"), "the workspace and its second repository, once"
+
+    error = assert_raises(Role::Worker::Refused) { machine.execute("queue_job", set_job("lab-3", { "sim" => @start, "lib" => first })) }
+    assert_match(/lib: main is at #{moved[0, 12]}.*not moved back or sideways/, error.message)
+    assert_equal moved, git(lib_directory, "rev-parse", "refs/heads/main"), "not moved back"
+    assert_equal 2, @paneyard.queued.size, "and nothing was queued"
+  end
+
+  test "a job of several repositories is all of them or nothing: the one that cannot be prepared is named, and no checkout, branch, workspace or run is left" do
+    lib = second_repository
+    @paneyard.workspaces.clear
+    machine = bundled_worker
+    nowhere = "d" * 40
+    error = assert_raises(Role::Worker::Refused) { machine.execute("queue_job", set_job("lab-1", { "sim" => @start, "lib" => nowhere })) }
+    assert_match(/lib: #{nowhere[0, 12]} is not on origin/, error.message)
+    assert_not File.exist?(File.join(@sandbox, "workspaces", "sim")), "the checkout made for the repository before it is removed"
+    assert_not File.exist?(File.join(@sandbox, "workspaces", "lib"))
+    assert_empty @paneyard.workspaces
+    assert_empty @paneyard.queued
+
+    machine.execute("queue_job", set_job("lab-2", { "sim" => @start, "lib" => lib[:start] }))
+    moved = commit(@checkout, "more.txt" => "x")
+    git(@checkout, "push", "--quiet", "origin", "main")
+    repositories.sync([ wanted, lib[:wanted] ])
+    error = assert_raises(Role::Worker::Refused) { machine.execute("queue_job", set_job("lab-3", { "sim" => moved, "lib" => nowhere })) }
+    assert_match(/lib: /, error.message)
+    assert_equal @start, git(File.join(@sandbox, "workspaces", "sim"), "rev-parse", "refs/heads/main"), "sim's base branch is not moved when lib cannot be prepared"
+    assert_equal 1, @paneyard.queued.size
+  end
+
   test "queue_job's input checkout shares its objects with the machine's own clone (what it says is wire/cases/queue_job/inputs_checkout.yml)" do
     synced
     arguments = job("lab-1", nil).merge("inputs" => { "key" => "run-7", "checkouts" => [ { "repository" => "sim", "commit" => @start, "workspace" => "sim" } ] })
@@ -298,6 +349,28 @@ class MachineClonesTest < ClientTest
 
   def repositories(local_commands: nil)
     @repositories ||= Role::Repositories.new(root: @clones, state: Role::State.new(@state_file), every: 0, local_commands: local_commands)
+  end
+
+  # A second repository, `lib`: its origin, a developer's checkout, and its clone on the machine.
+  def second_repository
+    remote = File.join(@sandbox, "github", "lib.git")
+    checkout = File.join(@sandbox, "developer", "lib")
+    git(@sandbox, "init", "--quiet", "--bare", "--initial-branch=main", remote)
+    git(@sandbox, "clone", "--quiet", remote, checkout)
+    git(checkout, "checkout", "--quiet", "-b", "main")
+    start = commit(checkout, "lib.rb" => "lib\n")
+    git(checkout, "push", "--quiet", "origin", "main")
+    wanted = { "name" => "lib", "origin" => remote, "base_branch" => "main", "branches" => [] }
+    repositories.sync([ self.wanted, wanted ])
+    { origin: remote, checkout: checkout, start: start, wanted: wanted }
+  end
+
+  # queue_job for the project `proj` of sim and lib, `commits` by repository name, each base branch main.
+  def set_job(launch, commits)
+    job(launch, commits["sim"]).merge(
+      "repositories" => commits.map { |name, commit| { "name" => name, "base_branch" => "main", "base_commit" => commit } },
+      "queue_arguments" => job(launch, commits["sim"])["queue_arguments"].merge("workspace" => "proj", "baseBranch" => commits.keys.to_h { |name| [ name, "main" ] })
+    )
   end
 
   # The clone made, as the server's first ask makes it.

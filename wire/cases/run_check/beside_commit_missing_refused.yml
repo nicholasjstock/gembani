@@ -1,0 +1,34 @@
+says: a beside repository at a commit the machine does not have is a refusal naming it, before the command runs
+since: "2.19"
+needs: [check_output, repository_sets]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    libbase: { files: { "lib.rb": "y\n" } }
+  workspace: { paneyard/job-1: change }
+  origin:
+    sim: { main: base, factory.yml: { commands: { tests: 'test -f ok.txt' } } }
+    lib: { main: libbase }
+command:
+  op: run_check
+  arguments: { key: check-step-1, step_id: 1, repository: sim, base_branch: main, workspace: sim, name: tests, commit: change, beside: [ { repository: lib, commit: dddddddddddddddddddddddddddddddddddddddd } ] }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: 'beside: dddddddddddd is not on origin, nor on a branch of lib''s repository
+        on this machine'
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  origins:
+    lib: {}
+  machine:
+    refs:
+      repos/sim.git:
+        refs/factory/workspace/paneyard/job-1: change

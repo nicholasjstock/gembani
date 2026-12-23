@@ -1,0 +1,40 @@
+says: a conflict in a repository that is not the primary changes nothing and is the answer for that repository
+since: "2.19"
+needs: [repository_sets]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    libbase: { files: { "lib.rb": "y\n" } }
+    libchange: { parent: libbase, files: { "lib2.rb": "z\n" } }
+    libclash: { parent: libbase, files: { "lib2.rb": "other\n" } }
+  origin:
+    sim: { main: base }
+    lib: { main: libbase, lab/pr-greet: libchange }
+  workspace: {}
+  workspaces:
+    lib: { paneyard/job-2: libclash }
+command:
+  op: add_to_branch
+  arguments: { repository: lib, base_branch: main, workspace: sim, branch: lab/pr-greet, commit: libclash, start: libbase, label: a clashing change }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        conflict: |-
+          lib2.rb
+
+          Auto-merging lib2.rb
+          CONFLICT (add/add): Merge conflict in lib2.rb
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  origins:
+    lib: {}
+  machine:
+    refs:
+      repos/lib.git:
+        refs/factory/workspace/paneyard/job-2: libclash

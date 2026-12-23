@@ -1,0 +1,247 @@
+says: a job of two repositories is queued, its primary's commit checked with the other beside it, a change added to a branch of each repository, and a branch pushed for each, on one world
+since: "2.19"
+needs: [check_output, repository_sets, paneyard.bundled]
+world:
+  bundled: true
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    libbase: { files: { "lib.rb": "y\n" } }
+    libchange: { parent: libbase, files: { "lib2.rb": "z\n" } }
+  origin:
+    sim: { main: base, factory.yml: { commands: { tests: 'test -f ok.txt && test -f ../lib/lib2.rb' } } }
+    lib: { main: libbase }
+  server: { branches: [lab/pr-greet, lab/pr-second] }
+  paneyard:
+    queued_run:
+      commit: change
+      files: { "runs/lab/lab-1/report.md": "done\n" }
+      candidates:
+      - { name: sim, branch: paneyard/run-new-1, commit: change }
+      - { name: lib, branch: paneyard/run-new-1, commit: libchange }
+      branches:
+        sim: { paneyard/run-new-1: change }
+        lib: { paneyard/run-new-1: libchange }
+commands:
+  - op: queue_job
+    arguments:
+      launch: lab-1
+      repository: sim
+      base_commit: base
+      repositories:
+      - { name: sim, base_branch: main, base_commit: base }
+      - { name: lib, base_branch: main, base_commit: libbase }
+      queue_arguments: { workspace: proj, task: "Build: lab-1", instructions: Write one line., driver: claude, backend: process, baseBranch: { sim: main, lib: main } }
+  - { op: run_check, arguments: { key: $key, step_id: 1, repository: sim, base_branch: main, workspace: proj, name: tests, commit: change, beside: [ { repository: lib, commit: libchange } ] } }
+  - { op: add_to_branch, arguments: { repository: sim, base_branch: main, workspace: proj, branch: lab/pr-greet, commit: change, start: base, label: the job } }
+  - { op: add_to_branch, arguments: { repository: lib, base_branch: main, workspace: proj, branch: lab/pr-greet, commit: libchange, start: libbase, label: the job } }
+  - { op: push_branch, arguments: { repository: sim, base_branch: main, workspace: proj, branch: lab/pr-second, commit: change } }
+  - { op: push_branch, arguments: { repository: lib, base_branch: main, workspace: proj, branch: lab/pr-second, commit: libchange } }
+then:
+- upload:
+    launch: lab-1
+    path: runs/lab/lab-1/report.md
+    content: 'done
+
+      '
+- upload:
+    check: $key
+    path: ".gembani/check-output.log"
+    content: |
+      warning: You appear to have cloned an empty repository.
+      warning: You appear to have cloned an empty repository.
+      exit status: 0
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        run_id: run-new-1
+        status: queued
+        workspace: proj
+        repositories:
+        - sim
+        - lib
+        via: bundled
+- event:
+    kind: command_result
+    payload:
+      key: cmd-2
+      ok: true
+      result:
+        started: true
+        run: test -f ok.txt && test -f ../lib/lib2.rb
+        from: repository
+- event:
+    kind: command_result
+    payload:
+      key: cmd-3
+      ok: true
+      result:
+        head: change
+- event:
+    kind: command_result
+    payload:
+      key: cmd-4
+      ok: true
+      result:
+        head: libchange
+- event:
+    kind: command_result
+    payload:
+      key: cmd-5
+      ok: true
+      result:
+        pushed: change
+- event:
+    kind: command_result
+    payload:
+      key: cmd-6
+      ok: true
+      result:
+        pushed: libchange
+- event:
+    kind: refs
+    payload:
+      repository: sim
+      origin: "<sandbox>/github/sim.git"
+      path: "<sandbox>/repos/sim.git"
+      refs:
+        main: base
+        lab/pr-greet: change
+        lab/pr-second: change
+      commands:
+        tests:
+          run: test -f ok.txt && test -f ../lib/lib2.rb
+          from: repository
+      services: {}
+- event:
+    kind: refs
+    payload:
+      repository: lib
+      origin: "<sandbox>/github/lib.git"
+      path: "<sandbox>/repos/lib.git"
+      refs:
+        main: libbase
+        lab/pr-greet: libchange
+        lab/pr-second: libchange
+      commands: {}
+      services: {}
+- event:
+    kind: job
+    payload:
+      run:
+        runId: run-new-1
+        status: completed
+        driver: claude
+        backend: process
+        session:
+          status: done
+          live: false
+          outcome: done
+          result: 'exit status: 0'
+        handoff:
+          commit: change
+          commitsAhead: 1
+          artifacts:
+          - path: runs/lab/lab-1/report.md
+            savedTo: "<sandbox>/paneyard/runtime/run-new-1/artifacts/runs/lab/lab-1/report.md"
+            bytes: 5
+            sha256: d117fa006ba9208500b2930ce69cbde436c647afa917cb7396a9bc9111a46dd2
+          artifactsDir: "<sandbox>/paneyard/runtime/run-new-1/artifacts"
+          candidates:
+          - name: sim
+            branch: paneyard/run-new-1
+            commit: change
+          - name: lib
+            branch: paneyard/run-new-1
+            commit: libchange
+        checkpoints: []
+- event:
+    kind: check
+    payload:
+      key: $key
+      state: passed
+      log: |
+        warning: You appear to have cloned an empty repository.
+        warning: You appear to have cloned an empty repository.
+        exit status: 0
+      files: 0
+      output_file:
+        path: ".gembani/check-output.log"
+        bytes: 127
+        sha256: abc7c9859efa7f2a70ba269fcde4a01d5240f9b643ba58707839b7687a828519
+leaves:
+  origin:
+    lab/pr-greet: change
+    lab/pr-second: change
+  github: []
+  paneyard:
+  - call: register_workspace
+    arguments:
+      path: "<sandbox>/workspaces/sim"
+      name: proj
+      defaultBaseBranch: main
+  - call: register_workspace
+    arguments:
+      path: "<sandbox>/workspaces/lib"
+      name: lib
+      defaultBaseBranch: main
+      addTo: proj
+  - call: queue_run
+    arguments:
+      workspace: proj
+      task: 'Build: lab-1'
+      instructions: Write one line.
+      driver: claude
+      backend: process
+      baseBranch:
+        sim: main
+        lib: main
+      clientKey: lab-1
+  origins:
+    lib:
+      lab/pr-greet: libchange
+      lab/pr-second: libchange
+  machine:
+    files:
+      workspaces/lib/lib.rb:
+        content: 'y
+
+          '
+      workspaces/sim/README.md:
+        content: 'x
+
+          '
+      workspaces/sim/factory.yml:
+        content: |
+          ---
+          commands:
+            tests: test -f ok.txt && test -f ../lib/lib2.rb
+    refs:
+      repos/lib.git:
+        refs/factory/workspace/main: libbase
+        refs/factory/workspace/paneyard/run-new-1: libchange
+        refs/remotes/origin/lab/pr-greet: libchange
+        refs/remotes/origin/lab/pr-second: libchange
+      repos/sim.git:
+        refs/factory/workspace/main: base
+        refs/factory/workspace/paneyard/run-new-1: change
+        refs/remotes/origin/lab/pr-greet: change
+        refs/remotes/origin/lab/pr-second: change
+      workspaces/lib:
+        HEAD: detached
+        refs/factory/machine/remotes/origin/main: libbase
+        refs/heads/main: libbase
+        refs/heads/paneyard/run-new-1: libchange
+      workspaces/sim:
+        HEAD: detached
+        refs/factory/machine/remotes/origin/main: base
+        refs/heads/main: base
+        refs/heads/paneyard/run-new-1: change
+    remotes:
+      workspaces/lib:
+        origin: "<sandbox>/github/lib.git"
+      workspaces/sim:
+        origin: "<sandbox>/github/sim.git"

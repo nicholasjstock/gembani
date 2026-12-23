@@ -144,7 +144,7 @@ RUBY
 # Paneyard as a case's world says: the runs there are, and what a run queued here becomes.
 class WirePaneyard < FakeMachinePaneyard
   MUTATING = %w[queue_run cancel_run close_session register_workspace send_session_message].freeze
-  attr_accessor :becomes, :commit
+  attr_accessor :becomes, :commit, :candidates, :job_branches, :forge
 
   def changes
     calls.select { |name, _| MUTATING.include?(name) }.map { |name, arguments| { "call" => name, "arguments" => arguments } }
@@ -165,7 +165,23 @@ class WirePaneyard < FakeMachinePaneyard
     elsif ends["status"]
       update(id, ends)
     end
+    if candidates && runs[id]["handoff"] # as Paneyard says it, with what stays on the machine beside it
+      runs[id]["handoff"]["candidates"] = candidates
+      runs[id].merge!("transcriptTail" => [ "private" ], "lastScreen" => "private", "promptPath" => "/private/prompt.md", "transcripts" => [ "private" ])
+    end
+    land_branches(runs[id]["arguments"]["workspace"])
     [ payload.merge("runId" => id), error ]
+  end
+
+  # The job's branches, in the checkouts of the workspace's repositories (the workspace's own, as made for it): `branches`
+  # of the queued run, { repository => { branch => commit } }.
+  def land_branches(workspace)
+    found = workspaces.find { |each| each["name"] == workspace } or return
+    list = found["repositories"] || [ { "name" => File.basename(found["repositoryPath"].to_s), "repositoryPath" => found["repositoryPath"] } ]
+    job_branches.to_h.each do |name, branches|
+      path = list.find { |each| each["name"] == name }&.fetch("repositoryPath")
+      branches.each { |branch, commit| system("git", "-C", path, "fetch", "--quiet", forge, "#{commit}:refs/heads/#{branch}", exception: true) }
+    end
   end
 end
 
@@ -275,8 +291,7 @@ class WireCasesTest < ClientTest
   def build_commits(world)
     forge = File.join(@sandbox, "forge.git")
     git(@sandbox, "init", "--quiet", "--bare", forge)
-    base = world.dig("origin", "sim", "main")
-    extra = { base => { "factory.yml" => world["origin"]["sim"]["factory.yml"].to_yaml } } if world.dig("origin", "sim", "factory.yml")
+    extra = world["origin"].filter_map { |_, refs| [ refs["main"], { "factory.yml" => refs["factory.yml"].to_yaml } ] if refs["factory.yml"] }.to_h
     @labels = {}
     build = lambda do |label|
       next @labels[label] if @labels[label]
@@ -285,7 +300,7 @@ class WireCasesTest < ClientTest
       parent = build.(spec["parent"]) if spec["parent"]
       env = { "GIT_INDEX_FILE" => File.join(@sandbox, "index-#{@labels.size}") }
       git(forge, "read-tree", parent, env: env) if parent
-      (spec["files"] || {}).merge((extra || {})[label] || {}).each do |path, text|
+      (spec["files"] || {}).merge(extra[label] || {}).each do |path, text|
         if text.nil?
           git(forge, "update-index", "--force-remove", path, env: env)
         else
@@ -328,17 +343,17 @@ class WireCasesTest < ClientTest
     end
   end
 
-  def origin_refs
-    git(@origin, "for-each-ref", "--format=%(refname) %(objectname)").lines.to_h { |line| line.split }.transform_keys { |ref| ref.delete_prefix("refs/heads/") }
+  def origin_refs(origin = @origin)
+    git(origin, "for-each-ref", "--format=%(refname) %(objectname)").lines.to_h { |line| line.split }.transform_keys { |ref| ref.delete_prefix("refs/heads/") }
   end
 
   # The commit a ref is at: its label, or what it is when no case names it.
-  def describe(sha)
+  def describe(sha, origin = @origin)
     return label_of(sha) if label_of(sha)
 
-    parents = git(@origin, "rev-list", "--parents", "-n", "1", sha).split.drop(1)
-    changed = parents.empty? ? [] : git(@origin, "diff-tree", "-r", "--no-commit-id", "--name-only", parents.first, sha).lines.map(&:chomp)
-    { "is" => sha, "parents" => parents.map { |parent| label_of(parent) || parent }, "subject" => git(@origin, "log", "-1", "--format=%s", sha), "files" => changed.to_h { |path| [ path, git(@origin, "show", "#{sha}:#{path}") ] } }
+    parents = git(origin, "rev-list", "--parents", "-n", "1", sha).split.drop(1)
+    changed = parents.empty? ? [] : git(origin, "diff-tree", "-r", "--no-commit-id", "--name-only", parents.first, sha).lines.map(&:chomp)
+    { "is" => sha, "parents" => parents.map { |parent| label_of(parent) || parent }, "subject" => git(origin, "log", "-1", "--format=%s", sha), "files" => changed.to_h { |path| [ path, git(origin, "show", "#{sha}:#{path}") ] } }
   end
 
   def github_rows
@@ -349,7 +364,9 @@ class WireCasesTest < ClientTest
     ENV["PATH"] = [ File.join(@sandbox, "tools"), @kept_env["PATH"] ].join(File::PATH_SEPARATOR)
     build_commits(world)
     @origin = bare(File.join(@sandbox, "github", "sim.git"), world.dig("origin", "sim").reject { |name, _| name == "factory.yml" })
+    @others = world["origin"].reject { |name, _| name == "sim" }.to_h { |name, refs| [ name, bare(File.join(@sandbox, "github", "#{name}.git"), refs.reject { |ref, _| ref == "factory.yml" }) ] }
     @workspace = bare(File.join(@sandbox, "developer", "sim.git"), world["workspace"] || {})
+    @members = (world["workspaces"] || {}).to_h { |name, branches| [ name, bare(File.join(@sandbox, "developer", "#{name}.git"), branches) ] } # the job's workspace's other repositories
     tools = File.join(@sandbox, "tools")
     FileUtils.mkdir_p(tools)
     github = world["github"] || {}
@@ -368,11 +385,16 @@ class WireCasesTest < ClientTest
     @servers << @server
     server = world["server"] || {}
     wanted = server["branches"] || world.dig("origin", "sim").keys.grep(%r{\Alab/pr-})
-    @server.repositories = [ { "name" => "sim", "origin" => @origin, "base_branch" => "main", "branches" => wanted } ]
+    @server.repositories = [ { "name" => "sim", "origin" => @origin, "base_branch" => "main", "branches" => wanted } ] +
+                           @others.map { |name, path| { "name" => name, "origin" => path, "base_branch" => "main", "branches" => server["branches"] || world["origin"][name].keys.grep(%r{\Alab/pr-}) } }
     @server.budget_drivers = server["budget_drivers"] || []
     @paneyard = WirePaneyard.new(File.join(@sandbox, "paneyard"))
     @servers << @paneyard
     @paneyard.workspaces.first["repositoryPath"] = @workspace
+    if @members.any?
+      @paneyard.workspaces.first["repositories"] = [ { "name" => "sim", "primary" => true, "repositoryPath" => @workspace } ] +
+                                                   @members.map { |name, path| { "name" => name, "primary" => false, "repositoryPath" => path } }
+    end
     paneyard = world["paneyard"] || {}
     @bundled = world["bundled"] # gembani's own Paneyard: it knows no workspace but those the case names, and its workspaces are made by the agent
     @paneyard.workspaces.replace(paneyard.fetch("workspaces", []).map { |own| own.merge("repositoryPath" => own["repositoryPath"].to_s.gsub("<sandbox>", @sandbox)) }) if @bundled
@@ -383,6 +405,9 @@ class WireCasesTest < ClientTest
     end
     @paneyard.becomes = paneyard["queued_run"]
     @paneyard.commit = @labels[paneyard.dig("queued_run", "commit")]
+    @paneyard.candidates = sha_of(paneyard.dig("queued_run", "candidates"))
+    @paneyard.job_branches = sha_of(paneyard.dig("queued_run", "branches") || {})
+    @paneyard.forge = @forge
     @paneyard.subscription_usage = paneyard["subscription_usage"]
   end
 
@@ -489,11 +514,11 @@ class WireCasesTest < ClientTest
   end
 
   def snapshot
-    { "origin" => origin_refs, "github" => github_rows, "paneyard" => @paneyard.changes.size, "machine" => machine_state }
+    { "origin" => origin_refs, "origins" => @others.transform_values { |path| origin_refs(path) }, "github" => github_rows, "paneyard" => @paneyard.changes.size, "machine" => machine_state }
   end
 
-  def origin_changes(before, after)
-    (before.keys | after.keys).select { |ref| before[ref] != after[ref] }.sort.to_h { |ref| [ ref, after[ref] && describe(after[ref]) ] }
+  def origin_changes(before, after, origin = @origin)
+    (before.keys | after.keys).select { |ref| before[ref] != after[ref] }.sort.to_h { |ref| [ ref, after[ref] && describe(after[ref], origin) ] }
   end
 
   def github_changes(before, after)
@@ -526,6 +551,10 @@ class WireCasesTest < ClientTest
                "leaves" => { "origin" => said(origin_changes(before["origin"], after["origin"])), "github" => said(github_changes(before["github"], after["github"])),
                              "paneyard" => said(@paneyard.changes.drop(before["paneyard"])) } }
     expected_leaves = { "origin" => {}, "github" => [], "paneyard" => [] }.merge(data["leaves"] || {})
+    if @others.any? # the other repositories' origins, by name
+      actual["leaves"]["origins"] = @others.to_h { |name, path| [ name, said(origin_changes(before["origins"][name], after["origins"][name], path)) ] }
+      expected_leaves = expected_leaves.merge("origins" => @others.keys.to_h { |name| [ name, {} ] }.merge(expected_leaves["origins"] || {}))
+    end
     actual["leaves"]["machine"] = said(machine_changes(before["machine"], after["machine"])) if expected_leaves.key?("machine") # a case that says nothing of the machine's disk is not about it
     again(agent, first, after)
     [ actual, { "then" => data["then"] || [], "leaves" => expected_leaves } ]

@@ -46,7 +46,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.18"
+  VERSION = "2.19"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -4390,6 +4390,9 @@ module Gembani
         found["pull_requests"] = true
         # queue_job's `files_commit`: the commit a run starts from, made here from plain data (FilesCommit).
         found["files_commit"] = true
+        # queue_job's `repositories`: one job across several repositories (Workspaces#prepare_set!); push_branch and add_to_branch
+        # take any repository of the job's workspace, and run_check's `beside` puts others beside the commit under test.
+        found["repository_sets"] = true
         found
       end
 
@@ -4854,7 +4857,86 @@ module Gembani
         raise Error, error.message
       end
 
+      # A job of several repositories (queue_job's `repositories`, the primary first): a checkout of each
+      # under `root`, each base branch at its base commit (forward only), and the workspace `workspace`
+      # registered with all of them. All of them or nothing: every checkout is made and every branch
+      # checked before any branch is moved or anything registered, and a repository that cannot be
+      # prepared is named. The checkouts this made are removed when it fails before registering.
+      def prepare_set!(paneyard, repositories:, workspace:)
+        plan = repositories.map do |each|
+          each = each.to_h
+          name = each["name"].to_s
+          raise Error, "#{name.inspect} is not a repository name" unless name.match?(Repositories::NAME)
+          raise Error, "#{name}: no base commit for #{each['base_branch']}" unless each["base_commit"].to_s.match?(Repositories::COMMIT)
+
+          { name: name, directory: path(name), branch: each["base_branch"].to_s, commit: each["base_commit"].to_s }
+        end
+        raise Error, "a repository is named twice" unless plan.map { |each| each[:name] }.uniq.size == plan.size
+
+        made = []
+        begin
+          plan.each do |each|
+            made << each[:directory] unless File.directory?(File.join(each[:directory], ".git"))
+            prepare_checkout!(each)
+          end
+          plan.each { |each| check_branch!(each) }
+        rescue Error, Repositories::Error => error
+          made.each { |directory| FileUtils.rm_rf(directory) }
+          raise Error, error.message
+        end
+        plan.each do |each|
+          detach!(each[:directory], each[:commit])
+          branch!(each[:directory], each[:branch], each[:commit])
+        end
+        register_set!(paneyard, plan, workspace)
+        plan.map { |each| each[:name] }
+      end
+
       private
+
+      def prepare_checkout!(each)
+        name, directory, commit = each.values_at(:name, :directory, :commit)
+        checkout!(name, directory)
+        if !has?(directory, commit) && @repositories.bring(name, commit, workspace_path: directory)
+          git(directory, "fetch", "--quiet", "--no-tags", @repositories.path(name), "+refs/*:refs/factory/machine/*")
+        end
+        raise Error, "#{name}: #{commit[0, 12]} is not on origin, nor on a branch of #{name} on this machine" unless has?(directory, commit)
+      rescue Error, Repositories::Error => error
+        raise Error, error.message.start_with?("#{name}:") || error.message.include?(name) ? error.message : "#{name}: #{error.message}"
+      end
+
+      # What branch! would refuse, said before anything is moved.
+      def check_branch!(each)
+        directory, branch, commit = each.values_at(:directory, :branch, :commit)
+        raise Error, "#{each[:name]}: #{branch.inspect} is not a branch name" unless system("git", "check-ref-format", "--branch", branch, out: File::NULL, err: File::NULL)
+
+        at = MachineRole.presence(git(directory, "rev-parse", "--verify", "--quiet", "refs/heads/#{branch}^{commit}", ok: [ 0, 1 ]).strip)
+        return if at.nil? || at == commit || system("git", "-C", directory, "merge-base", "--is-ancestor", at, commit, err: File::NULL)
+
+        raise Error, "#{each[:name]}: #{branch} is at #{at[0, 12]} in #{directory}, which #{commit[0, 12]} does not follow: it is not moved back or sideways"
+      end
+
+      # The workspace with its primary, then each other repository added to it; one that is there already must be at the checkout.
+      def register_set!(paneyard, plan, workspace)
+        primary = plan.first
+        found = paneyard.call("list_workspaces").fetch("workspaces").find { |each| each["name"] == workspace }
+        if found
+          unless File.expand_path(found["repositoryPath"].to_s) == File.expand_path(primary[:directory])
+            raise Error, "this machine's Paneyard has a workspace #{workspace} at #{found['repositoryPath']}, not gembani's own #{primary[:directory]}"
+          end
+        else
+          paneyard.call("register_workspace", "path" => primary[:directory], "name" => workspace, "defaultBaseBranch" => primary[:branch])
+        end
+        had = Array(found && found["repositories"]).to_h { |each| [ each["name"], each["repositoryPath"] ] }
+        plan.drop(1).each do |each|
+          if had.key?(each[:name])
+            next if File.expand_path(had[each[:name]].to_s) == File.expand_path(each[:directory])
+
+            raise Error, "#{each[:name]}: workspace #{workspace} has it at #{had[each[:name]]}, not gembani's own #{each[:directory]}"
+          end
+          paneyard.call("register_workspace", "path" => each[:directory], "name" => each[:name], "defaultBaseBranch" => each[:branch], "addTo" => workspace)
+        end
+      end
 
       def checkout!(repository, directory)
         return if File.directory?(File.join(directory, ".git"))
@@ -5143,6 +5225,8 @@ module Gembani
       LOG = 4000
       # Where a check's whole output is uploaded: reserved, so no file the command leaves in $FACTORY_OUT can clash with it.
       OUTPUT = ".gembani/check-output.log"
+      # What a check keeps in its own directory, where `beside` clones also go (../<name> from the code): no clone is named so.
+      RESERVED = %w[code out log pid port status command.sh command.pid run.sh beside].freeze
       # This agent's own settings are not the command's.
       OWN_SETTINGS = /\A(LAB_|FACTORY_|GEMBANI_|PANEYARD_)/.freeze
 
@@ -5185,22 +5269,29 @@ module Gembani
 
       # `source`: the machine's clone holding `commit`. `inputs`: the directory of the files it
       # takes ($FACTORY_IN), when it takes any.
-      def start!(key, source:, command:, commit:, base_branch:, serve: false, inputs: nil)
+      def start!(key, source:, command:, commit:, base_branch:, serve: false, inputs: nil, beside: [])
         directory = directory(key)
         FileUtils.mkdir_p(directory)
         FileUtils.rm_f([ file(key, "status"), file(key, "status.tmp"), file(key, "command.pid.tmp"), file(key, "log"), file(key, "pid"), file(key, "port"), file(key, "command.pid") ])
         Gembani.write_file(file(key, "port"), self.class.free_port.to_s) if serve
         File.write(file(key, "command.sh"), "#{command}\n")
+        FileUtils.rm_rf(Array(File.read(file(key, "beside")).split("\n")).map { |name| file(key, name) }) if File.file?(file(key, "beside"))
+        File.write(file(key, "beside"), beside.map { |name, _, _| "#{name}\n" }.join)
+        placed = beside.map do |name, from, at|
+          where = file(key, name)
+          "{ git clone --quiet --shared --no-checkout #{from.shellescape} #{where.shellescape} && git -C #{where.shellescape} checkout --quiet --detach #{at.shellescape}; } ||\n" \
+            "  { echo #{"could not check out #{at} of #{name} beside the code".shellescape}; rm -rf \"$code_dir\"; #{self.class.status_line('2', file(key, 'status'))}; exit 2; }\n"
+        end.join
         File.write(file(key, "run.sh"), <<~SH)
           code_dir=#{file(key, 'code').shellescape}
           rm -rf "$code_dir"
           { git clone --quiet --shared --no-checkout "$REPO" "$code_dir" && git -C "$code_dir" checkout --quiet --detach "$COMMIT"; } ||
             { echo "could not check out $COMMIT"; rm -rf "$code_dir"; #{self.class.status_line("2", file(key, 'status'))}; exit 2; }
-          cd "$code_dir"
+          #{placed.gsub("\n", "\n          ")}cd "$code_dir"
           mkdir -p "$FACTORY_OUT"
           #{self.class.run_line(file(key, 'command.sh'), file(key, 'command.pid'), serve: serve).gsub("\n", "\n          ")}
           code=$?
-          cd / && rm -rf "$code_dir"
+          cd / && rm -rf "$code_dir"#{beside.map { |name, _, _| " #{file(key, name).shellescape}" }.join}
           echo "exit status: $code"
           #{self.class.status_line('"$code"', file(key, 'status'))}
         SH
@@ -5268,6 +5359,7 @@ module Gembani
         directory(key)
         stopped = File.exist?(file(key, "status")) ? false : [ file(key, "command.pid"), file(key, "pid") ].map { |pid_file| end_group(pid_file) }.any?
         FileUtils.rm_rf(file(key, "code"))
+        FileUtils.rm_rf(File.read(file(key, "beside")).split("\n").map { |name| file(key, name) }) if File.file?(file(key, "beside"))
         stopped
       end
 
@@ -5546,8 +5638,9 @@ module Gembani
           input_files(inputs.to_h, directory) # all of them, or nothing is queued
           queue_arguments["instructions"] = queue_arguments["instructions"].to_s.gsub(InputCheckouts::PLACEHOLDER, directory)
         end
+        repositories = repository_set(arguments, queue_arguments)
         made = files_commit(arguments)
-        prepare_workspace(arguments, queue_arguments) if bundled?
+        prepare_workspace(arguments, queue_arguments, repositories) if bundled?
         attempt = 0
         begin
           attempt += 1
@@ -5557,7 +5650,32 @@ module Gembani
           raise
         end
         { "run_id" => answer["runId"], "status" => answer["status"], "workspace" => queue_arguments["workspace"],
-          "files" => (queue_arguments["files"].keys if queue_arguments["files"]), "files_commit" => made, "via" => ("bundled" if bundled?) }.reject { |_, value| value.nil? }
+          "files" => (queue_arguments["files"].keys if queue_arguments["files"]), "files_commit" => made, "repositories" => (repositories.map { |each| each["name"] } if repositories),
+          "via" => ("bundled" if bundled?) }.reject { |_, value| value.nil? }
+      end
+
+      # `repositories`, when given: every repository of the job's project, the primary first, each { name, base_branch,
+      # base_commit }. The primary is `repository` at `base_commit`, and `baseBranch`, when it is a map, says each one's
+      # base branch as `repositories` does. Only gembani's own Paneyard has its workspaces made here (Workspaces).
+      def repository_set(arguments, queue_arguments)
+        set = arguments["repositories"]
+        return if set.nil?
+
+        raise Refused, "repositories is not a list of { name, base_branch, base_commit }" unless set.is_a?(Array) && !set.empty? && set.all? { |each| each.is_a?(Hash) }
+        raise Refused, "this machine's Paneyard is not gembani's own: it makes no workspace of several repositories" unless bundled?
+
+        primary = set.first
+        unless primary["name"].to_s == arguments["repository"].to_s && primary["base_commit"].to_s == arguments["base_commit"].to_s
+          raise Refused, "the first of repositories is #{primary['name'].inspect} at #{primary['base_commit'].to_s[0, 12]}, not the job's repository #{arguments['repository'].inspect} at #{arguments['base_commit'].to_s[0, 12]}"
+        end
+        if (branches = queue_arguments["baseBranch"]).is_a?(Hash)
+          set.each do |each|
+            next if branches[each["name"]] == each["base_branch"]
+
+            raise Refused, "#{each['name']}: baseBranch says #{branches[each['name']].inspect}, repositories says #{each['base_branch'].inspect}"
+          end
+        end
+        set
       end
 
       # `files_commit`, when given: the commit made in this machine's clone, and only when its hash is `base_commit`.
@@ -5582,11 +5700,13 @@ module Gembani
 
       # gembani's own Paneyard runs the process backend only (it has no herdr), and its
       # workspace for the repository is gembani's own checkout.
-      def prepare_workspace(arguments, queue_arguments)
+      def prepare_workspace(arguments, queue_arguments, repositories = nil)
         if queue_arguments["backend"] != "process"
           raise Refused, "this machine runs gembani's own Paneyard, which has no herdr: it runs jobs on the process backend only, and this one asks for herdr"
         end
         raise Refused, "gembani's own Paneyard could not take it: GEMBANI_PANEYARD_WORKSPACES does not say where its workspaces go" unless @workspaces
+
+        return @workspaces.prepare_set!(@paneyard, repositories: repositories, workspace: queue_arguments["workspace"].to_s) if repositories
 
         @workspaces.prepare!(@paneyard, repository: arguments["repository"].to_s, workspace: queue_arguments["workspace"].to_s,
           base_branch: queue_arguments["baseBranch"].to_s, base_commit: arguments["base_commit"].to_s)
@@ -5604,7 +5724,7 @@ module Gembani
           unless name.to_s.match?(Repositories::NAME) && commit.to_s.match?(Repositories::COMMIT)
             raise Refused, "#{name.inspect} at #{commit.inspect} is not a repository and a commit"
           end
-          unless @repositories.bring(name, commit, workspace_path: workspace_path(workspace))
+          unless @repositories.bring(name, commit, workspace_path: workspace_path(workspace, name))
             raise Refused, "#{commit[0, 12]} is not on origin, nor on a branch of #{name}'s repository on this machine"
           end
           InputCheckouts.clone!(@repositories.path(name), commit, File.join(directory, InputCheckouts.directory_name(name, commit)))
@@ -5668,7 +5788,7 @@ module Gembani
         key, repository, base, name, commit = arguments.values_at("key", "repository", "base_branch", "name", "commit").map(&:to_s)
         return { "started" => true, "again" => true } if @checks.started?(key)
 
-        unless @repositories.bring(repository, commit, workspace_path: workspace_path(arguments["workspace"]))
+        unless @repositories.bring(repository, commit, workspace_path: workspace_path(arguments["workspace"], repository))
           raise Refused, "#{commit[0, 12]} is not on origin, nor on a branch of #{repository}'s repository on this machine"
         end
         command = if arguments["trial"].nil?
@@ -5677,14 +5797,39 @@ module Gembani
         else
           trial_command(arguments["trial"], name)
         end
+        beside = beside_clones(arguments)
         if (inputs = arguments["inputs"]) # the files of the results it takes (no checkouts): all of them, or it is not started
           taken = inputs_directory(inputs.to_h)
           input_files(inputs.to_h, taken)
         end
         @checks.start!(key, source: @repositories.path(repository), command: command["run"], commit: commit, base_branch: base, serve: arguments["serve"] == true,
-                            inputs: taken)
+                            inputs: taken, beside: beside)
         { "started" => true, "run" => command["run"], "from" => command["from"], "port" => @checks.port(key),
           "trial_sha256" => command["sha256"] }.reject { |_, value| value.nil? }
+      end
+
+      # `beside` of run_check: [ [ name, this machine's clone, commit ] ], each commit brought into the clone (or the whole
+      # command is refused, naming the repository, before anything runs).
+      def beside_clones(arguments)
+        list = arguments["beside"]
+        return [] if list.nil?
+        raise Refused, "beside is not a list of { repository, commit }" unless list.is_a?(Array) && list.all? { |each| each.is_a?(Hash) }
+
+        names = []
+        list.map do |each|
+          name, commit = each.values_at("repository", "commit").map(&:to_s)
+          raise Refused, "beside: #{name.inspect} at #{commit.inspect} is not a repository and a commit" unless name.match?(Repositories::NAME) && commit.match?(Repositories::COMMIT)
+          raise Refused, "beside: #{name} is not a name a clone can have beside the checkout" if Checks::RESERVED.include?(name)
+          raise Refused, "beside: #{name} is named twice" if names.include?(name)
+
+          names << name
+          raise Refused, "beside: this machine has no clone of #{name}" unless File.directory?(@repositories.path(name))
+          unless @repositories.bring(name, commit, workspace_path: workspace_path(arguments["workspace"], name, only: true))
+            raise Refused, "beside: #{commit[0, 12]} is not on origin, nor on a branch of #{name}'s repository on this machine"
+          end
+
+          [ name, @repositories.path(name), commit ]
+        end
       end
 
       # What a trial's copy says `name` runs, and the SHA-256 of that copy (which Lab is told,
@@ -5715,7 +5860,7 @@ module Gembani
         raise Refused, "this machine keeps no clones, so it pushes nothing" unless @repositories
 
         repository, base, branch, commit = arguments.values_at("repository", "base_branch", "branch", "commit").map(&:to_s)
-        { "pushed" => @repositories.push!(repository, branch: branch, commit: commit, base_branch: base, workspace_path: workspace_path(arguments["workspace"]),
+        { "pushed" => @repositories.push!(repository, branch: branch, commit: commit, base_branch: base, workspace_path: workspace_path(arguments["workspace"], repository),
                                                       work_ref: arguments["work_ref"] == true) }
       end
 
@@ -5726,7 +5871,7 @@ module Gembani
 
         repository, base, branch, commit, start, label = arguments.values_at("repository", "base_branch", "branch", "commit", "start", "label").map(&:to_s)
         @repositories.add!(repository, branch: branch, commit: commit, start: start, base_branch: base, label: label,
-                                       workspace_path: workspace_path(arguments["workspace"]), work_ref: arguments["work_ref"] == true)
+                                       workspace_path: workspace_path(arguments["workspace"], repository), work_ref: arguments["work_ref"] == true)
       end
 
       # A person's PR opened, made ready, retargeted or merged with this machine's own `gh`
@@ -5735,16 +5880,28 @@ module Gembani
         define_method(op) { |arguments| @pull_requests.public_send(op, arguments) }
       end
 
-      # Where Paneyard has the workspace's repository on this machine, or nil; with gembani's
-      # own Paneyard, also where the one before it has it.
-      def workspace_path(workspace)
-        found = [ @paneyard, (@before if bundled?) ].compact.map { |paneyard| repository_path(paneyard, workspace) }.compact.uniq
+      # Where Paneyard has the workspace's repository `repository` on this machine, or nil: a member of the workspace
+      # by that name, else the workspace's own (the primary's, as for a workspace of one); with gembani's own Paneyard,
+      # also where the one before it has it. A workspace of several repositories that has none by that name refuses.
+      # `only`: just a member by that name (a repository beside a check need not be one of the workspace's).
+      def workspace_path(workspace, repository = nil, only: false)
+        found = [ @paneyard, (@before if bundled?) ].compact.map { |paneyard| repository_path(paneyard, workspace, repository, only) }.compact.uniq
         found.size > 1 ? found : found.first
       end
 
-      def repository_path(paneyard, workspace)
+      def repository_path(paneyard, workspace, repository, only = false)
         found = paneyard.call("list_workspaces").fetch("workspaces").find { |each| each["name"] == workspace }
-        found && found["repositoryPath"]
+        return unless found
+
+        members = Array(found["repositories"]).select { |each| each.is_a?(Hash) }
+        member = members.find { |each| each["name"] == repository.to_s }
+        return member["repositoryPath"] if member
+        return if only
+        if members.size > 1 && !MachineRole.blank?(repository)
+          raise Refused, "#{repository} is not a repository of workspace #{workspace}, which has #{members.map { |each| each['name'] }.join(', ')}"
+        end
+
+        found["repositoryPath"]
       rescue Paneyard::Error, KeyError
         nil
       end

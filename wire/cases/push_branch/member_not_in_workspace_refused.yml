@@ -1,0 +1,36 @@
+says: a repository the job's workspace does not have is refused, naming it and the ones it has, and nothing is pushed
+since: "2.19"
+needs: [repository_sets]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    libbase: { files: { "lib.rb": "y\n" } }
+    libchange: { parent: libbase, files: { "lib2.rb": "z\n" } }
+    otherbase: { files: { "o.rb": "o\n" } }
+  origin:
+    sim: { main: base }
+    lib: { main: libbase }
+    other: { main: otherbase }
+  workspace: { paneyard/job-1: change }
+  workspaces:
+    lib: { paneyard/job-1: libchange }
+command:
+  op: push_branch
+  arguments: { repository: other, base_branch: main, workspace: sim, branch: lab/pr-greet, commit: otherbase }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: other is not a repository of workspace sim, which has sim, lib
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  origins:
+    lib: {}
+    other: {}
+  machine: {}
