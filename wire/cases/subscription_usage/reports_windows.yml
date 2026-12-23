@@ -40,6 +40,7 @@ then:
         check_output: true
         pull_requests: true
         files_commit: true
+        repository_sets: true
 - event:
     kind: subscription_usage
     payload:

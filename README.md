@@ -342,6 +342,15 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
   is `base_commit` does it go on, the workspace then starting from it as from any base commit. A different hash is refused saying both; a path that is
   not inside the repository (absolute, `..`, `.git`) or a file that is not text is refused; nothing is queued. The result adds `files_commit` (the hash).
   Capabilities say `files_commit: true`.
+- **A job across several repositories** (2.19). `queue_job`'s `arguments` may hold `repositories` beside `repository`, `base_commit` and `queue_arguments`:
+  `[{name, base_branch, base_commit}]`, every repository of the project, the primary first (it is `repository` at `base_commit`; `queue_arguments.baseBranch`
+  is then the map `{name => branch}` Paneyard takes, passed on as given and refused if it disagrees). With gembani's own Paneyard the agent makes a checkout of each
+  under its workspaces directory (from its clone of each), puts each base branch at its base commit (forward only) and registers the workspace with all of them
+  (`register_workspace`, then `addTo` for the others). All of them or nothing: one it cannot prepare is a refusal that names it, and no checkout, branch, workspace
+  or run is left. The result adds `repositories: [names]`. The `job` event passes on Paneyard's `handoff.candidates: [{name, branch, commit}]`. `push_branch` and
+  `add_to_branch` take any repository of the job's workspace as `repository` (the commit is brought from that repository's checkout; every branch rule holds per repository),
+  and `run_check` may name `beside: [{repository, commit}]`: a scratch clone of each at exactly that commit at `../<name>` from the code, gone when the check ends.
+  A repository or commit the machine lacks is a refusal naming it. Capabilities say `repository_sets: true`; see `wire/README.md`.
 - **A person's PRs, with the machine's own `gh` login** (2.17). Four more operations the server may name, each given plain data; the agent runs `gh` once,
   as the login `gh` is signed in as on that machine, against `-R owner/name`, from no checkout (the root directory), with `GH_PROMPT_DISABLED=1`. It never tries
   a write again and never forces anything (no `--admin`, `--auto`, squash, rebase or branch deletion). Each answers as any operation does, in its `command_result`

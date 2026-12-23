@@ -1,0 +1,70 @@
+says: a check may have other repositories beside the commit under test, each a scratch clone at exactly the commit named, at ../<name> from where the command runs; both are gone when it ends
+since: "2.19"
+needs: [check_output, repository_sets]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    libbase: { files: { "lib.rb": "y\n" } }
+    libchange: { parent: libbase, files: { "lib2.rb": "z\n" } }
+    liblater: { parent: libchange, files: { "later.rb": "no\n" } }
+  workspace: { paneyard/job-1: change }
+  workspaces:
+    lib: { paneyard/job-1: libchange, paneyard/job-2: liblater }
+  origin:
+    sim: { main: base, factory.yml: { commands: { tests: 'git -C ../lib rev-parse HEAD > "$FACTORY_OUT/lib_at.txt"; test -f ok.txt && test -f ../lib/lib2.rb && test ! -e ../lib/later.rb' } } }
+    lib: { main: libbase }
+command:
+  op: run_check
+  arguments: { key: check-step-1, step_id: 1, repository: sim, base_branch: main, workspace: sim, name: tests, commit: change, beside: [ { repository: lib, commit: libchange } ] }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        started: true
+        run: git -C ../lib rev-parse HEAD > "$FACTORY_OUT/lib_at.txt"; test -f ok.txt
+          && test -f ../lib/lib2.rb && test ! -e ../lib/later.rb
+        from: repository
+- upload:
+    check: check-step-1
+    path: lib_at.txt
+    content: 'libchange
+
+      '
+- upload:
+    check: check-step-1
+    path: ".gembani/check-output.log"
+    content: |
+      warning: You appear to have cloned an empty repository.
+      warning: You appear to have cloned an empty repository.
+      exit status: 0
+- event:
+    kind: check
+    payload:
+      key: check-step-1
+      state: passed
+      log: |
+        warning: You appear to have cloned an empty repository.
+        warning: You appear to have cloned an empty repository.
+        exit status: 0
+      files: 1
+      output_file:
+        path: ".gembani/check-output.log"
+        bytes: 127
+        sha256: abc7c9859efa7f2a70ba269fcde4a01d5240f9b643ba58707839b7687a828519
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  origins:
+    lib: {}
+  machine:
+    refs:
+      repos/lib.git:
+        refs/factory/workspace/paneyard/job-1: libchange
+        refs/factory/workspace/paneyard/job-2: liblater
+      repos/sim.git:
+        refs/factory/workspace/paneyard/job-1: change

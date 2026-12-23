@@ -1,0 +1,38 @@
+says: push_branch for a repository of the job's workspace that is not the primary brings the commit from that repository's checkout, and pushes it to that repository's origin
+since: "2.19"
+needs: [repository_sets]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    libbase: { files: { "lib.rb": "y\n" } }
+    libchange: { parent: libbase, files: { "lib2.rb": "z\n" } }
+  origin:
+    sim: { main: base }
+    lib: { main: libbase }
+  workspace: { paneyard/job-1: change }
+  workspaces:
+    lib: { paneyard/job-1: libchange }
+command:
+  op: push_branch
+  arguments: { repository: lib, base_branch: main, workspace: sim, branch: lab/pr-greet, commit: libchange }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        pushed: libchange
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  origins:
+    lib:
+      lab/pr-greet: libchange
+  machine:
+    refs:
+      repos/lib.git:
+        refs/factory/workspace/paneyard/job-1: libchange
+        refs/remotes/origin/lab/pr-greet: libchange

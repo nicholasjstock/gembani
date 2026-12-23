@@ -331,6 +331,14 @@ class FakeMachinePaneyard
     when "list_workspaces"
       [ { "workspaces" => workspaces }, false ]
     when "register_workspace"
+      if arguments["addTo"] # another repository of a workspace: its list, the primary first, as Paneyard's list_workspaces says it
+        target = workspaces.find { |each| each["name"] == arguments["addTo"] } or return [ { "message" => "no workspace #{arguments['addTo']}" }, true ]
+        list = (target["repositories"] ||= [ { "name" => File.basename(target["repositoryPath"].to_s).delete_suffix(".git"), "primary" => true, "repositoryPath" => target["repositoryPath"] } ])
+        return [ { "message" => "#{arguments['name']} is in #{target['name']} already" }, true ] if list.any? { |each| each["name"] == arguments["name"] }
+
+        list << { "name" => arguments["name"], "primary" => false, "repositoryPath" => arguments["path"], "defaultBaseBranch" => arguments["defaultBaseBranch"] }
+        return [ target, false ]
+      end
       return [ { "message" => "a workspace named #{arguments['name']} is already registered" }, true ] if workspaces.any? { |each| each["name"] == arguments["name"] }
 
       workspace = { "name" => arguments["name"], "repositoryPath" => arguments["path"], "defaultBaseBranch" => arguments["defaultBaseBranch"], "activeRuns" => 0 }
