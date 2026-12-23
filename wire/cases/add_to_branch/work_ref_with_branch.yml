@@ -1,0 +1,61 @@
+says: where origin has the branch too, the change is merged onto each, and both are moved in one push
+since: "2.17"
+needs: [work_refs]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    side: { parent: base, files: { "side.txt": "aside\n" } }
+    theirs: { parent: base, files: { "theirs.txt": "t\n" } }
+    mine: { parent: base, files: { "mine.txt": "m\n" } }
+  origin:
+    sim: { main: base, lab/pr-greet: change, refs/factory/work/lab/pr-greet: change }
+  workspace: { paneyard/job-2: side }
+command:
+  op: add_to_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: lab/pr-greet, commit: side, start: base, label: the side change, work_ref: true }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        head: "$merge"
+- event:
+    kind: refs
+    payload:
+      repository: sim
+      origin: "<sandbox>/github/sim.git"
+      path: "<sandbox>/repos/sim.git"
+      refs:
+        main: base
+        lab/pr-greet: "$merge"
+      commands: {}
+      services: {}
+leaves:
+  origin:
+    lab/pr-greet:
+      is: "$merge"
+      parents:
+      - change
+      - side
+      subject: Merge the side change
+      files:
+        side.txt: aside
+    refs/factory/work/lab/pr-greet:
+      is: "$merge"
+      parents:
+      - change
+      - side
+      subject: Merge the side change
+      files:
+        side.txt: aside
+  github: []
+  paneyard: []
+  machine:
+    refs:
+      repos/sim.git:
+        refs/factory/origin-work/lab/pr-greet: "$merge"
+        refs/factory/workspace/paneyard/job-2: side
+        refs/remotes/origin/lab/pr-greet: "$merge"

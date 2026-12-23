@@ -1,0 +1,57 @@
+says: a check whose input file the server answers 409 for, or whose size is not what was said, is not started, and the refusal names the file and says why
+since: "2.17"
+needs: [check_output, input_files]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  workspace: { paneyard/job-1: base }
+  origin:
+    sim: { main: base, factory.yml: { commands: { tests: 'echo ran' } } }
+  server:
+    result_files:
+      "512": { "a.txt": 409, "b.txt": "two\n" }
+commands:
+- op: run_check
+  key: check-step-1
+  arguments:
+    key: check-step-1
+    step_id: 1
+    repository: sim
+    base_branch: main
+    workspace: sim
+    name: tests
+    commit: base
+    inputs: { key: run-7, files: [ { result: 512, directory: make-512, files: [ { path: a.txt, bytes: 4, sha256: 27dd8ed44a83ff94d557f9fd0412ed5a8cbca69ea04922d88c01184a07300a5a } ] } ] }
+- op: run_check
+  key: check-step-2
+  arguments:
+    key: check-step-2
+    step_id: 2
+    repository: sim
+    base_branch: main
+    workspace: sim
+    name: tests
+    commit: base
+    inputs: { key: run-7, files: [ { result: 512, directory: make-512, files: [ { path: b.txt, bytes: 9, sha256: 27dd8ed44a83ff94d557f9fd0412ed5a8cbca69ea04922d88c01184a07300a5a } ] } ] }
+then:
+- fetch: "/machine/results/512/files?path=a.txt"
+- fetch: "/machine/results/512/files?path=b.txt"
+- event:
+    kind: command_result
+    payload:
+      key: check-step-1
+      ok: false
+      class: refused
+      error: 'result 512''s file a.txt could not be fetched: result 512''s file a.txt is not ready: the run has not finished'
+- event:
+    kind: command_result
+    payload:
+      key: check-step-2
+      ok: false
+      class: refused
+      error: 'result 512''s file b.txt is not what was said: 4 bytes came, not 9'
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  machine: {}
