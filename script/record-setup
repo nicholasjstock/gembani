@@ -106,6 +106,14 @@ session() {
   docker exec "$machine" cat /tmp/session.log 2>/dev/null | tr -d '\r' || true
 }
 
+# The first command on the machine that failed, as "step<TAB>what it printed", or nothing. A step is the last
+# command typed at the "$ " prompt; a failure is what a missing flag, command or download prints.
+first_error() {
+  printf '%s\n' "$1" | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' | awk '
+    /^\$ ./ { step = substr($0, 3) }
+    /unknown flag|unknown command|^Usage:|command not found|^curl: \([0-9]+\)/ { print step "\t" $0; exit }'
+}
+
 wait_secs=600
 gh_code=
 claude_url=
@@ -121,6 +129,11 @@ expire() { # what ran out: stop the recording with a plain message
 while kill -0 "$runner" 2>/dev/null; do
   said=$(session)
   now=$(date +%s)
+  # 0. Any step failing stops the recording at once: the tape would only wait on for its timeout.
+  if [ -n "$(first_error "$said")" ]; then
+    docker kill "$recorder" >/dev/null 2>&1 || true
+    break
+  fi
   # 1. GitHub: a one-time code to approve at github.com/login/device.
   if [ -z "$gh_code" ]; then
     gh_code=$(printf '%s\n' "$said" | sed -n 's/.*one-time code: \([A-Z0-9-]*\).*/\1/p' | head -n 1)
@@ -193,6 +206,10 @@ fail() {
 }
 
 [ -z "$timed_out" ] || exit 1
+broken=$(first_error "$(session)")
+if [ -n "$broken" ]; then
+  fail "A step on the machine failed: \"$(printf '%s' "$broken" | cut -f1)\" printed: $(printf '%s' "$broken" | cut -f2-)"
+fi
 [ "$status" = 0 ] || fail "The recording did not finish (vhs exited $status)."
 [ -n "$gh_code" ] || fail "No GitHub code was shown."
 name=gembani-setup

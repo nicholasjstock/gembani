@@ -77,4 +77,46 @@ class RecordSetupTest < Minitest::Test
     assert_match(/\bgh=\d+\.\d+\.\d+-\S+/, DOCKERFILE)
     assert_match(/ARG CLAUDE_VERSION=\d+\.\d+\.\d+/, DOCKERFILE)
   end
+
+  def test_the_tape_types_no_flag_the_pinned_gh_lacks
+    refute_includes TAPE, "--skip-ssh-key" # gh 2.45 has none; with --git-protocol https it asks nothing about SSH keys
+    login = typed.find { |line| line.start_with?("gh auth login") }
+    assert_equal %w[--web --hostname --git-protocol], login.scan(/--[a-z-]+/)
+    assert_empty typed.grep(/^gh auth (status|setup-git)/).flat_map { |line| line.scan(/--[a-z-]+/) }
+  end
+
+  # A fake docker: the machine's session log is a file, the recorder runs until killed.
+  def run_with_fake_machine(session, recorder_exit: nil)
+    Dir.mktmpdir do |dir|
+      File.write(File.join(dir, "session.log"), session)
+      docker = File.join(dir, "docker")
+      File.write(docker, <<~SH)
+        #!/bin/sh
+        case $1 in
+          info|build|create|cp|rm|run) exit 0 ;;
+          kill) touch "$FAKE/killed"; exit 0 ;;
+          start) #{recorder_exit ? "sleep 1; exit #{recorder_exit}" : 'while [ ! -f "$FAKE/killed" ]; do sleep 0.1; done; exit 137'} ;;
+          exec) case $* in *"cat /tmp/session.log"*) cat "$FAKE/session.log"; exit 0 ;; esac; exit 1 ;;
+        esac
+      SH
+      File.chmod(0o755, docker)
+      env = { "FAKE" => dir, "PATH" => "#{dir}:#{ENV['PATH']}", "WITH_CLAUDE" => "0" }
+      Open3.capture3(env, File.join(ROOT, "script/record-setup"), "--dry-run", "--out", File.join(dir, "out"), chdir: dir)
+    end
+  end
+
+  def test_a_failing_step_stops_the_recording_and_is_named
+    log = "$ gh auth login --web --hostname github.com --git-protocol https --skip-ssh-key\r\nunknown flag: --skip-ssh-key\r\n\r\nUsage:  gh auth login\r\n"
+    _out, err, status = run_with_fake_machine(log)
+    refute status.success?
+    assert_includes err, 'A step on the machine failed: "gh auth login --web --hostname github.com --git-protocol https --skip-ssh-key" printed: unknown flag: --skip-ssh-key'
+  end
+
+  def test_a_recording_that_went_well_is_not_called_failed
+    log = "$ gh auth login --web --hostname github.com --git-protocol https\r\n! First copy your one-time code: ABCD-1234\r\n"
+    out, err, status = run_with_fake_machine(log, recorder_exit: 0)
+    assert status.success?, err
+    assert_includes out, "ABCD-1234"
+    refute_includes err, "step on the machine failed"
+  end
 end
