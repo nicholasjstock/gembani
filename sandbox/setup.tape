@@ -29,7 +29,7 @@ Wait+Screen@90s /Next: gembani setup/
 Sleep 2s
 
 # GitHub: a one-time code the person approves in their browser (device flow).
-Type "gh auth login --web --hostname github.com --git-protocol https --skip-ssh-key"
+Type "gh auth login --web --hostname github.com --git-protocol https"
 Sleep 500ms
 Enter
 Wait+Screen@60s /one-time code/
