@@ -113,6 +113,22 @@ gembani sync
 
 Or run it from a clone of this repository (`bin/gembani setup https://<factory>`), and update that with `git pull`.
 
+## Two machines
+
+People use gembani on two computers: one where their Claude sessions run, one that runs the jobs.
+
+- **Sessions machine** (Claude reaches Factory through `gembani mcp`): `gembani setup https://<factory>` and
+  nothing more once `gembani check` is green. Never `gembani work` there, and no Paneyard.
+- **Jobs machine**: the same install line and `gembani setup https://<factory>`, then `gembani work --install`
+  (a service; `gembani work` by hand), with its own Paneyard.
+- **One computer doing both**: `gembani work --install` on it.
+
+Factory sends a run to the asking machine if it runs jobs, else your default machine that runs jobs, else
+your first active one; with none, a run is refused. The client cannot see which machine that is, so
+`gembani status` says only that your runs go to a machine of yours that runs jobs. `gembani setup` ends with these
+steps (with this server's address), and `gembani status` says which role this machine has: sessions only,
+runs jobs, or both. Neither registers a machine or makes it the default.
+
 ## Try it on a fresh machine
 
 `sandbox/` is a fresh Ubuntu 24.04 machine in Docker (Ruby, git, curl, CA certificates, timezone data, tar and

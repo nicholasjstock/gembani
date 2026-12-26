@@ -34,7 +34,7 @@ class NeedsTest < ClientTest
   end
 
   def check(*arguments)
-    environment = { "HOME" => @home, "GEMBANI_ENV" => @file, "PATH" => @bin, "CLAUDE_CONFIG_DIR" => nil, "PANEYARD_URL" => nil }
+    environment = { "HOME" => @home, "GEMBANI_ENV" => @file, "PATH" => @bin, "CLAUDE_CONFIG_DIR" => nil, "PANEYARD_URL" => nil, "CODEX_HOME" => File.join(@home, ".codex") }
     said, status = Open3.capture2e(environment, RbConfig.ruby, PROGRAM, *(arguments.empty? ? [ "check" ] : arguments))
     [ said, status ]
   end
@@ -148,5 +148,62 @@ class NeedsTest < ClientTest
     assert_includes status, "What this machine needs"
     assert_includes status, "Everything this machine needs is ready."
     assert_includes Gembani::USAGE, "gembani check"
+  end
+
+  def setup_said
+    check("setup", "--url", @server.url, "--no-claude").first
+  end
+
+  def installed_service
+    unit = File.join(@home, ".config/systemd/user/gembani-work.service")
+    FileUtils.mkdir_p(File.dirname(unit))
+    File.write(unit, "[Service]\n")
+  end
+
+  test "setup ends with what this machine can do and the steps for both roles, with this server's address" do
+    everything
+    said = setup_said
+    assert_includes said, "This machine can now: use Factory from Claude (sessions)."
+    assert_includes said, "nothing more is needed"
+    assert_includes said, "curl -fsSL #{@server.url}/client/install.sh | sh"
+    assert_includes said, "gembani setup #{@server.url}"
+    assert_includes said, "gembani work --install"
+    assert_includes said, "One machine doing both: `gembani work --install` here"
+    assert_not_includes said, "and it runs jobs"
+    assert_not_includes said, "fm_secret_token"
+  end
+
+  test "setup on a machine that already runs jobs says so; one that is not ready says what to fix first" do
+    everything
+    installed_service
+    assert_includes setup_said, "use Factory from Claude (sessions), and it runs jobs (`gembani work`)."
+    File.delete(File.join(@bin, "claude"))
+    assert_includes setup_said, "not yet use Factory from Claude: see what is to fix above"
+  end
+
+  test "status: a sessions-only machine says its role and that its runs go to a machine that runs jobs" do
+    everything
+    said, = check("status")
+    assert_includes said, "Role of this machine: sessions only"
+    assert_includes said, "Your runs go to a machine of yours that runs jobs (`gembani work`)"
+    assert_includes said, "a run is refused"
+    assert_includes said, "gembani work --install"
+  end
+
+  test "status: a machine that runs jobs and is signed in is both; one not signed in only runs jobs" do
+    everything
+    installed_service
+    said, = check("status")
+    assert_includes said, "Role of this machine: both"
+    assert_not_includes said, "Your runs go to"
+    File.delete(@file)
+    said, = check("status")
+    assert_includes said, "Role of this machine: runs jobs (`gembani work`); not signed in for sessions"
+  end
+
+  test "help has a Two machines section" do
+    assert_includes Gembani::USAGE, "Two machines"
+    assert_includes Gembani::USAGE, "gembani work --install"
+    assert_includes File.read(File.expand_path("../../README.md", __dir__)), "## Two machines"
   end
 end

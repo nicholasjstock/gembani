@@ -111,6 +111,17 @@ module Gembani
       #{PROGRAM} doctor               the same as status
       #{PROGRAM} version              print the version
 
+    Two machines
+      One computer you talk to Claude from, one that runs the jobs (or one computer doing both):
+      - Sessions machine: `#{PROGRAM} setup <server-url>` and nothing more. Claude reaches Factory through
+        `#{PROGRAM} mcp`. No `#{PROGRAM} work`, no Paneyard there.
+      - Jobs machine: the same install line and `#{PROGRAM} setup <server-url>`, then `#{PROGRAM} work --install`
+        (a service; `#{PROGRAM} work` by hand), with its own Paneyard.
+      - Both on one computer: `#{PROGRAM} work --install` there.
+      Factory sends a run to the asking machine if it runs jobs, else your default machine that runs
+      jobs, else your first active one; with none, a run is refused. Setup and `#{PROGRAM} status` say
+      what this machine is and what to do; nothing registers a machine or makes it the default.
+
     #{OLD_NAMES.join(' and ')} are its old names: they still run it, for one version.
   TEXT
 
@@ -6916,13 +6927,54 @@ module Gembani
       connect_claude unless @arguments.include?("--no-claude")
       install_skill(claude: !@arguments.include?("--no-claude"))
       missing = projects.select { |project| project["problem"] && !File.directory?(File.join(project["path"], ".git")) }
-      optional = "Running jobs here as well is optional: `#{PROGRAM} work` says what it needs."
       needs_report("What this machine needs, now:")
-      return @out.puts("This machine can use Factory from Claude now. #{optional}") if missing.empty?
+      two_machines(url)
+      return if missing.empty?
 
-      @out.puts optional
       fix = missing.any? { |project| project["unreadable"] } ? "#{github_commands}, then `#{PROGRAM} sync`" : "see PROBLEM above, then `#{PROGRAM} sync`"
       @out.puts "Setup is not finished: #{missing.size} of #{projects.size} projects were not cloned (#{missing.map { |project| project['project'] }.join(', ')}). To get them: #{fix}."
+    end
+
+    # Whether this machine runs jobs: `work` is running here (its lock is held) or installed as a service.
+    def runs_jobs?
+      return true if File.exist?(service.path)
+
+      file = File.join(machine_state_directory, "work.lock")
+      return false unless File.file?(file)
+
+      File.open(file, File::RDONLY) { |lock| !lock.flock(File::LOCK_SH | File::LOCK_NB) }
+    rescue SystemCallError
+      false
+    end
+
+    # Setup's last words: what this machine can do now and what to do on each machine of a
+    # two-machine setup. Nothing here registers or changes anything.
+    def two_machines(url)
+      needs = Needs.new(@settings, claude_file: claude_file, program_command: [ RbConfig.ruby, installed_program, "mcp" ])
+      ready = needs.problems.none? { |line| Needs::GROUPS.first.last.include?(line.key) }
+      can = ready ? "use Factory from Claude (sessions)" : "not yet use Factory from Claude: see what is to fix above"
+      can += ", and it runs jobs (`#{PROGRAM} work`)" if runs_jobs?
+      @out.puts "This machine can now: #{can}."
+      @out.puts "Two machines, or one:"
+      @out.puts "  - This machine (your Claude sessions, reaching Factory through `#{PROGRAM} mcp`): #{ready ? 'nothing more is needed' : 'fix what is listed above, then nothing more is needed'}."
+      @out.puts "  - The machine that runs the jobs: install #{PROGRAM} there (`curl -fsSL #{url}/client/install.sh | sh`), `#{PROGRAM} setup #{url}`, then `#{PROGRAM} work --install` (it keeps running, with its own Paneyard)."
+      @out.puts "  - One machine doing both: `#{PROGRAM} work --install` here."
+      @out.puts "  Details: `#{PROGRAM} help`, \"Two machines\"."
+    end
+
+    # `status`: the role this machine has, and for one that does not run jobs where its runs go.
+    def role_lines
+      sessions = @settings.connected?
+      jobs = runs_jobs?
+      role = if sessions && jobs then "both: sessions (Claude reaches Factory from here) and runs jobs"
+      elsif jobs then "runs jobs (`#{PROGRAM} work`); not signed in for sessions"
+      elsif sessions then "sessions only (Claude reaches Factory from here; no jobs run here)"
+      else "none yet: not signed in, and `#{PROGRAM} work` is not running here (`#{PROGRAM} setup <server-url>`)"
+      end
+      lines = [ "Role of this machine: #{role}." ]
+      lines << "  Your runs go to a machine of yours that runs jobs (`#{PROGRAM} work`): Factory chooses it, and this machine cannot see which. " \
+               "If you have none, a run is refused: install #{PROGRAM} on a computer that will run jobs, `#{PROGRAM} setup #{@settings.url}`, then `#{PROGRAM} work --install` there (or here, to do both)." if sessions && !jobs
+      lines
     end
 
     # `gembani check`: what this machine needs, all of it at once. Changes nothing; the
@@ -7129,6 +7181,7 @@ module Gembani
       needs_report("What this machine needs (`#{PROGRAM} check` says only this):")
       @out.puts "This machine can: #{@settings.connected? ? 'use Factory from Claude' : 'nothing yet (not signed in)'}" \
         "#{missing.empty? ? ', and run jobs (`' + PROGRAM + ' work`)' : '. It cannot run jobs: ' + missing.map { |need| need.split(':').first }.join(', ') + ' missing (optional)'}."
+      role_lines.each { |line| @out.puts line }
       paneyard_status.each { |line| @out.puts line }
       copies = Checkout.new(nil).list(sizes: false).size
       @out.puts "#{copies} throwaway #{copies == 1 ? 'copy' : 'copies'} from checkout on this machine (`#{PROGRAM} checkout list`)." if copies.positive?
