@@ -242,7 +242,7 @@ class WireCasesTest < ClientTest
     commands = cases.flat_map { |data| WireCases.commands(data) }
     assert_equal Role::Worker::OPS.sort, commands.map { |command| command["op"] }.uniq.sort
     kinds = cases.flat_map { |data| (data["then"].is_a?(Array) ? data["then"] : []).filter_map { |item| item.dig("event", "kind") } }.uniq
-    assert_equal %w[check command_result job machine refs subscription_usage], kinds.sort
+    assert_equal %w[check command_result job machine operator_request operator_request_ended refs subscription_usage], kinds.sort
     assert_operator cases.count { |data| data["kind"] == "call" }, :>=, 3
     assert_operator cases.count { |data| data["commands"] }, :>=, 1
     cases.each do |data|
@@ -399,6 +399,7 @@ class WireCasesTest < ClientTest
     @bundled = world["bundled"] # gembani's own Paneyard: it knows no workspace but those the case names, and its workspaces are made by the agent
     @paneyard.workspaces.replace(paneyard.fetch("workspaces", []).map { |own| own.merge("repositoryPath" => own["repositoryPath"].to_s.gsub("<sandbox>", @sandbox)) }) if @bundled
     @disk = world["disk"]
+    @running = world.dig("operator", "running") # { run id => the job's key }
     server.fetch("result_files", {}).each { |result, files| files.each { |path, text| @server.result_files[[ result.to_i, path ]] = text } }
     paneyard.fetch("runs", {}).each do |id, own|
       @paneyard.runs[id] = { "runId" => id, "status" => "queued", "backend" => "process", "arguments" => { "workspace" => "sim" } }.merge(own)
@@ -419,9 +420,12 @@ class WireCasesTest < ClientTest
     checks = Role::Checks.new(root: File.join(@sandbox, "checks"))
     server = Role::ServerClient.new(url: @server.url, token: FakeFactory::TOKEN, timeout: 5)
     paneyard = Role::Paneyard.new(url: @paneyard.url, timeout: 5)
+    @operator_directory = File.join(@sandbox, "operator")
+    operator = Role::OperatorRequests.new(state: state, directory: @operator_directory)
+    (@running || {}).each { |run, launch| state.watching[run] = { "workspace" => "sim", "launch" => launch } } # runs the agent follows, as queue_job made it
     own = @bundled ? { workspaces: Role::Workspaces.new(root: File.join(@sandbox, "workspaces"), repositories: kept) } : {}
-    Role::Agent.new(server: server, state: state, worker: Role::Worker.new(paneyard: paneyard, repositories: kept, checks: checks, server: server, trials: Gembani::Trials.new(root: File.join(@sandbox, "trials")), **own),
-                    repositories: kept, checks: checks, capabilities: -> { Role::Capabilities.discover(paneyard: paneyard) }, disk: -> { @disk }, log: ->(_) {})
+    Role::Agent.new(server: server, state: state, worker: Role::Worker.new(paneyard: paneyard, repositories: kept, checks: checks, server: server, trials: Gembani::Trials.new(root: File.join(@sandbox, "trials")), operator: operator, **own),
+                    repositories: kept, checks: checks, operator: operator, capabilities: -> { Role::Capabilities.discover(paneyard: paneyard) }, disk: -> { @disk }, log: ->(_) {})
   end
 
   # Turns until one says nothing new and no check is running.
@@ -515,7 +519,24 @@ class WireCasesTest < ClientTest
   end
 
   def snapshot
-    { "origin" => origin_refs, "origins" => @others.transform_values { |path| origin_refs(path) }, "github" => github_rows, "paneyard" => @paneyard.changes.size, "machine" => machine_state }
+    { "origin" => origin_refs, "origins" => @others.transform_values { |path| origin_refs(path) }, "github" => github_rows, "paneyard" => @paneyard.changes.size, "machine" => machine_state,
+      "operator" => operator_returns }
+  end
+
+  # What each call of request_operator was handed back (the answer files the agent wrote), by request id.
+  def operator_returns
+    Dir[File.join(@operator_directory, "answers", "*.json")].sort.to_h do |file|
+      found = JSON.parse(File.read(file))
+      [ found.delete("id"), found ]
+    end
+  end
+
+  # The calls of request_operator a case says the jobs' agents make: left in the spool as the tool leaves them.
+  def ask_operator(asks)
+    Array(asks).each do |ask|
+      Role::OperatorRequests.spool_request(@operator_directory, ask.fetch("id"), ask.fetch("run"), ask.fetch("reason"))
+      Role::OperatorRequests.spool_withdrawal(@operator_directory, ask["id"]) if ask["withdrawn"]
+    end
   end
 
   def origin_changes(before, after, origin = @origin)
@@ -544,6 +565,8 @@ class WireCasesTest < ClientTest
     commands.each do |command|
       @server.add_command(command["key"], command["op"], sha_of(deep(command["arguments"]) { |text| @bound.fetch(text, text) }))
     end
+    ask_operator(data["asks"])
+    Array(data["ends"]).each { |run| @paneyard.update(run, "status" => "completed", "session" => { "status" => "done", "live" => false, "outcome" => "done", "result" => "exit status: 0" }) } # jobs that end meanwhile
     quiet(agent)
     first = sent(mark, kept)
     assert_equal (1..@server.events.size).to_a, @server.events.map { |event| event["seq"] }, "numbered one after another"
@@ -556,6 +579,7 @@ class WireCasesTest < ClientTest
       actual["leaves"]["origins"] = @others.to_h { |name, path| [ name, said(origin_changes(before["origins"][name], after["origins"][name], path)) ] }
       expected_leaves = expected_leaves.merge("origins" => @others.keys.to_h { |name| [ name, {} ] }.merge(expected_leaves["origins"] || {}))
     end
+    actual["leaves"]["operator"] = after["operator"] if expected_leaves.key?("operator") # what the waiting calls were handed
     actual["leaves"]["machine"] = said(machine_changes(before["machine"], after["machine"])) if expected_leaves.key?("machine") # a case that says nothing of the machine's disk is not about it
     again(agent, first, after)
     [ actual, { "then" => data["then"] || [], "leaves" => expected_leaves } ]

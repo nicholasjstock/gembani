@@ -1,0 +1,46 @@
+says: "cancelling a job that has a request waiting ends the request as cancelled, and the waiting call is told"
+since: "2.20"
+needs: [operator_requests]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  paneyard:
+    runs: { run-1: { status: running, session: { live: true, agentStatus: working } } }
+  operator:
+    running: { run-1: job-1 }
+asks:
+- { run: run-1, id: req-a1b2c3d4, reason: "Please sign in." }
+command:
+  op: cancel_job
+  arguments: { run_id: run-1, workspace: sim }
+then:
+- event:
+    kind: operator_request
+    payload: { launch: job-1, request_id: req-a1b2c3d4, reason: Please sign in. }
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result: { said: 'Its session was closed: the agent quit and its worktree was kept.' }
+- event:
+    kind: job
+    payload:
+      run:
+        runId: run-1
+        status: failed
+        backend: process
+        session: { live: false, agentStatus: working, outcome: failed, status: failed }
+        checkpoints: []
+- event:
+    kind: operator_request_ended
+    payload: { launch: job-1, request_id: req-a1b2c3d4, ended: cancelled }
+leaves:
+  origin: {}
+  github: []
+  paneyard:
+  - { call: close_session, arguments: { runId: run-1, workspace: sim } }
+  operator:
+    req-a1b2c3d4: { answer: cancelled }

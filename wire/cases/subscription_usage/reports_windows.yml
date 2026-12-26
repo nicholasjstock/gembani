@@ -41,6 +41,7 @@ then:
         pull_requests: true
         files_commit: true
         repository_sets: true
+        operator_requests: true
 - event:
     kind: subscription_usage
     payload:

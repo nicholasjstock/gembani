@@ -29,3 +29,4 @@ capabilities:
   pull_requests:        { since: "2.17", says: "open_pr, ready_pr, retarget_pr and merge_pr, written with this machine's own gh login" }
   files_commit:         { since: "2.18", says: "queue_job's `files_commit`: the commit a run starts from, made here from plain data and checked to be `base_commit`" }
   repository_sets:      { since: "2.19", says: "queue_job's `repositories`: one job across several repositories (a checkout of each, one Paneyard workspace); push_branch and add_to_branch take any repository of the job's workspace; run_check's `beside`" }
+  operator_requests:  { since: "2.20", says: "a job's agent can ask the operator and wait (the request_operator tool): `operator_request` and `operator_request_ended` events go up, and the command `answer_operator_request` brings the answer back" }

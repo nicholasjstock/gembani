@@ -1,0 +1,33 @@
+says: "the operator's answer is handed to the call waiting for it, and the request ends as answered"
+since: "2.20"
+needs: [operator_requests]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  paneyard:
+    runs: { run-1: { status: running, session: { live: true, agentStatus: working } } }
+  operator:
+    running: { run-1: job-1 }
+asks:
+- { run: run-1, id: req-a1b2c3d4, reason: "Please sign in to the staging site in the browser; I will wait." }
+command:
+  op: answer_operator_request
+  arguments: { launch: job-1, request_id: req-a1b2c3d4, answer: answered, response: "Signed in; the session is in the browser profile." }
+then:
+- event:
+    kind: operator_request
+    payload: { launch: job-1, request_id: req-a1b2c3d4, reason: "Please sign in to the staging site in the browser; I will wait." }
+- event:
+    kind: command_result
+    payload: { key: cmd-1, ok: true, result: { resolved: true, state: answered } }
+- event:
+    kind: operator_request_ended
+    payload: { launch: job-1, request_id: req-a1b2c3d4, ended: answered }
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  operator:
+    req-a1b2c3d4: { answer: answered, response: "Signed in; the session is in the browser profile." }
