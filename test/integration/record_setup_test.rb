@@ -17,11 +17,11 @@ class RecordSetupTest < Minitest::Test
   end
 
   def test_steps_are_in_order
-    wanted = [ "curl -fsSL @FACTORY@/client/install.sh | sh", "gh auth login --web", "gh auth setup-git", "claude-login",
+    wanted = [ "curl -fsSL @FACTORY@/client/install.sh | sh", "gembani check", "gh auth login --web", "gh auth setup-git", "claude-login",
                "gembani setup @FACTORY@ --no-browser", "gembani status", "claude -p" ]
     at = wanted.map { |step| typed.index { |line| line.start_with?(step) } or flunk("the tape never types #{step}") }
     assert_equal at.sort, at
-    assert_includes typed[at[1]], "--git-protocol https"
+    assert_includes typed[at[2]], "--git-protocol https"
   end
 
   def test_every_wait_is_hidden
@@ -39,7 +39,7 @@ class RecordSetupTest < Minitest::Test
     dry = TAPE.sub(/^# approval:.*\z/m, "")
     assert_includes dry, "gh auth login"
     assert_includes dry, "one-time code"
-    refute_match(/claude-login|^Type "gembani|@WAIT@/, dry.gsub(/^#.*$/, ""))
+    refute_match(/claude-login|^Type "gembani (?!check)|@WAIT@/, dry.gsub(/^#.*$/, ""))
     assert_includes SCRIPT, %q(sed '/^# approval:/,$d')
   end
 
@@ -83,6 +83,41 @@ class RecordSetupTest < Minitest::Test
     login = typed.find { |line| line.start_with?("gh auth login") }
     assert_equal %w[--web --hostname --git-protocol], login.scan(/--[a-z-]+/)
     assert_empty typed.grep(/^gh auth (status|setup-git)/).flat_map { |line| line.scan(/--[a-z-]+/) }
+  end
+
+  def test_the_check_is_shown_on_the_bare_machine_and_again_at_the_end
+    checks = typed.each_index.select { |i| typed[i] == "gembani check" }
+    assert_equal 2, checks.size
+    assert_operator checks.first, :<, typed.index { |l| l.start_with?("gh auth login") }
+    assert_operator checks.last, :>, typed.index { |l| l.start_with?("gembani status") }
+    assert_includes TAPE, "Everything this machine needs is ready"
+    # the first one is before the dry run's cut, so a dry run shows it too
+    assert_includes TAPE.sub(/^# approval:.*\z/m, ""), 'Type "gembani check"'
+  end
+
+  def test_gh_asks_to_authenticate_git_and_the_tape_answers
+    assert_match(%r{Wait\+Screen@60s /Authenticate Git with your GitHub credentials/\nSleep 1s\nEnter\nWait\+Screen@60s /one-time code/}, TAPE)
+  end
+
+  def test_the_last_wait_is_a_line_not_the_screen_end
+    refute_includes TAPE, '/\$ $/'
+    assert_includes TAPE, 'Wait+Line@3m /^\$\s*$/'
+  end
+
+  def test_the_session_is_read_without_colour_codes
+    assert_includes SCRIPT[/^session\(\) \{.*?^\}/m], %q(sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g')
+  end
+
+  def test_the_machine_has_what_the_check_needs
+    %w[ruby git curl tar gh].each { |tool| assert_match(/\b#{tool}\b/, DOCKERFILE[/apt-get[^\n]*install.*?\n\s*&&|install -y.*?rm -rf/m].to_s) }
+    assert_includes DOCKERFILE, "claude.ai/install.sh"
+  end
+
+  def test_the_session_log_colour_does_not_hide_the_code
+    log = "$ gh auth login\r\n! First copy your one-time code: \e[1;38mABCD-1234\e[0m\r\n"
+    out, err, status = run_with_fake_machine(log, recorder_exit: 0)
+    assert status.success?, err
+    assert_includes out, "ABCD-1234"
   end
 
   # A fake docker: the machine's session log is a file, the recorder runs until killed.

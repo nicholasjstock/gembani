@@ -28,9 +28,19 @@ Enter
 Wait+Screen@90s /Next: gembani setup/
 Sleep 2s
 
+# The check on a bare machine: everything not yet done, each with its fix, before any sign-in.
+Type "gembani check"
+Sleep 500ms
+Enter
+Wait+Screen@60s /things? to fix/
+Sleep 8s
+
 # GitHub: a one-time code the person approves in their browser (device flow).
 Type "gh auth login --web --hostname github.com --git-protocol https"
 Sleep 500ms
+Enter
+Wait+Screen@60s /Authenticate Git with your GitHub credentials/
+Sleep 1s
 Enter
 Wait+Screen@60s /one-time code/
 Sleep 5s
@@ -84,6 +94,13 @@ Sleep 8s
 Type "claude -p 'Using the gembani MCP, name the Factory projects you can see, one short line.' --allowedTools 'mcp__gembani'"
 Sleep 500ms
 Enter
-Wait+Screen@3m /\$ $/
+Wait+Line@3m /^\$\s*$/
 Sleep 8s
 # end claude
+
+# Once more at the end: all ready.
+Type "gembani check"
+Sleep 500ms
+Enter
+Wait+Screen@60s /Everything this machine needs is ready|things? to fix/
+Sleep 8s
