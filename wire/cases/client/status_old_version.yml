@@ -22,6 +22,12 @@ calls:
       headers: { authorization: Bearer fm_example, x-gembani-client: $client_version }
       body: null
     answer: { status: 404, body: {} }
+  - request:
+      method: GET
+      path: /machine/repositories
+      headers: { authorization: Bearer fm_example, x-gembani-client: $client_version }
+      body: null
+    answer: { status: 404, body: {} }
 then:
   exit: 0
   output_lines:

@@ -105,8 +105,22 @@ module Gembani
                                    that starts it again whenever it ends; --uninstall removes it
       #{PROGRAM} work --bundled       use #{PROGRAM}'s own Paneyard (the default, kept as the choice;
                                    --own-paneyard: this machine's own Paneyard instead)
+      #{PROGRAM} check                what this machine needs (Ruby, git, curl, tar, gh and its sign-in, Claude
+                                   Code and its sign-in, gembani connected to it, Codex, Factory), all of it at
+                                   once, each with the step that fixes it; changes nothing, exits 1 if any
       #{PROGRAM} doctor               the same as status
       #{PROGRAM} version              print the version
+
+    Two machines
+      One computer you talk to Claude from, one that runs the jobs (or one computer doing both):
+      - Sessions machine: `#{PROGRAM} setup <server-url>` and nothing more. Claude reaches Factory through
+        `#{PROGRAM} mcp`. No `#{PROGRAM} work`, no Paneyard there.
+      - Jobs machine: the same install line and `#{PROGRAM} setup <server-url>`, then `#{PROGRAM} work --install`
+        (a service; `#{PROGRAM} work` by hand), with its own Paneyard.
+      - Both on one computer: `#{PROGRAM} work --install` there.
+      Factory sends a run to the asking machine if it runs jobs, else your default machine that runs
+      jobs, else your first active one; with none, a run is refused. Setup and `#{PROGRAM} status` say
+      what this machine is and what to do; nothing registers a machine or makes it the default.
 
     #{OLD_NAMES.join(' and ')} are its old names: they still run it, for one version.
   TEXT
@@ -6606,6 +6620,210 @@ module Gembani
     end
   end
 
+  # What this machine needs, checked in one go and said all at once: each need either
+  # fine (the version or login found) or what is wrong with the one command or step that
+  # fixes it. It only looks (a version, an exit status, one read of Claude Code's and
+  # git's settings, one question to Factory): it installs and signs in nothing, prints no
+  # token and calls no model. The one place that knows each need and its fix; setup's
+  # and status's other messages read from it.
+  class Needs
+    Line = Struct.new(:key, :label, :ok, :said, :fix, :optional)
+
+    RUBY_FLOOR = "3.0"
+    GH_INSTALL = "`sudo apt install gh`, `brew install gh`, or https://cli.github.com".freeze
+    CLAUDE_INSTALL = "`curl -fsSL https://claude.ai/install.sh | bash` (https://docs.claude.com/en/docs/claude-code/setup)".freeze
+    GH_FIX_GIT = "`gh auth setup-git` (so that git itself uses gh's sign-in), or add an SSH key to your GitHub account".freeze
+
+    GROUPS = [
+      [ "to use Factory from Claude on this machine", %i[ruby git gh gh_login git_github claude claude_login claude_mcp factory] ],
+      [ "to run jobs here (`#{PROGRAM} work`)", %i[ruby git curl tar claude claude_login gh_login codex factory] ]
+    ].freeze
+
+    def self.on_path?(program)
+      ENV["PATH"].to_s.split(File::PATH_SEPARATOR).any? { |directory| File.executable?(File.join(directory, program)) }
+    end
+
+    def self.mac?
+      RbConfig::CONFIG["host_os"].to_s.match?(/darwin/)
+    end
+
+    # How to install a package here: brew on macOS, apt on Linux.
+    def self.install(package)
+      mac? ? "`brew install #{package}`" : "`sudo apt install #{package}`"
+    end
+
+    # The claude command that connects gembani to Claude Code (what setup runs).
+    def self.claude_add(command)
+      "claude mcp add --scope user #{PROGRAM} -- #{command.join(' ')}"
+    end
+
+    def initialize(settings, claude_file:, program_command:)
+      @settings = settings
+      @claude_file = claude_file
+      @program_command = program_command
+    end
+
+    def lines
+      @lines ||= %i[ruby git curl tar gh gh_login git_github claude claude_login claude_mcp codex factory].map { |key| send("check_#{key}") }
+    end
+
+    def problems
+      lines.reject { |line| line.ok || line.optional }
+    end
+
+    # The report, as lines of text: by what each need is for, then one line to end on.
+    def report
+      by_key = lines.to_h { |line| [ line.key, line ] }
+      out = []
+      GROUPS.each do |title, keys|
+        out << "Needed #{title}:"
+        keys.each { |key| out.concat(render(by_key[key])) }
+      end
+      out << summary
+    end
+
+    def summary
+      bad = problems
+      return "Everything this machine needs is ready." if bad.empty?
+
+      "#{bad.size} #{bad.size == 1 ? 'thing' : 'things'} to fix: #{bad.map(&:label).join(', ')}."
+    end
+
+    private
+
+    def render(line)
+      mark = line.ok ? "ok " : (line.optional ? "-- " : "FIX")
+      out = [ "  #{mark} #{line.label}: #{line.said}" ]
+      out << "      fix: #{line.fix}" if line.fix && !line.ok
+      out
+    end
+
+    def ok(key, label, said) = Line.new(key, label, true, said, nil, false)
+    def bad(key, label, said, fix, optional: false) = Line.new(key, label, false, said, fix, optional)
+
+    def version(name)
+      MachineRole::Capabilities.first_line(*MachineRole::Capabilities::TOOLS.fetch(name))
+    end
+
+    def check_ruby
+      if Gem::Version.new(RUBY_VERSION) >= Gem::Version.new(RUBY_FLOOR)
+        ok(:ruby, "Ruby", "#{RUBY_VERSION} (#{RUBY_FLOOR} or newer is needed)")
+      else
+        bad(:ruby, "Ruby", "#{RUBY_VERSION} is too old (#{RUBY_FLOOR} or newer is needed)", self.class.install("ruby"))
+      end
+    end
+
+    def check_git
+      found = self.class.on_path?("git") && version("git")
+      found ? ok(:git, "git", found) : bad(:git, "git", "not installed", self.class.install("git"))
+    end
+
+    def check_tool(name)
+      self.class.on_path?(name) ? ok(name.to_sym, name, "found") : bad(name.to_sym, name, "not installed", self.class.install(name))
+    end
+
+    def check_curl = check_tool("curl")
+    def check_tar = check_tool("tar")
+
+    def check_gh
+      found = self.class.on_path?("gh") && version("gh")
+      found ? ok(:gh, "gh", found) : bad(:gh, "gh", "not installed (GitHub's command line)", GH_INSTALL)
+    end
+
+    # The login gh says it is signed in as, read from `gh auth status` (no token is read).
+    def gh_login
+      return @gh_login if defined?(@gh_login)
+
+      @gh_login = begin
+        said, status = Timeout.timeout(10) { Open3.capture2e("gh", "auth", "status") }
+        status.success? ? (said[/Logged in to \S+ (?:account|as) (\S+)/, 1] || "signed in") : nil
+      rescue SystemCallError, Timeout::Error
+        nil
+      end
+    end
+
+    def check_gh_login
+      return bad(:gh_login, "gh signed in", "cannot be told: gh is not installed", "install gh first (#{Needs::GH_INSTALL}), then `gh auth login`") unless self.class.on_path?("gh")
+
+      login = gh_login
+      login ? ok(:gh_login, "gh signed in", "as #{login}") : bad(:gh_login, "gh signed in", "gh is not signed in to GitHub", "`gh auth login`")
+    end
+
+    # Whether git itself reads the repositories: through gh's credential helper, or an SSH key.
+    def check_git_github
+      return bad(:git_github, "git signs in to GitHub", "cannot be told: git is not installed", "install git first (#{self.class.install('git')})") unless self.class.on_path?("git")
+
+      helpers, = Open3.capture2e("git", "config", "--get-all", "credential.helper")
+      helpers += Open3.capture2e("git", "config", "--get-all", "credential.https://github.com.helper").first
+      keys = Dir.glob(File.join(Dir.home, ".ssh", "id_*.pub"))
+      if helpers.match?(/\bgh\b.*auth\s+git-credential/)
+        ok(:git_github, "git signs in to GitHub", "git uses gh's sign-in")
+      elsif keys.any?
+        ok(:git_github, "git signs in to GitHub", "an SSH key is there (#{File.basename(keys.first)}); it must be on your GitHub account")
+      else
+        bad(:git_github, "git signs in to GitHub", "git uses neither gh's sign-in nor an SSH key", GH_FIX_GIT)
+      end
+    rescue SystemCallError
+      bad(:git_github, "git signs in to GitHub", "git could not be run", GH_FIX_GIT)
+    end
+
+    def check_claude
+      found = self.class.on_path?("claude") && version("claude")
+      found ? ok(:claude, "Claude Code", found) : bad(:claude, "Claude Code", "not installed (`claude` is not on this PATH)", "install it: #{CLAUDE_INSTALL}")
+    end
+
+    def check_claude_login
+      return bad(:claude_login, "Claude Code signed in", "cannot be told: Claude Code is not installed", "install it (#{CLAUDE_INSTALL}), then `claude auth login`") unless self.class.on_path?("claude")
+
+      said, status = Timeout.timeout(20) { Open3.capture2e("claude", "auth", "status") }
+      info = begin
+        JSON.parse(said)
+      rescue JSON::ParserError
+        nil
+      end
+      signed = info.is_a?(Hash) ? info["loggedIn"] == true : status.success?
+      if signed
+        method = info["authMethod"] if info.is_a?(Hash)
+        ok(:claude_login, "Claude Code signed in", method ? "signed in (#{method})" : "signed in")
+      else
+        bad(:claude_login, "Claude Code signed in", "Claude Code is not signed in", "`claude auth login`")
+      end
+    rescue SystemCallError, Timeout::Error
+      bad(:claude_login, "Claude Code signed in", "Claude Code did not say", "`claude auth login`")
+    end
+
+    def check_claude_mcp
+      servers = begin
+        JSON.parse(File.read(@claude_file))["mcpServers"]
+      rescue SystemCallError, JSON::ParserError
+        nil
+      end
+      if servers.is_a?(Hash) && servers.key?(PROGRAM)
+        ok(:claude_mcp, "#{PROGRAM} connected to Claude Code", "as the MCP server \"#{PROGRAM}\"")
+      else
+        bad(:claude_mcp, "#{PROGRAM} connected to Claude Code", "not connected as an MCP server", "`#{PROGRAM} setup` (it runs `#{self.class.claude_add(@program_command)}`)")
+      end
+    end
+
+    def check_codex
+      found = self.class.on_path?("codex") && version("codex")
+      found ? ok(:codex, "Codex (optional)", found) : bad(:codex, "Codex (optional)", "not installed; only needed to run jobs with Codex", "none needed", optional: true)
+    end
+
+    def check_factory
+      return bad(:factory, "Factory", "this machine is not signed in to Factory", "`#{PROGRAM} setup <server-url>` or `#{PROGRAM} login <server-url>`") unless @settings.connected?
+
+      name = Server.new(@settings.url, @settings.token, wait: 10).get("/machine/repositories")["machine"]
+      ok(:factory, "Factory", "#{@settings.url} answers; this machine is #{name}")
+    rescue Server::Refused
+      bad(:factory, "Factory", "#{@settings.url} no longer accepts this machine's sign-in", "`#{PROGRAM} login`")
+    rescue Server::Unreachable => error
+      bad(:factory, "Factory", "#{@settings.url} does not answer: #{error.message}", "wait for the server, or check the address: `#{PROGRAM} setup <server-url>`")
+    rescue Problem => error
+      bad(:factory, "Factory", error.message, "`#{PROGRAM} setup <server-url>`")
+    end
+  end
+
   # The commands a person types.
   class Cli
     # Where a machine's Paneyard says it is, when PANEYARD_URL does not.
@@ -6651,6 +6869,7 @@ module Gembani
       when "update" then update
       when "skill" then install_skill
       when "sync" then @arguments.include?("--watch") ? watch : report(true)
+      when "check" then check
       when "status", "doctor" then status
       when "dashboard" then dashboard
       when "work" then work
@@ -6693,6 +6912,7 @@ module Gembani
     # Signs this machine in, as the person approves it, unless it already is. A token
     # given in GEMBANI_TOKEN or FACTORY_TOKEN (the operator's `machine:register`) is saved instead.
     def setup
+      needs_report("What this machine needs, before anything is changed:")
       url = (positional || ask("Where is Factory? (e.g. https://factory.example.com)", @settings.url)).to_s.strip.chomp("/")
       raise Problem, "Setup needs where Factory is." if url.empty?
 
@@ -6707,12 +6927,68 @@ module Gembani
       connect_claude unless @arguments.include?("--no-claude")
       install_skill(claude: !@arguments.include?("--no-claude"))
       missing = projects.select { |project| project["problem"] && !File.directory?(File.join(project["path"], ".git")) }
-      optional = "Running jobs here as well is optional: `#{PROGRAM} work` says what it needs."
-      return @out.puts("This machine can use Factory from Claude now. #{optional}") if missing.empty?
+      needs_report("What this machine needs, now:")
+      two_machines(url, missing.empty?)
+      return if missing.empty?
 
-      @out.puts optional
       fix = missing.any? { |project| project["unreadable"] } ? "#{github_commands}, then `#{PROGRAM} sync`" : "see PROBLEM above, then `#{PROGRAM} sync`"
       @out.puts "Setup is not finished: #{missing.size} of #{projects.size} projects were not cloned (#{missing.map { |project| project['project'] }.join(', ')}). To get them: #{fix}."
+    end
+
+    # Whether this machine runs jobs: `work` is running here (its lock is held) or installed as a service.
+    def runs_jobs?
+      return true if File.exist?(service.path)
+
+      file = File.join(machine_state_directory, "work.lock")
+      return false unless File.file?(file)
+
+      File.open(file, File::RDONLY) { |lock| !lock.flock(File::LOCK_SH | File::LOCK_NB) }
+    rescue SystemCallError
+      false
+    end
+
+    # Setup's last words: what this machine can do now and what to do on each machine of a
+    # two-machine setup. Nothing here registers or changes anything.
+    def two_machines(url, cloned)
+      needs = Needs.new(@settings, claude_file: claude_file, program_command: [ RbConfig.ruby, installed_program, "mcp" ])
+      ready = needs.problems.none? { |line| Needs::GROUPS.first.last.include?(line.key) }
+      jobs = runs_jobs? ? " It also runs jobs (`#{PROGRAM} work`)." : ""
+      @out.puts "This machine can use Factory from Claude now.#{jobs}" if cloned
+      @out.puts "Still to fix before Claude can use Factory from this machine: see above.#{jobs}" unless ready
+      @out.puts "Two machines, or one:"
+      @out.puts "  - This machine (your Claude sessions, reaching Factory through `#{PROGRAM} mcp`): #{ready ? 'nothing more is needed' : 'fix what is listed above, then nothing more is needed'}."
+      @out.puts "  - The machine that runs the jobs: install #{PROGRAM} there (`curl -fsSL #{url}/client/install.sh | sh`), `#{PROGRAM} setup #{url}`, then `#{PROGRAM} work --install` (it keeps running, with its own Paneyard)."
+      @out.puts "  - One machine doing both: `#{PROGRAM} work --install` here."
+      @out.puts "  Details: `#{PROGRAM} help`, \"Two machines\"."
+    end
+
+    # `status`: the role this machine has, and for one that does not run jobs where its runs go.
+    def role_lines
+      sessions = @settings.connected?
+      jobs = runs_jobs?
+      role = if sessions && jobs then "both: sessions (Claude reaches Factory from here) and runs jobs"
+      elsif jobs then "runs jobs (`#{PROGRAM} work`); not signed in for sessions"
+      elsif sessions then "sessions only (Claude reaches Factory from here; no jobs run here)"
+      else "none yet: not signed in, and `#{PROGRAM} work` is not running here (`#{PROGRAM} setup <server-url>`)"
+      end
+      lines = [ "Role of this machine: #{role}." ]
+      lines << "  Your runs go to a machine of yours that runs jobs (`#{PROGRAM} work`): Factory chooses it, and this machine cannot see which. " \
+               "If you have none, a run is refused: install #{PROGRAM} on a computer that will run jobs, `#{PROGRAM} setup #{@settings.url}`, then `#{PROGRAM} work --install` there (or here, to do both)." if sessions && !jobs
+      lines
+    end
+
+    # `gembani check`: what this machine needs, all of it at once. Changes nothing; the
+    # exit status is 1 when something is to fix (optional things never are).
+    def check
+      exit 1 unless needs_report.zero?
+    end
+
+    # Says every need and how to fix each; returns how many are to fix.
+    def needs_report(title = nil)
+      needs = Needs.new(@settings, claude_file: claude_file, program_command: [ RbConfig.ruby, installed_program, "mcp" ])
+      @out.puts title if title
+      needs.report.each { |line| @out.puts line }
+      needs.problems.size
     end
 
     # Setup's step before cloning: whether this machine's git can read the projects'
@@ -6730,19 +7006,17 @@ module Gembani
       unreadable
     end
 
-    GH_INSTALL = "`sudo apt install gh`, `brew install gh`, or https://cli.github.com".freeze
-
     def github_advice(names, said = nil)
       lines = [ "GitHub: this machine's git cannot read #{names.size == 1 ? 'a repository' : "#{names.size} repositories"} of your projects, so #{names.join(', ')} #{names.size == 1 ? 'is' : 'are'} not cloned." ]
       lines << "  For example, #{said}." if said
-      lines << (on_path?("gh") ? "  Sign git in with gh (GitHub's command line):" : "  gh (GitHub's command line) is not installed: #{GH_INSTALL}. Then:")
+      lines << (on_path?("gh") ? "  Sign git in with gh (GitHub's command line):" : "  gh (GitHub's command line) is not installed: #{Needs::GH_INSTALL}. Then:")
       lines << "    gh auth login" << "    gh auth setup-git    (so that git itself uses that sign-in)"
       lines << "  Or use an SSH key added to your GitHub account (`ssh -T git@github.com` once, to accept GitHub's host key)."
       lines << "  Then: #{PROGRAM} sync"
     end
 
     def github_commands
-      "#{"install gh (#{GH_INSTALL}), " unless on_path?('gh')}`gh auth login` and `gh auth setup-git` (or add an SSH key)"
+      "#{"install gh (#{Needs::GH_INSTALL}), " unless on_path?('gh')}`gh auth login` and `gh auth setup-git` (or add an SSH key)"
     end
 
     # The device sign-in: a code the person approves on the server, signed in with GitHub.
@@ -6904,8 +7178,10 @@ module Gembani
         end
       end
       missing = needed_for_work
+      needs_report("What this machine needs (`#{PROGRAM} check` says only this):")
       @out.puts "This machine can: #{@settings.connected? ? 'use Factory from Claude' : 'nothing yet (not signed in)'}" \
         "#{missing.empty? ? ', and run jobs (`' + PROGRAM + ' work`)' : '. It cannot run jobs: ' + missing.map { |need| need.split(':').first }.join(', ') + ' missing (optional)'}."
+      role_lines.each { |line| @out.puts line }
       paneyard_status.each { |line| @out.puts line }
       copies = Checkout.new(nil).list(sizes: false).size
       @out.puts "#{copies} throwaway #{copies == 1 ? 'copy' : 'copies'} from checkout on this machine (`#{PROGRAM} checkout list`)." if copies.positive?
@@ -7087,7 +7363,7 @@ module Gembani
       gone = old.select { |entry| entry["scope"] == "user" && !entry["runs"] }
       gone.each { |entry| @out.puts "Claude Code's \"#{entry['name']}\" MCP server runs #{entry['program']}, which no longer exists: it is replaced by \"#{PROGRAM}\"." }
       unless on_path?("claude")
-        @out.puts "Claude Code is not on this PATH. Where it is, run: claude mcp add --scope user #{PROGRAM} -- #{command.join(' ')}"
+        @out.puts "Claude Code is not on this PATH. Install it (#{Needs::CLAUDE_INSTALL}), then run: #{Needs.claude_add(command)}"
         old.select { |entry| entry["scope"] == "user" }.each { |entry| @out.puts "  then: claude mcp remove --scope user #{entry['name']}" }
         return
       end

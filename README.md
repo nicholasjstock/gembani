@@ -7,6 +7,19 @@ or branch on localhost for you to look at, or copies any change for your agent t
 It is one file of plain Ruby (`bin/gembani`), standard library only, with no secret in it. You need Ruby 3.0 or
 newer (no gems, no Bundler), git that can read your repositories on GitHub, and the address of a Factory server.
 
+## What this machine needs
+
+| To | You need | If it is missing |
+| --- | --- | --- |
+| use Factory from Claude | Ruby 3.0+, git, `gh` (GitHub's command line) signed in (`gh auth login`) with git using it (`gh auth setup-git`) or an SSH key on your GitHub account, Claude Code (`curl -fsSL https://claude.ai/install.sh \| bash`) signed in (`claude auth login`), `gembani setup` having connected it, and a Factory server that answers | `gembani check` says it and the step that fixes it |
+| run jobs here (`gembani work`) | the same Ruby, git, curl and tar, Claude Code signed in, `gh` signed in; Codex is optional | the same |
+
+`gembani check` looks at all of it at once (each line fine, with the version or login found, or what is wrong and
+the command that fixes it, `apt` on Linux and `brew` on macOS), ends with "everything is ready" or "N things to fix",
+and exits 1 when something is to fix. It installs, signs in and changes nothing, prints no token and calls no model.
+`gembani setup` runs it first (so a fresh machine sees the whole list before signing in) and again at its end,
+and `gembani status` includes it.
+
 ## How it fits together
 
 The parts:
@@ -100,6 +113,22 @@ gembani sync
 
 Or run it from a clone of this repository (`bin/gembani setup https://<factory>`), and update that with `git pull`.
 
+## Two machines
+
+People use gembani on two computers: one where their Claude sessions run, one that runs the jobs.
+
+- **Sessions machine** (Claude reaches Factory through `gembani mcp`): `gembani setup https://<factory>` and
+  nothing more once `gembani check` is green. Never `gembani work` there, and no Paneyard.
+- **Jobs machine**: the same install line and `gembani setup https://<factory>`, then `gembani work --install`
+  (a service; `gembani work` by hand), with its own Paneyard.
+- **One computer doing both**: `gembani work --install` on it.
+
+Factory sends a run to the asking machine if it runs jobs, else your default machine that runs jobs, else
+your first active one; with none, a run is refused. The client cannot see which machine that is, so
+`gembani status` says only that your runs go to a machine of yours that runs jobs. `gembani setup` ends with these
+steps (with this server's address), and `gembani status` says which role this machine has: sessions only,
+runs jobs, or both. Neither registers a machine or makes it the default.
+
 ## Try it on a fresh machine
 
 `sandbox/` is a fresh Ubuntu 24.04 machine in Docker (Ruby, git, curl, CA certificates, timezone data, tar and
@@ -168,6 +197,7 @@ repository) is updated with `git pull` instead.
 | `gembani setup [server-url]` | Sign in, fetch the projects' source, connect Claude Code |
 | `gembani login [server-url]` | Sign this machine in (`--name NAME`, `--no-browser`) |
 | `gembani logout` | Revoke this machine's token on the server and forget it here |
+| `gembani check` | What this machine needs (Ruby, git, curl, tar, gh and its sign-in, Claude Code and its sign-in, Codex, Factory), all at once, each with its fix; changes nothing |
 | `gembani status` | What this machine is running now, then its version, updates and connections (`--lines N`) |
 | `gembani dashboard` | The same as a live page on localhost (`--port N`, `--no-browser`, `--bind ADDRESS`, `--allow-host HOST`) |
 | `gembani update` | Replace the program with the server's current version |

@@ -103,7 +103,7 @@ docker start -a "$recorder" > "$tmp/vhs.log" 2>&1 &
 runner=$!
 
 session() {
-  docker exec "$machine" cat /tmp/session.log 2>/dev/null | tr -d '\r' || true
+  docker exec "$machine" cat /tmp/session.log 2>/dev/null | tr -d '\r' | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' || true
 }
 
 # The first command on the machine that failed, as "step<TAB>what it printed", or nothing. A step is the last
