@@ -163,22 +163,22 @@ class NeedsTest < ClientTest
   test "setup ends with what this machine can do and the steps for both roles, with this server's address" do
     everything
     said = setup_said
-    assert_includes said, "This machine can now: use Factory from Claude (sessions)."
+    assert_includes said, "This machine can use Factory from Claude now."
     assert_includes said, "nothing more is needed"
     assert_includes said, "curl -fsSL #{@server.url}/client/install.sh | sh"
     assert_includes said, "gembani setup #{@server.url}"
     assert_includes said, "gembani work --install"
     assert_includes said, "One machine doing both: `gembani work --install` here"
-    assert_not_includes said, "and it runs jobs"
+    assert_not_includes said, "It also runs jobs"
     assert_not_includes said, "fm_secret_token"
   end
 
   test "setup on a machine that already runs jobs says so; one that is not ready says what to fix first" do
     everything
     installed_service
-    assert_includes setup_said, "use Factory from Claude (sessions), and it runs jobs (`gembani work`)."
+    assert_includes setup_said, "It also runs jobs (`gembani work`)."
     File.delete(File.join(@bin, "claude"))
-    assert_includes setup_said, "not yet use Factory from Claude: see what is to fix above"
+    assert_includes setup_said, "Still to fix before Claude can use Factory from this machine"
   end
 
   test "status: a sessions-only machine says its role and that its runs go to a machine that runs jobs" do

@@ -6928,7 +6928,7 @@ module Gembani
       install_skill(claude: !@arguments.include?("--no-claude"))
       missing = projects.select { |project| project["problem"] && !File.directory?(File.join(project["path"], ".git")) }
       needs_report("What this machine needs, now:")
-      two_machines(url)
+      two_machines(url, missing.empty?)
       return if missing.empty?
 
       fix = missing.any? { |project| project["unreadable"] } ? "#{github_commands}, then `#{PROGRAM} sync`" : "see PROBLEM above, then `#{PROGRAM} sync`"
@@ -6949,12 +6949,12 @@ module Gembani
 
     # Setup's last words: what this machine can do now and what to do on each machine of a
     # two-machine setup. Nothing here registers or changes anything.
-    def two_machines(url)
+    def two_machines(url, cloned)
       needs = Needs.new(@settings, claude_file: claude_file, program_command: [ RbConfig.ruby, installed_program, "mcp" ])
       ready = needs.problems.none? { |line| Needs::GROUPS.first.last.include?(line.key) }
-      can = ready ? "use Factory from Claude (sessions)" : "not yet use Factory from Claude: see what is to fix above"
-      can += ", and it runs jobs (`#{PROGRAM} work`)" if runs_jobs?
-      @out.puts "This machine can now: #{can}."
+      jobs = runs_jobs? ? " It also runs jobs (`#{PROGRAM} work`)." : ""
+      @out.puts "This machine can use Factory from Claude now.#{jobs}" if cloned
+      @out.puts "Still to fix before Claude can use Factory from this machine: see above.#{jobs}" unless ready
       @out.puts "Two machines, or one:"
       @out.puts "  - This machine (your Claude sessions, reaching Factory through `#{PROGRAM} mcp`): #{ready ? 'nothing more is needed' : 'fix what is listed above, then nothing more is needed'}."
       @out.puts "  - The machine that runs the jobs: install #{PROGRAM} there (`curl -fsSL #{url}/client/install.sh | sh`), `#{PROGRAM} setup #{url}`, then `#{PROGRAM} work --install` (it keeps running, with its own Paneyard)."
