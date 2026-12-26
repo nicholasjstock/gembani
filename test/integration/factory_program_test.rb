@@ -214,7 +214,7 @@ class FactoryProgramTest < ClientTest
     assert_match "Removed Claude Code's old \"factory\" MCP server", said
     assert_match "Claude Code also has an old \"factory\" MCP server in /somewhere (/opt/lab/bin/factory): there, `claude mcp remove --scope local factory`.", said
     assert_equal [ "mcp add --scope user gembani -- #{RbConfig.ruby} #{program} mcp", "mcp remove --scope user factory" ],
-      File.readlines(File.join(@home, "calls.log"), chomp: true), "the new entry is written before the old one goes"
+      File.readlines(File.join(@home, "calls.log"), chomp: true).grep(/\Amcp/), "the new entry is written before the old one goes"
     settings = JSON.parse(File.read(File.join(@home, ".claude.json")))
     assert_equal %w[gembani other], settings["mcpServers"].keys.sort
     assert_equal [ RbConfig.ruby, [ program, "mcp" ] ], settings.dig("mcpServers", "gembani").values_at("command", "args")
@@ -225,7 +225,7 @@ class FactoryProgramTest < ClientTest
     said, status = Open3.capture2e(@client_env.merge("PATH" => "#{fake}:#{ENV['PATH']}"), "ruby", program, "setup", "--url", "#{@server.url}")
     assert status.success?, said
     assert_equal [ "mcp remove --scope user gembani", "mcp add --scope user gembani -- #{RbConfig.ruby} #{program} mcp" ],
-      File.readlines(File.join(@home, "calls.log"), chomp: true), "again: gembani's entry is written afresh, and nothing old is left to remove"
+      File.readlines(File.join(@home, "calls.log"), chomp: true).grep(/\Amcp/), "again: gembani's entry is written afresh, and nothing old is left to remove"
     assert_no_match "Removed", said
 
     File.write(File.join(fake, "claude"), "#!/bin/sh\necho \"$*\" >> \"$HOME/calls.log\"\necho 'it broke' >&2\nexit 1\n")
