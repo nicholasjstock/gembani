@@ -117,6 +117,11 @@ Inside, install and set up as above, with `$GEMBANI_URL` (default https://factor
 `gembani logout` before you throw it away, or on the Machines page. `gembani work --install` does not work there
 (no systemd).
 
+### Run it as a container
+
+`sandbox/worker/` runs `gembani work` in a container under Docker Compose, with its own PostgreSQL, so jobs cannot touch the
+host's processes or services. See `sandbox/worker/README.md`.
+
 ### Record it
 
 ```sh

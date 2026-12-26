@@ -1,0 +1,61 @@
+# A gembani machine in a container (README.md here). Run from this directory: docker compose up -d
+# Nothing is published, nothing of the host is mounted, no host network, PID namespace or docker socket, not privileged.
+name: gembani-worker
+services:
+  worker:
+    build:
+      context: ../..
+      dockerfile: sandbox/worker/Dockerfile
+      args:
+        WITH_CLAUDE: ${WITH_CLAUDE:-1}
+        CLAUDE_VERSION: ${CLAUDE_VERSION:-2.1.348}
+        WITH_CODEX: ${WITH_CODEX:-0}
+        CODEX_VERSION: ${CODEX_VERSION:-}
+        EXTRA_PACKAGES: ${EXTRA_PACKAGES:-}
+        EXTRA_ENV: ${EXTRA_ENV:-}
+    image: ${GEMBANI_WORKER_IMAGE:-gembani-worker}
+    hostname: ${GEMBANI_MACHINE_NAME:-gembani-worker}
+    restart: unless-stopped
+    init: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: postgres
+      PGUSER: postgres
+      PGPASSWORD: ${POSTGRES_PASSWORD:-gembani}
+      # For projects that read one URL; gembani's Paneyard drops DATABASE_URL from what it passes on, so jobs use PG*.
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-gembani}@postgres:5432/postgres
+    mem_limit: ${WORKER_MEMORY:-8g}
+    cpus: ${WORKER_CPUS:-4}
+    pids_limit: ${WORKER_PIDS:-4096}
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - config:/home/gembani/.config/gembani
+      - data:/home/gembani/.local/share/gembani
+      - state:/home/gembani/.local/state/gembani
+      - gh:/home/gembani/.config/gh
+      - claude:/home/gembani/.claude
+      - codex:/home/gembani/.codex
+  postgres:
+    image: postgres:16.6-bookworm@sha256:557fea37a744d5f4c8faab304b0a90858b53ab119735a88c131fd19dab802f36
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-gembani}
+    mem_limit: ${POSTGRES_MEMORY:-2g}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+volumes:
+  config:
+  data:
+  state:
+  gh:
+  claude:
+  codex:
+  pgdata:

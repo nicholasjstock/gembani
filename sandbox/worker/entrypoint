@@ -1,0 +1,21 @@
+#!/bin/sh
+# The container's main process. `gembani-worker work` (the default) runs `gembani work`; anything else is run as given
+# (`docker compose run --rm worker gembani login <server> --no-browser`, `... bash`).
+set -u
+bin=$HOME/.local/share/gembani/bin
+if [ ! -x "$bin/gembani" ]; then
+  mkdir -p "$bin" && cp /opt/gembani/gembani "$bin/gembani"
+fi
+# The database server of the compose project, for the jobs' tests (PG* is passed to jobs; DATABASE_URL is not).
+export PGHOST=${PGHOST:-postgres} PGUSER=${PGUSER:-postgres} PGPORT=${PGPORT:-5432}
+
+if [ "${1:-}" != work ]; then exec "$@"; fi
+shift
+# Not signed in: say so and wait, rather than restart in a tight loop. Signing in is the person's: README.
+if ! grep -qs '^\(GEMBANI\|FACTORY\)_TOKEN=' "$HOME/.config/gembani/machine.env"; then
+  echo "This machine is not signed in to a Factory server. Sign it in (README, sandbox/worker), then: docker compose restart worker" >&2
+  gembani work "$@" || true
+  trap 'exit 0' TERM INT
+  while :; do sleep 3600 & wait $!; done
+fi
+exec gembani work "$@"
