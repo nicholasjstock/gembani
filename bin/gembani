@@ -46,7 +46,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.19"
+  VERSION = "2.20"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -77,6 +77,7 @@ module Gembani
       #{PROGRAM} sync                 bring this machine's copy of each project's source up to date now
                                    (--watch: keep doing so, for a machine with no session open)
       #{PROGRAM} mcp                  the local MCP server an agent session is connected to (stdin/stdout)
+      #{PROGRAM} operator-mcp         the MCP server with request_operator, for a job's agent (stdin/stdout)
       #{PROGRAM} preview <project> <pr-number|branch> [service]
       #{PROGRAM} preview [project] run <number> [service]
       #{PROGRAM} preview [project] result <id> [service]
@@ -1750,6 +1751,147 @@ module Gembani
 
     def refuse(id, text)
       @output.puts(JSON.generate({ "jsonrpc" => "2.0", "id" => id, "error" => { "code" => -32_000, "message" => text } })) if id
+    end
+  end
+
+  # `gembani operator-mcp`: the stdio MCP server a job's agent is given, with one blocking tool,
+  # request_operator. It talks to nobody over the network: it leaves the request as a file in
+  # the machine agent's spool (MachineRole::OperatorRequests) and waits for the answer file the
+  # agent writes when the operator's answer arrives. The job it belongs to is the run whose
+  # scratch folder (PANEYARD_SCRATCH, which Paneyard gives every job's agent) it was started in;
+  # the agent, which follows the run, knows the job's key. Nothing here is Factory's.
+  class OperatorMcp
+    TOOL = {
+      "name" => "request_operator",
+      "description" => "Ask the person who runs this job (the operator) for something only they can do or say, and wait for their answer. " \
+        "Use it when you cannot go on without them: signing in to a service in a browser, an MFA or confirmation step, a decision that is theirs, " \
+        "or a fact you cannot find out. `reason` says exactly what you need them to do or tell you. The call stays open until they answer or " \
+        "decline (it can take a long time), and its result is their answer; then carry on with your work, and call it again if you need more. " \
+        "Never ask them to give you a password, token, code or other secret, and never put one in `reason`: they enter secrets themselves, " \
+        "in the service or on this machine, and answer you only that it is done. Do not use it for what you can do or decide yourself.",
+      "inputSchema" => { "type" => "object", "required" => %w[reason],
+                         "properties" => { "reason" => { "type" => "string", "description" => "What you need the operator to do or tell you, in plain words. No secrets." } } }
+    }.freeze
+    # How often the answer file is looked for.
+    POLL_SECONDS = 0.25
+
+    def initialize(input: $stdin, output: $stdout, directory: MachineRole::OperatorRequests.directory, environment: ENV)
+      @input = input
+      @output = output
+      @output.sync = true
+      @directory = directory
+      @environment = environment
+      @lock = Mutex.new
+      @open = {} # JSON-RPC request id => the request id of a call waiting
+      @threads = []
+    end
+
+    # The run this server is in: GEMBANI_OPERATOR_RUN, else the name of the job's scratch folder.
+    def run_name
+      explicit = @environment["GEMBANI_OPERATOR_RUN"].to_s.strip
+      return explicit unless explicit.empty?
+
+      scratch = @environment["PANEYARD_SCRATCH"].to_s.strip
+      scratch.empty? ? nil : File.basename(scratch)
+    end
+
+    def run
+      while (line = @input.gets)
+        message = begin
+          JSON.parse(line)
+        rescue JSON::ParserError
+          next
+        end
+        next unless message.is_a?(Hash)
+
+        handle(message)
+      end
+      # Its client has gone: a call already answerable finishes, and what still waits is withdrawn.
+      deadline = Time.now + 0.5
+      @threads.each { |thread| thread.join([ deadline - Time.now, 0 ].max) }
+      waiting = @lock.synchronize { @open.keys }
+      @threads.each(&:kill)
+      waiting.each { |id| withdraw(id) }
+    end
+
+    # One message. A call is answered from its own thread, so that a cancellation (or the agent
+    # going away) is still read while it waits.
+    def handle(message)
+      id = message["id"]
+      case message["method"]
+      when "initialize"
+        reply(id, "protocolVersion" => message.dig("params", "protocolVersion") || "2025-03-26", "capabilities" => { "tools" => {} },
+                  "serverInfo" => { "name" => "gembani-operator", "version" => VERSION })
+      when "ping" then reply(id, {})
+      when "tools/list" then reply(id, "tools" => [ TOOL ])
+      when "tools/call"
+        @threads << Thread.new { call(id, message["params"].to_h) }
+      when "notifications/cancelled" then withdraw(message.dig("params", "requestId"))
+      else
+        error(id, -32_601, "no such method") if id
+      end
+    end
+
+    private
+
+    def call(id, params)
+      return reply(id, text("There is no tool #{params['name'].inspect} here.", error: true)) unless params["name"] == TOOL["name"]
+
+      reason = params.dig("arguments", "reason").to_s.strip
+      return reply(id, text("reason is needed: say what you need the operator to do or tell you.", error: true)) if reason.empty?
+
+      run = run_name
+      return reply(id, text("This is not a job this machine follows for Factory, so there is no operator to ask. Carry on without, or say in your report that you were blocked.", error: true)) unless run
+
+      request = "req-#{SecureRandom.hex(8)}"
+      @lock.synchronize { @open[id] = request }
+      MachineRole::OperatorRequests.spool_request(@directory, request, run, reason)
+      reply(id, await(request, id))
+    end
+
+    # Blocks until the agent's answer file is there (or the call is withdrawn).
+    def await(request, id)
+      file = MachineRole::OperatorRequests.answer_file(@directory, request)
+      loop do
+        if (found = MachineRole::OperatorRequests.read_json(file))
+          FileUtils.rm_f(file)
+          FileUtils.rm_f(MachineRole::OperatorRequests.request_file(@directory, request))
+          return outcome(found)
+        end
+        return text("The call was withdrawn.", error: true) unless @lock.synchronize { @open[id] }
+
+        sleep POLL_SECONDS
+      end
+    ensure
+      @lock.synchronize { @open.delete(id) }
+    end
+
+    def outcome(found)
+      said = found["response"].to_s.strip
+      case found["answer"]
+      when "answered" then text(said.empty? ? "The operator did what you asked." : "The operator answered: #{said}")
+      when "declined" then text(said.empty? ? "The operator declined." : "The operator declined: #{said}")
+      when "unknown_job" then text("This is not a job this machine follows for Factory, so there is no operator to ask. Carry on without.", error: true)
+      else text("The request ended without an answer (#{found['answer'].to_s.tr('_', ' ')}). Carry on if you can, or stop.", error: true)
+      end
+    end
+
+    # The agent cancelled the call (or its client timed out): the request is withdrawn, so the operator is not left with one nobody waits for.
+    def withdraw(json_rpc_id)
+      request = @lock.synchronize { @open.delete(json_rpc_id) }
+      MachineRole::OperatorRequests.spool_withdrawal(@directory, request) if request
+    end
+
+    def text(said, error: false)
+      { "content" => [ { "type" => "text", "text" => said } ], "isError" => error }
+    end
+
+    def reply(id, result)
+      @lock.synchronize { @output.puts(JSON.generate({ "jsonrpc" => "2.0", "id" => id, "result" => result })) }
+    end
+
+    def error(id, code, said)
+      @lock.synchronize { @output.puts(JSON.generate({ "jsonrpc" => "2.0", "id" => id, "error" => { "code" => code, "message" => said } })) }
     end
   end
 
@@ -4393,6 +4535,8 @@ module Gembani
         # queue_job's `repositories`: one job across several repositories (Workspaces#prepare_set!); push_branch and add_to_branch
         # take any repository of the job's workspace, and run_check's `beside` puts others beside the commit under test.
         found["repository_sets"] = true
+        # A job's agent can ask the operator and wait (request_operator): operator_request events out, answer_operator_request in (OperatorRequests).
+        found["operator_requests"] = true
         found
       end
 
@@ -5555,8 +5699,167 @@ module Gembani
     # Does what the server asks, with this machine's own Paneyard. The set is fixed and each
     # takes plain data: the server can name one of these, and never a command of its own.
     # The names are the server's (MachineCommand#op): none is added or renamed here.
+    # What a job's agent asks of the operator (the `request_operator` tool, OperatorMcp) and what comes
+    # back, on this machine. The tool and the agent are two processes, so they meet in a spool
+    # directory of small files, each written whole: `requests/<id>.json` (the tool's call: run, reason),
+    # `answers/<id>.json` (what the call returns), `withdrawn/<id>.json` (the call went away). The
+    # requests themselves are kept in the agent's State, so a restart of the agent loses none and
+    # resolves none twice: a request is `open` until it is `answered` or `declined` (the operator),
+    # `cancelled` (its job was cancelled), `job_ended` or `withdrawn`, once. Each is said to the server as
+    # an `operator_request` event when it is made, and an `operator_request_ended` event when it ends.
+    class OperatorRequests
+      class Error < StandardError; end
+
+      DIRECTORY = "~/.local/state/factory/operator"
+      ID = /\Areq-[0-9a-f]{8,32}\z/.freeze
+      ANSWERS = %w[answered declined].freeze
+      MAX_REASON = 2000
+      MAX_RESPONSE = 4000
+      KEPT_ENDED = 200
+      # An answer nobody took (its call was gone) is removed after this long.
+      STALE_SECONDS = 86_400
+
+      def self.directory
+        File.expand_path(Gembani.env("OPERATOR_DIR") || DIRECTORY)
+      end
+
+      def self.sanitize(run)
+        run.to_s.strip.gsub(/[^A-Za-z0-9._-]/, "_")
+      end
+
+      def self.request_file(directory, id) = File.join(directory, "requests", "#{id}.json")
+      def self.answer_file(directory, id) = File.join(directory, "answers", "#{id}.json")
+      def self.withdrawn_file(directory, id) = File.join(directory, "withdrawn", "#{id}.json")
+
+      def self.write(file, data)
+        FileUtils.mkdir_p(File.dirname(file), mode: 0o700)
+        Gembani.write_file(file, JSON.generate(data))
+        File.chmod(0o600, file)
+      end
+
+      def self.read_json(file)
+        found = JSON.parse(MachineRole.utf8(File.binread(file)))
+        found.is_a?(Hash) ? found : nil
+      rescue SystemCallError, JSON::ParserError
+        nil
+      end
+
+      def self.spool_request(directory, id, run, reason)
+        write(request_file(directory, id), { "id" => id, "run" => run, "reason" => reason, "at" => Time.now.to_i })
+      end
+
+      def self.spool_withdrawal(directory, id)
+        write(withdrawn_file(directory, id), { "id" => id })
+      end
+
+      # `emit`: how an event goes to the server (Agent#emit), which keeps the state with it.
+      def initialize(state:, emit: ->(_kind, _payload) {}, directory: self.class.directory, log: ->(_line) {})
+        @state = state
+        @emit = emit
+        @directory = directory
+        @log = log
+      end
+
+      attr_accessor :emit
+
+      def requests
+        @state["operator"] ||= {}
+      end
+
+      # The open requests, for whoever shows them: { id => { launch, run_id, reason, state } }.
+      def open
+        requests.select { |_, entry| entry["state"] == "open" }
+      end
+
+      # Takes what the jobs' agents asked since the last look: each request of a run this agent follows
+      # becomes one operator_request event; one of a run it does not is answered at once as unknown. A
+      # call that went away (withdrawn) ends its request.
+      def collect
+        Dir[File.join(@directory, "requests", "*.json")].sort.each do |file|
+          request = self.class.read_json(file) or next
+          id = request["id"].to_s
+          next unless id.match?(ID) && !requests.key?(id)
+
+          run_id, entry = @state.watching.find { |name, _| self.class.sanitize(name) == self.class.sanitize(request["run"]) }
+          if run_id.nil? || MachineRole.blank?(entry["launch"])
+            self.class.write(self.class.answer_file(@directory, id), { "id" => id, "answer" => "unknown_job" })
+            FileUtils.rm_f(file)
+            @log.call("operator request #{id}: run #{request['run'].inspect} is not one this machine follows; told so")
+            next
+          end
+          reason = MachineRole.cut(MachineRole.utf8(request["reason"]).strip, MAX_REASON)
+          requests[id] = { "launch" => entry["launch"], "run_id" => run_id, "reason" => reason, "state" => "open", "at" => Time.now.to_i }
+          @emit.call("operator_request", { "launch" => entry["launch"], "request_id" => id, "reason" => reason })
+          @log.call("operator request #{id} of job #{entry['launch']}: #{MachineRole.cut(reason, 120)}")
+        end
+        Dir[File.join(@directory, "withdrawn", "*.json")].sort.each do |file|
+          id = File.basename(file, ".json")
+          close(id, "withdrawn") if requests[id] && requests[id]["state"] == "open"
+          FileUtils.rm_f(file)
+        end
+      end
+
+      # The operator's answer (the answer_operator_request command): once. Asked again for a request already
+      # resolved it changes nothing and says which way it was resolved; the same answer again is the same
+      # answer (a command handed out twice).
+      def answer(arguments)
+        launch, id, answer, response = arguments.values_at("launch", "request_id", "answer", "response")
+        raise Error, "request_id is not a request id" unless id.is_a?(String) && id.match?(ID)
+        raise Error, "answer is #{answer.inspect}: it is one of #{ANSWERS.join(', ')}" unless ANSWERS.include?(answer)
+        raise Error, "response is not text of at most #{MAX_RESPONSE} characters" unless response.nil? || (response.is_a?(String) && response.length <= MAX_RESPONSE)
+
+        entry = requests[id] or raise Error, "this machine has no request #{id}"
+        raise Error, "request #{id} is not of job #{launch.inspect}" unless entry["launch"] == launch.to_s
+
+        response = response.to_s
+        if entry["state"] == "open"
+          entry["response"] = response
+          close(id, answer, response)
+          return { "resolved" => true, "state" => answer }
+        end
+        again = entry["state"] == answer && entry["response"].to_s == response
+        { "resolved" => again, "state" => entry["state"] }
+      end
+
+      # The job's open requests end (it was cancelled, or it is over).
+      def close_run(run_id, why)
+        open.each { |id, entry| close(id, why) if entry["run_id"] == run_id }
+      end
+
+      # Says each request that ended, once (its state is kept with the event), and tidies the spool.
+      def settle
+        requests.each do |id, entry|
+          next if entry["state"] == "open" || entry["told"]
+
+          entry["told"] = true
+          @emit.call("operator_request_ended", { "launch" => entry["launch"], "request_id" => id, "ended" => entry["state"] })
+        end
+        ended = requests.reject { |_, entry| entry["state"] == "open" }.keys
+        ended.first([ ended.size - KEPT_ENDED, 0 ].max).each { |id| requests.delete(id) }
+        %w[answers requests withdrawn].each do |kind|
+          Dir[File.join(@directory, kind, "*.json")].each do |file|
+            begin
+              FileUtils.rm_f(file) if File.mtime(file) < Time.now - STALE_SECONDS && !(kind == "requests" && requests[File.basename(file, ".json")]&.fetch("state") == "open")
+            rescue SystemCallError
+              nil
+            end
+          end
+        end
+      end
+
+      private
+
+      def close(id, state, response = nil)
+        entry = requests.fetch(id)
+        entry["state"] = state
+        self.class.write(self.class.answer_file(@directory, id), { "id" => id, "answer" => state, "response" => response }.compact)
+        FileUtils.rm_f(self.class.request_file(@directory, id))
+        @state.save
+      end
+    end
+
     class Worker
-      OPS = %w[queue_job cancel_job run_check stop_check push_branch add_to_branch open_pr ready_pr retarget_pr merge_pr].freeze
+      OPS = %w[queue_job cancel_job run_check stop_check push_branch add_to_branch open_pr ready_pr retarget_pr merge_pr answer_operator_request].freeze
 
       # Nothing happened here.
       class Refused < StandardError; end
@@ -5583,7 +5886,8 @@ module Gembani
       # files of the results a job or a check takes are fetched from (ServerClient).
       # `pull_requests`: how it writes a person's PRs with this machine's `gh` (PullRequests).
       def initialize(paneyard: Paneyard.new(timeout: 30), repositories: nil, checks: nil, workspaces: nil, bundled: !workspaces.nil?, before: nil, trials: nil,
-                     server: nil, pull_requests: PullRequests.new)
+                     server: nil, pull_requests: PullRequests.new, operator: nil)
+        @operator = operator
         @pull_requests = pull_requests
         @paneyard = paneyard
         @server = server
@@ -5603,7 +5907,7 @@ module Gembani
         raise Refused, "this machine does not know how to #{op.to_s.inspect}; it knows #{OPS.join(', ')}" unless OPS.include?(op)
 
         send(op, arguments.to_h)
-      rescue Paneyard::Unreachable, Paneyard::ToolError, Repositories::Error, Checks::Error, InputFiles::Error, PullRequests::Refused => error
+      rescue Paneyard::Unreachable, Paneyard::ToolError, Repositories::Error, Checks::Error, InputFiles::Error, PullRequests::Refused, OperatorRequests::Error => error
         raise Refused, error.message
       rescue Paneyard::NoAnswer, PullRequests::NoAnswer => error
         raise NoAnswer, error.message
@@ -5756,6 +6060,13 @@ module Gembani
         bundled? && via != "bundled" && @before ? @before : @paneyard
       end
 
+      # The operator's answer to a job's request_operator call, handed to the call waiting for it (OperatorRequests).
+      def answer_operator_request(arguments)
+        raise Refused, "this machine keeps no operator requests" unless @operator
+
+        @operator.answer(arguments)
+      end
+
       # A run still in Paneyard's queue is taken out of it; a running one has its session closed.
       def cancel_job(arguments)
         run_id = arguments["run_id"]
@@ -5770,9 +6081,11 @@ module Gembani
         end
         if run["status"] == "queued" && !(run["session"].is_a?(Hash) && run["session"]["live"])
           paneyard.cancel_run(run_id, workspace: workspace)
+          @operator&.close_run(run_id, "cancelled")
           { "said" => "Taken out of Paneyard's queue before it started." }
         else
           closed = paneyard.close_session(run_id, workspace: workspace)
+          @operator&.close_run(run_id, "cancelled") # what its agent waited for will not come
           { "said" => "Its session was closed: the agent quit and its worktree was #{closed['worktree'] || 'kept'}." }
         end
       end
@@ -5934,7 +6247,9 @@ module Gembani
       # `movement`: when `work` runs this agent (Movement; nil: it does not move). Once it finds a
       # newer gembani it takes no more work, and `run` returns :move as soon as nothing it started runs.
       def initialize(server:, state:, worker: Worker.new, repositories: nil, checks: nil, capabilities: -> { Capabilities.discover },
-                     disk: -> { nil }, log: ->(line) { puts line }, trials: nil, movement: nil)
+                     disk: -> { nil }, log: ->(line) { puts line }, trials: nil, movement: nil, operator: nil)
+        @operator = operator
+        @operator.emit = method(:emit) if @operator
         @movement = movement
         @disk = disk
         @repositories = repositories
@@ -5969,6 +6284,7 @@ module Gembani
         look_for_newer
         report_capabilities
         flush
+        @operator&.collect # before the commands: an answer may be handed out for a request just made
         unless @moving # once it will move, it takes nothing new: what is queued waits for the new version
           asked = @server.claim(looked: (@repositories && @repositories.looked) || {}, disk: disk)
           take_commands(asked.fetch("commands"))
@@ -5978,6 +6294,7 @@ module Gembani
         end
         watch
         watch_checks
+        @operator&.settle
         flush
         ready_to_move
         say("server is back") if @away
@@ -6192,7 +6509,10 @@ module Gembani
             outcome = run["session"].is_a?(Hash) ? run["session"]["outcome"] : nil
             say("#{run_id}: #{run['status']}#{" (#{outcome})" if outcome}")
           end
-          @state.watching.delete(run_id) if over
+          if over
+            @operator&.close_run(run_id, "job_ended")
+            @state.watching.delete(run_id)
+          end
           @state.save
         end
       end
@@ -6277,11 +6597,12 @@ module Gembani
       trials = Trials.new
       server = ServerClient.new(url: settings.url, token: settings.token)
       movement.paneyard = Paneyard.new(url: paneyard_url, timeout: 10) if movement && bundled && paneyard_url
+      operator = OperatorRequests.new(state: state, log: say)
       worker = Worker.new(paneyard: Paneyard.new(url: paneyard_url, timeout: 30), repositories: repositories, checks: checks, workspaces: workspaces,
-                          bundled: !bundled.nil?, before: before, trials: trials, server: server)
+                          bundled: !bundled.nil?, before: before, trials: trials, server: server, operator: operator)
       Agent.new(server: server, state: state, worker: worker, repositories: repositories, checks: checks,
                 capabilities: -> { Capabilities.discover(paneyard: Paneyard.new(url: paneyard_url, timeout: 5), bundled: bundled) },
-                disk: -> { Disk.measure(state_file) }, log: ->(line) { out.puts line }, trials: trials, movement: movement).run
+                disk: -> { Disk.measure(state_file) }, log: ->(line) { out.puts line }, trials: trials, movement: movement, operator: operator).run
     end
   end
 
@@ -6323,6 +6644,7 @@ module Gembani
     def run
       case @arguments.first
       when "mcp" then Mcp.new(@settings).run
+      when "operator-mcp" then OperatorMcp.new.run
       when "setup" then setup
       when "login" then login(positional)
       when "logout" then logout

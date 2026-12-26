@@ -1,0 +1,21 @@
+says: "a request_operator call from a run this machine does not follow for Factory is not reported; the call is told so at once"
+since: "2.20"
+needs: [operator_requests]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  paneyard:
+    runs: { run-1: { status: running, session: { live: true, agentStatus: working } } }
+  operator:
+    running: { run-1: job-1 }
+asks:
+- { run: run-9, id: req-a1b2c3d4, reason: "Please sign in." }
+then: []
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  operator:
+    req-a1b2c3d4: { answer: unknown_job }

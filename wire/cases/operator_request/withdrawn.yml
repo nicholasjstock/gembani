@@ -1,0 +1,27 @@
+says: "a call that goes away while it waits (its client gave up) ends its request, which is said as withdrawn"
+since: "2.20"
+needs: [operator_requests]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  paneyard:
+    runs: { run-1: { status: running, session: { live: true, agentStatus: working } } }
+  operator:
+    running: { run-1: job-1 }
+asks:
+- { run: run-1, id: req-a1b2c3d4, reason: "Please sign in.", withdrawn: true }
+then:
+- event:
+    kind: operator_request
+    payload: { launch: job-1, request_id: req-a1b2c3d4, reason: Please sign in. }
+- event:
+    kind: operator_request_ended
+    payload: { launch: job-1, request_id: req-a1b2c3d4, ended: withdrawn }
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  operator:
+    req-a1b2c3d4: { answer: withdrawn }

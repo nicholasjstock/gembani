@@ -1,0 +1,26 @@
+says: "a job's agent that calls request_operator has its request reported once, with the job's key, a stable request id and the reason"
+since: "2.20"
+needs: [operator_requests]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  paneyard:
+    runs: { run-1: { status: running, session: { live: true, agentStatus: working } } }
+  operator:
+    running: { run-1: job-1 }
+asks:   # what the job's agent did on this machine: a call of request_operator, which now waits (run: the run it is in; id: its request id)
+- { run: run-1, id: req-a1b2c3d4, reason: "Please sign in to the staging site in the browser; I will wait." }
+then:
+- event:
+    kind: operator_request
+    payload:
+      launch: job-1
+      request_id: req-a1b2c3d4
+      reason: Please sign in to the staging site in the browser; I will wait.
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  operator: {}   # nothing is handed to the waiting call yet

@@ -13,8 +13,8 @@ repository `sim`, branches `main` and `lab/pr-greet`, a GitHub repository `acme/
   first gembani version that reports it.
 * `cases/<operation>/<behaviour>.yml`: one case per behaviour: a success and the main refusals of
   each operation the agent takes (`queue_job`, `cancel_job`, `push_branch`, `add_to_branch`,
-  `run_check`, `stop_check`, `open_pr`, `ready_pr`, `retarget_pr`, `merge_pr`), and of each kind of
-  event it sends (`machine`, `command_result`, `job`, `check`, `refs`, `subscription_usage`).
+  `run_check`, `stop_check`, `open_pr`, `ready_pr`, `retarget_pr`, `merge_pr`, `answer_operator_request`), and of each kind of
+  event it sends (`machine`, `command_result`, `job`, `check`, `refs`, `subscription_usage`, `operator_request`, `operator_request_ended`).
 * `cases/calls/<name>.yml`: the calls the client makes to the server that are neither commands
   nor events (the repositories list, previews, signing in and out).
 * `cases/client/<name>.yml`: installing and updating the client (`/client/gembani`, the skill at
@@ -60,6 +60,21 @@ that commit at `../<name>` from the checkout the command runs in; a repository o
 In a case's world: `origin` may name other repositories than `sim` (their changes are `leaves.origins.<name>`); `workspaces: { lib: { branch: commit } }` are the job's
 workspace's other repositories' own checkouts (non-bundled); `paneyard.queued_run` may say `candidates` and `branches: { repository: { branch: commit } }` (landed in each
 registered repository of the workspace).
+
+### Operator requests (2.20, capability `operator_requests`; docs/request-operator.md)
+
+A job's agent can call the tool `request_operator` and wait. The agent reports each call as an `operator_request` event
+(`launch`: the key `queue_job` gave, `request_id`, `reason`), once, and the operator's answer comes back as the command
+`answer_operator_request` (`launch`, `request_id`, `answer`: `answered` or `declined`, `response`: text, at most 4000
+characters, no secrets). A request ends once, and the agent says how in an `operator_request_ended` event (`ended`:
+`answered`, `declined`, `cancelled` for `cancel_job`, `job_ended` when the run ends in Paneyard, `withdrawn` when the call
+went away). The command's result is `{ resolved, state }`: `resolved: false` when the request had already ended (the first
+answer is kept); an unknown request, or one of another job, is a refusal.
+
+In a case: `world.operator.running` (`{ run id: job key }`) are runs the agent follows, as `queue_job` made it follow them;
+`asks` are calls of `request_operator` made on the machine during the case (`run`, `id`, `reason`, and `withdrawn: true`
+when the call goes away); `ends: [run ids]` are runs that reach their end in Paneyard meanwhile; `leaves.operator` is what
+each waiting call was handed (`answer` and `response`), by request id (`unknown_job` for a run the agent does not follow).
 
 ### The world
 

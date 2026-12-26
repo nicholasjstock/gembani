@@ -1,0 +1,33 @@
+says: "the operator declines: the waiting call is handed that, and the request ends as declined"
+since: "2.20"
+needs: [operator_requests]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  paneyard:
+    runs: { run-1: { status: running, session: { live: true, agentStatus: working } } }
+  operator:
+    running: { run-1: job-1 }
+asks:
+- { run: run-1, id: req-a1b2c3d4, reason: "Please sign in." }
+command:
+  op: answer_operator_request
+  arguments: { launch: job-1, request_id: req-a1b2c3d4, answer: declined, response: "Not now." }
+then:
+- event:
+    kind: operator_request
+    payload: { launch: job-1, request_id: req-a1b2c3d4, reason: Please sign in. }
+- event:
+    kind: command_result
+    payload: { key: cmd-1, ok: true, result: { resolved: true, state: declined } }
+- event:
+    kind: operator_request_ended
+    payload: { launch: job-1, request_id: req-a1b2c3d4, ended: declined }
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  operator:
+    req-a1b2c3d4: { answer: declined, response: Not now. }

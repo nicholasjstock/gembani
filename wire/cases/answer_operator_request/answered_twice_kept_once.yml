@@ -1,0 +1,38 @@
+says: "a second, different answer to a request already resolved changes nothing: the first is kept, and the result says so"
+since: "2.20"
+needs: [operator_requests]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  paneyard:
+    runs: { run-1: { status: running, session: { live: true, agentStatus: working } } }
+  operator:
+    running: { run-1: job-1 }
+asks:
+- { run: run-1, id: req-a1b2c3d4, reason: "Please sign in." }
+commands:
+- op: answer_operator_request
+  arguments: { launch: job-1, request_id: req-a1b2c3d4, answer: answered, response: "Done." }
+- op: answer_operator_request
+  arguments: { launch: job-1, request_id: req-a1b2c3d4, answer: declined, response: "Changed my mind." }
+then:
+- event:
+    kind: operator_request
+    payload: { launch: job-1, request_id: req-a1b2c3d4, reason: Please sign in. }
+- event:
+    kind: command_result
+    payload: { key: cmd-1, ok: true, result: { resolved: true, state: answered } }
+- event:
+    kind: command_result
+    payload: { key: cmd-2, ok: true, result: { resolved: false, state: answered } }
+- event:
+    kind: operator_request_ended
+    payload: { launch: job-1, request_id: req-a1b2c3d4, ended: answered }
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  operator:
+    req-a1b2c3d4: { answer: answered, response: Done. }

@@ -1,0 +1,37 @@
+says: "a job that ends while its request waits ends the request as job_ended, and the waiting call is told"
+since: "2.20"
+needs: [operator_requests]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  paneyard:
+    runs: { run-1: { status: running, session: { live: true, agentStatus: working } } }
+  operator:
+    running: { run-1: job-1 }
+asks:
+- { run: run-1, id: req-a1b2c3d4, reason: "Please sign in." }
+ends: [run-1]   # the job's run reaches its end in Paneyard while the request waits
+then:
+- event:
+    kind: operator_request
+    payload: { launch: job-1, request_id: req-a1b2c3d4, reason: Please sign in. }
+- event:
+    kind: job
+    payload:
+      run:
+        runId: run-1
+        status: completed
+        backend: process
+        session: { status: done, live: false, outcome: done, result: 'exit status: 0' }
+        checkpoints: []
+- event:
+    kind: operator_request_ended
+    payload: { launch: job-1, request_id: req-a1b2c3d4, ended: job_ended }
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  operator:
+    req-a1b2c3d4: { answer: job_ended }
