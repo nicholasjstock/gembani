@@ -1,0 +1,26 @@
+says: what GitHub refuses is said in its own words, and the description stays
+since: "2.24"
+needs: [pull_requests, edit_pr]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    merged: { parent: change, files: { "merge.txt": "m\n" } }
+  origin:
+    sim: { main: base, lab/pr-greet: change, other: change }
+  github: { prs: [ { number: 7, baseRefName: main, headRefName: lab/pr-greet, headRefOid: change, body: old } ], fails: { "pr edit": "GraphQL: Resource not accessible (updatePullRequest)" } }
+command:
+  op: edit_pr
+  arguments: { repository: acme/sim, number: 7, head: change, body: new }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: 'gh pr edit: gh: GraphQL: Resource not accessible (updatePullRequest)'
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

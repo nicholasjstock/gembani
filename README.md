@@ -438,6 +438,8 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
   - `ready_pr` `{repository, number}`: `gh pr ready <number> -R <repository>`. Result: `{number, url, ready: true}`.
   - `retarget_pr` `{repository, number, base}`: `gh pr edit <number> -R <repository> --base <base>`, only when it is open against another base. Result:
     `{number, url, base, retargeted}`; `retargeted` is false when it was against that base already; one that is not open is refused.
+  - `edit_pr` (2.24, capability `edit_pr: true`) `{repository, number, head, body}`: replaces the whole description of a `lab/pr-*` PR, only while it is at `head`
+    (the full commit), with `gh pr edit <number> -R <repository> --body-file <tmpfile>`; nothing else of the PR changes. Result: `{number, url, edited: true}`; see `wire/README.md`.
   - `merge_pr` `{repository, number, head}`: `head` the full commit. `gh pr merge <number> -R <repository> --merge --match-head-commit <head>`. Refused, with
     nothing run, when the PR's head is another commit (`the head has moved: #7 is at <commit>, not <head>; nothing was merged`), and by GitHub when it moves
     under it. Result: `{number, url, merged: true, merge_commit}`, with `already: true` when it was merged at that head before (nothing is merged twice);

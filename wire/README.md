@@ -13,7 +13,7 @@ repository `sim`, branches `main` and `lab/pr-greet`, a GitHub repository `acme/
   first gembani version that reports it.
 * `cases/<operation>/<behaviour>.yml`: one case per behaviour: a success and the main refusals of
   each operation the agent takes (`queue_job`, `cancel_job`, `push_branch`, `add_to_branch`,
-  `run_check`, `stop_check`, `open_pr`, `ready_pr`, `retarget_pr`, `merge_pr`, `answer_operator_request`), and of each kind of
+  `run_check`, `stop_check`, `open_pr`, `ready_pr`, `retarget_pr`, `merge_pr`, `edit_pr`, `answer_operator_request`), and of each kind of
   event it sends (`machine`, `command_result`, `job`, `check`, `refs`, `subscription_usage`, `operator_request`, `operator_request_ended`).
 * `cases/calls/<name>.yml`: the calls the client makes to the server that are neither commands
   nor events (the repositories list, previews, signing in and out).
@@ -60,6 +60,15 @@ that commit at `../<name>` from the checkout the command runs in; a repository o
 In a case's world: `origin` may name other repositories than `sim` (their changes are `leaves.origins.<name>`); `workspaces: { lib: { branch: commit } }` are the job's
 workspace's other repositories' own checkouts (non-bundled); `paneyard.queued_run` may say `candidates` and `branches: { repository: { branch: commit } }` (landed in each
 registered repository of the workspace).
+
+### Editing a PR's description (2.24, capability `edit_pr`)
+
+`edit_pr` `{repository, number, head, body}` rewrites the whole description of a PR beside `open_pr`, `ready_pr`, `retarget_pr` and `merge_pr`: `head` is the full
+commit the server expects the PR to be at, `body` the new description. The capability is its own top-level `edit_pr: true` (not a part of `pull_requests: true`,
+which older machines report without it), so Lab asks "can this machine edit a PR's body" by that key alone. The machine reads the PR, refuses (nothing run) when its
+head branch is not `lab/pr-*` or its head is another commit (`the head has moved: #7 is at <commit>, not <head>; nothing was edited`), else runs
+`gh pr edit <number> -R <repository> --body-file <tmpfile>` with its own gh login, changing nothing else. Result `{number, url, edited: true}`; GitHub's refusal is
+the `error` in its words (`gh pr edit: <what gh said>`). Cases: `cases/edit_pr/`.
 
 ### Operator requests (2.20, capability `operator_requests`; docs/request-operator.md)
 

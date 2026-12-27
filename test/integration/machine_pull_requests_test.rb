@@ -132,6 +132,24 @@ class MachinePullRequestsTest < ClientTest
     assert_equal 1, ran.count { |run| run["argv"][1] == "merge" }
   end
 
+  test "edit_pr replaces only the body of a run's own PR at the head it was given, from a file, and refuses another branch or a moved head without running gh pr edit" do
+    editing = { "repository" => REPOSITORY, "number" => 7, "head" => HEAD, "body" => "Merges together with:\n- acme/other#3" }
+    gh("pr view", out: JSON.generate(pr))
+    gh("pr edit")
+    assert_equal({ "number" => 7, "url" => URL, "edited" => true }, worker.execute("edit_pr", editing))
+    edit = ran.find { |run| run["argv"][1] == "edit" }["argv"]
+    assert_equal %w[pr edit 7 -R acme/sim --body-file], edit.first(6)
+    assert_equal 7, edit.size, "no title, base, label or reviewer"
+
+    [ [ pr("headRefName" => "feature"), /not a run's own branch/ ], [ pr("headRefOid" => MOVED), /the head has moved: #7 is at #{MOVED}, not #{HEAD}; nothing was edited/ ] ].each do |found, message|
+      File.write(@ran, "")
+      gh("pr view", out: JSON.generate(found))
+      error = assert_raises(Role::Worker::Refused) { worker.execute("edit_pr", editing) }
+      assert_match message, error.message
+      assert_equal [ "view" ], ran.map { |run| run["argv"][1] }
+    end
+  end
+
   test "merge_pr is refused when the head has moved: here when gh says so before the merge, and by GitHub when it moves under it" do
     gh("pr view", out: JSON.generate(pr("headRefOid" => MOVED)))
     error = assert_raises(Role::Worker::Refused) { worker.execute("merge_pr", merging) }
