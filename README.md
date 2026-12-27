@@ -4,15 +4,17 @@ gembani is the one program a person installs to use Factory from their machine. 
 read-only copy of each of your projects' source there, connects Claude Code to Factory, and serves a pull request
 or branch on localhost for you to look at, or copies any change for your agent to run.
 
-It is one file of plain Ruby (`bin/gembani`), standard library only, with no secret in it. You need Ruby 3.0 or
-newer (no gems, no Bundler), git that can read your repositories on GitHub, and the address of a Factory server.
+It is one file of plain Ruby (`bin/gembani`), standard library only, with no secret in it. It runs on the Ruby
+runtime that Paneyard bundles, which the install line downloads once (about 80-130 MB depending on your platform),
+so a machine needs no Ruby of its own (a Mac's own is 2.6, too old). You need curl, tar, a SHA-256 utility
+(`sha256sum` or `shasum`), git that can read your repositories on GitHub, and the address of a Factory server.
 
 ## What this machine needs
 
 | To | You need | If it is missing |
 | --- | --- | --- |
-| use Factory from Claude | Ruby 3.0+, git, `gh` (GitHub's command line) signed in (`gh auth login`) with git using it (`gh auth setup-git`) or an SSH key on your GitHub account, Claude Code (`curl -fsSL https://claude.ai/install.sh \| bash`) signed in (`claude auth login`), `gembani setup` having connected it, and a Factory server that answers | `gembani check` says it and the step that fixes it |
-| run jobs here (`gembani work`) | the same Ruby, git, curl and tar, Claude Code signed in, `gh` signed in; Codex is optional | the same |
+| use Factory from Claude | curl, tar, a SHA-256 utility, git, `gh` (GitHub's command line) signed in (`gh auth login`) with git using it (`gh auth setup-git`) or an SSH key on your GitHub account, Claude Code (`curl -fsSL https://claude.ai/install.sh \| bash`) signed in (`claude auth login`), `gembani setup` having connected it, and a Factory server that answers | `gembani check` says it and the step that fixes it |
+| run jobs here (`gembani work`) | the same, Claude Code signed in, `gh` signed in; Codex is optional | the same |
 
 `gembani check` looks at all of it at once (each line fine, with the version or login found, or what is wrong and
 the command that fixes it, `apt` on Linux and `brew` on macOS), ends with "everything is ready" or "N things to fix",
@@ -28,7 +30,7 @@ Code's own `curl -fsSL https://claude.ai/install.sh | bash`). On a yes it runs t
 output shown; `sudo` may ask for your password, which is yours to type), checks again and goes on to the next step in
 the same run. Claude Code's installer puts `claude` in `~/.local/bin`: setup finds it there even if your PATH does not
 have it yet, and says once how to add it. `n` or `s` skips; a failed install says what failed and offers to try again,
-skip or quit (`q`). Nothing is installed without the yes. Where no command is known (Ruby, another system, a Mac
+skip or quit (`q`). Nothing is installed without the yes. Where no command is known (another system, a Mac
 without Homebrew) it says the page to read and waits: Enter checks again, `s` skips, `q` quits. Setup ends with its own
 summary of what is ready or still to fix, so `gembani check` is not needed after it. Run `gembani setup` again to go on: what is ready is passed over in
 a line, and a machine already signed in to Factory is not signed in again. With no terminal, or `--no-ask`, nothing is
@@ -108,6 +110,16 @@ One piece of work, end to end:
 curl -fsSL https://<factory>/client/install.sh | sh   # puts gembani in ~/.local/bin (GEMBANI_BIN to change)
 gembani setup https://<factory>                       # walk through what this machine needs, sign in, fetch the source, connect Claude Code
 ```
+
+The install line needs only a POSIX shell, curl (or wget), tar and a SHA-256 utility (`sha256sum` or `shasum`); no
+system Ruby is used (a stock Mac has 2.6, which is too old). It downloads, once, the Ruby runtime of the Paneyard
+release gembani pins (about 80-130 MB depending on your platform, from github.com/nicholasjstock/paneyard
+releases, its SHA-256 checked) into `~/.local/share/gembani/runtime/<key>/`, and puts a small launcher at
+`~/.local/bin/gembani` that runs gembani on it (`gembani update` follows the pin to a new runtime, and keeps the
+old). `gembani work` uses that same runtime for its Paneyard when the release is the same, so it is not downloaded
+twice. `~/.local/bin` is not on a Mac's PATH: the install line prints the line to add to your shell's file.
+`GEMBANI_RUBY=/path/to/ruby curl -fsSL ... | sh` skips the download and uses that Ruby instead (3.0 or newer,
+or it is refused).
 
 `setup` signs the machine in as described above; `machine.env` is readable by you only. `--no-claude` leaves
 Claude Code alone.
@@ -235,7 +247,7 @@ repository) is updated with `git pull` instead.
 | `gembani setup [server-url]` | Ask what this computer will do (`--sessions`, `--jobs`, `--both`), walk through what that role needs (installs and sign-ins run on a yes; `--no-ask` asks nothing), sign in, fetch the projects' source, connect Claude Code |
 | `gembani login [server-url]` | Sign this machine in (`--name NAME`, `--no-browser`) |
 | `gembani logout` | Revoke this machine's token on the server and forget it here |
-| `gembani check` | What this machine needs (Ruby, git, curl, tar, gh and its sign-in, Claude Code and its sign-in, Codex, Factory), all at once, each with its fix; changes nothing |
+| `gembani check` | What this machine needs (the Ruby runtime gembani runs on, git, curl, tar, gh and its sign-in, Claude Code and its sign-in, Codex, Factory), all at once, each with its fix; changes nothing |
 | `gembani status` | What this machine is running now, then its version, updates and connections (`--lines N`) |
 | `gembani dashboard` | The same as a live page on localhost (`--port N`, `--no-browser`, `--bind ADDRESS`, `--allow-host HOST`) |
 | `gembani update` | Replace the program with the server's current version |
@@ -321,9 +333,9 @@ weeks, and a year of finished work), and it lists only the newest result of each
 one replaced (a `make` that passed again after a fix) therefore cannot be asked for by id, and is refused. A list the server
 fails to give for a project is left out of the search, and the refusal names it.
 
-Using Factory from Claude does not need `work`. To run jobs, `work` needs the same Ruby (3.0 or newer, standard
-library only: nothing of the Factory server's source, gems or Rails), git (the agent's own clones and checks; it
-pushes with your git credentials), curl and tar (to install gembani's own Paneyard the first time), timezone data for that Paneyard
+Using Factory from Claude does not need `work`. To run jobs, `work` needs the same runtime gembani runs on (nothing of the Factory
+server's source, gems or Rails), git (the agent's own clones and checks; it
+pushes with your git credentials), curl and tar (to install gembani's own Paneyard the first time; its Ruby runtime is the one gembani already runs on, not downloaded again), timezone data for that Paneyard
 (`/usr/share/zoneinfo`; on a minimal server or container, `sudo apt install tzdata`), and the coding
 agents the jobs run (`claude`, `codex`) on the PATH; `gh` signed in is reported to the server where it is.
 
@@ -582,7 +594,7 @@ approve it in (`localhost` on the server is not). Use `https://`: every request 
 
 On Linux or macOS, as the ordinary user that will run the jobs (they run as that user, with its files and sign-ins):
 
-- **Programs on the PATH:** Ruby 3.0 or newer, git, curl and tar, plus whatever your projects' checks and jobs use.
+- **Programs on the PATH:** git, curl, tar and a SHA-256 utility (Ruby is not needed: gembani brings its own), plus whatever your projects' checks and jobs use.
 - **Timezone data** in `/usr/share/zoneinfo` (`sudo apt install tzdata`). Minimal servers and containers often lack it.
 - **GitHub access for git, without prompts.** The worker clones your repositories and pushes `lab/pr-*` branches, so
   it needs read and write. Sign in with `gh auth login` then `gh auth setup-git`. gembani runs its own git with
