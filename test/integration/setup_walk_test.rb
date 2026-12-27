@@ -200,7 +200,8 @@ class SetupWalkTest < ClientTest
     tools(except: [ "claude" ])
     File.write(File.join(@sandbox, "claude.sh"), "#!/bin/sh\n#{claude_body}\n")
     stub("curl", "echo \"curl $*\" >> #{@state}/ran; echo \"/bin/mkdir -p #{@home}/.local/bin; /bin/cp #{@sandbox}/claude.sh #{@home}/.local/bin/claude; /bin/chmod 755 #{@home}/.local/bin/claude\"")
-    stub("bash", "echo \"bash $*\" >> #{@state}/ran; exec /bin/sh")
+    # `curl ... | bash` starts both at once: bash logs only once it has read all curl printed, which is after curl logged
+    stub("bash", "/bin/cat > #{@state}/piped.sh; echo \"bash $*\" >> #{@state}/ran; exec /bin/sh < #{@state}/piped.sh")
     said, status = walk([ [ "Do this now (`gh auth login`)? [Y/n]", "n\n" ], [ "Do this now (`gh auth setup-git`)? [Y/n]", "n\n" ],
                           [ "Install it now (`curl -fsSL https://claude.ai/install.sh | bash`)? [Y/n] ", "y\n" ], [ "Do this now (`claude auth login`)? [Y/n]", "y\n" ] ])
     assert status.success?, said

@@ -731,10 +731,19 @@ is moved to gembani's places on the first run.
 
 The tests run the real program against a fake server and local git repositories: no Factory server, network or
 gems. They need Ruby 3.0 or newer with minitest, and git; the preview tests need Linux. The command is
-`tests` in `factory.yml`, or one file:
+`tests` in `factory.yml` (its syntax checks, then `bin/test`).
 
 ```sh
-ruby test/integration/factory_preview_test.rb
+bin/test                                          # every test file, one ruby process each, as many at a time as there are processors
+bin/test test/integration/factory_preview_test.rb # only these files (or directories); --seed N is passed to each
+GEMBANI_TEST_WORKERS=1 bin/test                   # one after another
+GEMBANI_TEST_WORKERS=4 bin/test                   # four at a time
+ruby test/integration/factory_preview_test.rb     # one file, as plain minitest
 ```
+
+Each file's output is printed whole when it ends, in file order, then one summary line and the slowest files; the exit
+status is non-zero if any file failed or crashed. The slowest files start first, by the times of the last full run
+(kept in `test/.last-times.json`, not committed). A test waits for what it expects with `wait_until` (test_helper.rb)
+and sleeps only where the test is about time passing.
 
 The server side (the install script, `/client/...`, the sign-in pages) is in the Factory server's repository (Lab) and tested there.

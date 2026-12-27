@@ -655,7 +655,21 @@ class WireCasesTest < ClientTest
     end
     stdin = Array(data.dig("run", "stdin")).map { |message| JSON.generate(message) }.join("\n")
     stdin += "\n" unless stdin.empty?
-    output, status = Timeout.timeout(60) { Open3.capture2e(env, RbConfig.ruby, program, *here.(data.dig("run", "argv")), stdin_data: stdin) }
+    argv = here.(data.dig("run", "argv"))
+    output, status = Timeout.timeout(60) do
+      if argv.first == "mcp"
+        # `mcp` looks at the projects once, in a thread of its own, as it starts: its messages come after that look, as
+        # a client's do, so that the order of the calls the case holds is not a race between that thread and the first message.
+        Open3.popen2e(env, RbConfig.ruby, program, *argv) do |input, out, waiter|
+          wait_until("mcp to look at the projects", timeout: 30) { factory ? server.requests.any? : asked.any? }
+          input.write(stdin)
+          input.close
+          [ out.read, waiter.value ]
+        end
+      else
+        Open3.capture2e(env, RbConfig.ruby, program, *argv, stdin_data: stdin)
+      end
+    end
     written = File.file?(settings) ? File.read(settings).lines.map { |line| line.chomp.split("=", 2) }.to_h.slice("GEMBANI_URL", "GEMBANI_TOKEN") : {}
     asked = server.requests.map { |request| { "request" => { "method" => request["method"], "path" => request["path"], "headers" => request["headers"].slice("authorization", "content-type", "x-gembani-client"), "body" => (JSON.parse(request["body"]) unless request["body"].empty?) } } } if factory
     actual = { "calls" => asked.map { |call| call["request"] }, "then" => { "exit" => status.exitstatus, "output" => output, "settings" => written } }
