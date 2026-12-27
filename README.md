@@ -17,8 +17,16 @@ newer (no gems, no Bundler), git that can read your repositories on GitHub, and 
 `gembani check` looks at all of it at once (each line fine, with the version or login found, or what is wrong and
 the command that fixes it, `apt` on Linux and `brew` on macOS), ends with "everything is ready" or "N things to fix",
 and exits 1 when something is to fix. It installs, signs in and changes nothing, prints no token and calls no model.
-`gembani setup` runs it first (so a fresh machine sees the whole list before signing in) and again at its end,
-and `gembani status` includes it.
+`gembani setup` runs it first (so a fresh machine sees the whole list before anything changes) and again at its end,
+and `gembani status` includes it. At a terminal, setup then goes through the list in order (the tools, `gh`'s
+sign-in, git's sign-in to GitHub, Claude Code's sign-in, then Factory). For a sign-in it says what is missing and asks
+"Do this now? [Y/n]": on yes it runs the real `gh auth login`, `gh auth setup-git` or `claude auth login` in your
+terminal, so their own prompts and codes are yours to answer (gembani never sees a token or code), and checks again.
+What has to be installed (`gh`, Claude Code, a newer Ruby, git, curl, tar) it never installs: it prints the command
+for your system (`apt` on Debian and Ubuntu, Homebrew on a Mac, Claude Code's own line, otherwise the page to read) and
+waits: Enter checks again, `s` skips, `q` quits. Run `gembani setup` again to go on: what is ready is passed over in
+a line, and a machine already signed in to Factory is not signed in again. With no terminal, or `--no-ask`, nothing is
+asked or run: the report, then the Factory sign-in, as before.
 
 ## How it fits together
 
@@ -92,7 +100,7 @@ One piece of work, end to end:
 
 ```sh
 curl -fsSL https://<factory>/client/install.sh | sh   # puts gembani in ~/.local/bin (GEMBANI_BIN to change)
-gembani setup https://<factory>                       # sign in, fetch the source, connect Claude Code
+gembani setup https://<factory>                       # walk through what this machine needs, sign in, fetch the source, connect Claude Code
 ```
 
 `setup` signs the machine in as described above; `machine.env` is readable by you only. `--no-claude` leaves
@@ -194,7 +202,7 @@ repository) is updated with `git pull` instead.
 
 | Command | What it does |
 | --- | --- |
-| `gembani setup [server-url]` | Sign in, fetch the projects' source, connect Claude Code |
+| `gembani setup [server-url]` | Walk through what the machine needs (sign-ins run on a yes, installs said and waited for; `--no-ask` asks nothing), sign in, fetch the projects' source, connect Claude Code |
 | `gembani login [server-url]` | Sign this machine in (`--name NAME`, `--no-browser`) |
 | `gembani logout` | Revoke this machine's token on the server and forget it here |
 | `gembani check` | What this machine needs (Ruby, git, curl, tar, gh and its sign-in, Claude Code and its sign-in, Codex, Factory), all at once, each with its fix; changes nothing |
