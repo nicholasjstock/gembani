@@ -97,7 +97,7 @@ class FactoryProgramTest < ClientTest
     assert_equal 1, said.scan("GitHub: this machine's git cannot read 2 repositories of your projects, so secret, hidden are not cloned.").size, said
     assert_equal 1, said.scan("gh auth login\n").size, "the how is said once, not once per repository"
     assert_operator said.index("gh auth setup-git"), :<, said.index("  sim: "), "a step of its own, before cloning"
-    assert_match "gh (GitHub's command line) is not installed: `sudo apt install gh`, `brew install gh`, or https://cli.github.com.", said
+    assert_match "gh (GitHub's command line) is not installed: #{Gembani::Needs.install_words(:gh)}.", said
     assert_match "main at #{@first[0, 12]}", said, "what it can read is cloned"
     assert_match(/Setup is not finished: 2 of 3 projects were not cloned \(secret, hidden\)\. To get them: install gh .*`gh auth login` and `gh auth setup-git` \(or add an SSH key\), then `gembani sync`\.\n\z/, said)
     assert_no_match "can use Factory from Claude now", said

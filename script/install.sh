@@ -97,12 +97,12 @@ else
   done
 
   if [ -z "$have" ]; then
-    say "Downloading the Ruby runtime gembani runs on (Paneyard $(echo "$commit" | cut -c1-12), about 80-130 MB depending on your platform, once) from github.com/$repository releases."
+    say "Downloading the Ruby runtime gembani runs on (Paneyard $(echo "$commit" | cut -c1-12), a download of about 80-130 MB depending on your platform, about 300 MB on disk once unpacked) from github.com/$repository releases."
     (cd "$staging" && PANEYARD_RUNTIME_REPOSITORY="$repository" sh script/install_plugin_runtime) >"$scratch/runtime.log" 2>&1 || {
       cat "$scratch/runtime.log" >&2
       die "the runtime could not be installed (above). Nothing was kept. Or use a Ruby $floor or later you have: GEMBANI_RUBY=/path/to/ruby."
     }
-    cat "$scratch/runtime.log"
+    grep '^paneyard build:' "$scratch/runtime.log" || true
     key=$(cat "$staging/.paneyard/runtime-key")
     [ -n "$key" ] || die "the runtime did not say which release it is."
     rm -rf "$runtimes/$key"

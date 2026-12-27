@@ -32,18 +32,21 @@ class InstallRuntimeTest < ClientTest
     FileUtils.rm_rf(File.join(@home, ".local"))
     out, ok = install(@commit, "PATH" => "#{fake_uname('Plan9', 'mips')}:#{ENV['PATH']}")
     assert_not ok
-    assert_match "no bundled runtime for Plan9 mips", out
+    assert_match "no bundled runtime for Plan9 mips", out, "the whole log on failure"
     assert_not File.exist?(File.join(@bin, "gembani")), "nothing installed"
   end
 
   test "it says what it downloads and how big, unpacks it under the share, and installs a launcher that runs gembani on it" do
     out, ok = install(@commit)
     assert ok, out
-    assert_match "Downloading the Ruby runtime gembani runs on (Paneyard #{@commit[0, 12]}, about 80-130 MB", out
+    assert_match "Downloading the Ruby runtime gembani runs on (Paneyard #{@commit[0, 12]}, a download of about 80-130 MB depending on your platform, about 300 MB on disk once unpacked", out
     ruby = File.join(@runtimes, @key, ".paneyard/runtime/bin/ruby")
     assert File.executable?(ruby)
     assert File.file?(File.join(@runtimes, @key, ".gembani-runtime"))
     assert_equal [ "#!/bin/sh", ruby ], [ File.readlines(File.join(@bin, "gembani"), chomp: true).first, File.read(File.join(@bin, "gembani"))[/exec '([^']+)'/, 1] ]
+    assert_match "paneyard build: ready (", out
+    assert_no_match "Next: configure Paneyard", out
+    assert_no_match "herdr plugin action", out
     assert_match "Installed #{@bin}/gembani (#{Gembani::VERSION})", out
     assert_match "#{@bin} is not on your PATH", out, "the line to add is still printed"
     assert File.file?(File.join(@bin, "factory")), "the old name's shim"

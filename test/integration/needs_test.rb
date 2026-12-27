@@ -242,4 +242,23 @@ class NeedsTest < ClientTest
     assert_includes Gembani::USAGE, "gembani work --install"
     assert_includes File.read(File.expand_path("../../README.md", __dir__)), "## Two machines"
   end
+
+  test "the MCP command Claude Code is given is the launcher when gembani was installed through one, and the Ruby and program otherwise" do
+    old = ENV["GEMBANI_LAUNCHER"]
+    ENV["GEMBANI_LAUNCHER"] = "/h/.local/bin/gembani"
+    assert_equal [ "/h/.local/bin/gembani", "mcp" ], Gembani::Needs.mcp_command("/h/share/client/gembani")
+    assert_equal "claude mcp add --scope user gembani -- /h/.local/bin/gembani mcp", Gembani::Needs.claude_add(Gembani::Needs.mcp_command("/x"))
+    ENV.delete("GEMBANI_LAUNCHER")
+    assert_equal [ RbConfig.ruby, "/h/share/client/gembani", "mcp" ], Gembani::Needs.mcp_command("/h/share/client/gembani")
+  ensure
+    old ? ENV["GEMBANI_LAUNCHER"] = old : ENV.delete("GEMBANI_LAUNCHER")
+  end
+
+  test "gh's fix says brew on a Mac and apt on Debian, never both" do
+    host = RbConfig::CONFIG["host_os"]
+    RbConfig::CONFIG["host_os"] = "darwin24"
+    assert_equal "`brew install gh`", Gembani::Needs.install_words(:gh)
+  ensure
+    RbConfig::CONFIG["host_os"] = host
+  end
 end

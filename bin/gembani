@@ -6701,7 +6701,6 @@ module Gembani
     # What to do about a Ruby that is too old: never to install one by hand, but to run the install line, which brings its own.
     RUNTIME_FIX = "run the install line again (`curl -fsSL <factory>/client/install.sh | sh`): it downloads the Ruby runtime #{PROGRAM} runs on " \
                   "(or, to use a Ruby of your own, GEMBANI_RUBY=/path/to/ruby, 3.0 or newer, in front of it)".freeze
-    GH_INSTALL = "`sudo apt install gh`, `brew install gh`, or https://cli.github.com".freeze
     CLAUDE_INSTALL = "`curl -fsSL https://claude.ai/install.sh | bash` (https://docs.claude.com/en/docs/claude-code/setup)".freeze
     # The real commands setup runs, attached to the person's terminal, on a yes: each check's own fix.
     RUN = { gh_login: %w[gh auth login], git_github: %w[gh auth setup-git], claude_login: %w[claude auth login] }.freeze
@@ -6762,6 +6761,16 @@ module Gembani
       if mac? then on_path?("brew") ? "brew install #{package}" : nil
       elsif debian? then "sudo apt install #{package}"
       end
+    end
+
+    # The command Claude Code runs for the MCP server: through the launcher when gembani was installed by
+    # install.sh (GEMBANI_LAUNCHER), so a later `gembani update` onto another runtime is followed without
+    # registering again; otherwise the running Ruby and the installed program.
+    def self.mcp_command(program)
+      launcher = ENV["GEMBANI_LAUNCHER"].to_s
+      return [ File.expand_path(launcher), "mcp" ] unless launcher.empty?
+
+      [ RbConfig.ruby, program, "mcp" ]
     end
 
     def self.run_words(key) = "`#{RUN.fetch(key).join(' ')}`"
@@ -6862,7 +6871,7 @@ module Gembani
 
     def check_gh
       found = self.class.on_path?("gh") && version("gh")
-      found ? ok(:gh, "gh", found) : bad(:gh, "gh", "not installed (GitHub's command line)", GH_INSTALL)
+      found ? ok(:gh, "gh", found) : bad(:gh, "gh", "not installed (GitHub's command line)", self.class.install_words(:gh))
     end
 
     # The login gh says it is signed in as, read from `gh auth status` (no token is read).
@@ -6878,7 +6887,7 @@ module Gembani
     end
 
     def check_gh_login
-      return bad(:gh_login, "gh signed in", "cannot be told: gh is not installed", "install gh first (#{Needs::GH_INSTALL}), then #{Needs.run_words(:gh_login)}") unless self.class.on_path?("gh")
+      return bad(:gh_login, "gh signed in", "cannot be told: gh is not installed", "install gh first (#{Needs.install_words(:gh)}), then #{Needs.run_words(:gh_login)}") unless self.class.on_path?("gh")
 
       login = gh_login
       login ? ok(:gh_login, "gh signed in", "as #{login}") : bad(:gh_login, "gh signed in", "gh is not signed in to GitHub", Needs.run_words(:gh_login))
@@ -7169,7 +7178,7 @@ module Gembani
     end
 
     def fresh_needs
-      Needs.new(@settings, claude_file: claude_file, program_command: [ RbConfig.ruby, installed_program, "mcp" ], role: @role || "both")
+      Needs.new(@settings, claude_file: claude_file, program_command: Needs.mcp_command(installed_program), role: @role || "both")
     end
 
     # The command needs its program, and git's sign-in needs git as well.
@@ -7412,14 +7421,14 @@ module Gembani
     def github_advice(names, said = nil)
       lines = [ "GitHub: this machine's git cannot read #{names.size == 1 ? 'a repository' : "#{names.size} repositories"} of your projects, so #{names.join(', ')} #{names.size == 1 ? 'is' : 'are'} not cloned." ]
       lines << "  For example, #{said}." if said
-      lines << (on_path?("gh") ? "  Sign git in with gh (GitHub's command line):" : "  gh (GitHub's command line) is not installed: #{Needs::GH_INSTALL}. Then:")
+      lines << (on_path?("gh") ? "  Sign git in with gh (GitHub's command line):" : "  gh (GitHub's command line) is not installed: #{Needs.install_words(:gh)}. Then:")
       lines << "    gh auth login" << "    gh auth setup-git    (so that git itself uses that sign-in)"
       lines << "  Or use an SSH key added to your GitHub account (`ssh -T git@github.com` once, to accept GitHub's host key)."
       lines << "  Then: #{PROGRAM} sync"
     end
 
     def github_commands
-      "#{"install gh (#{Needs::GH_INSTALL}), " unless on_path?('gh')}`gh auth login` and `gh auth setup-git` (or add an SSH key)"
+      "#{"install gh (#{Needs.install_words(:gh)}), " unless on_path?('gh')}`gh auth login` and `gh auth setup-git` (or add an SSH key)"
     end
 
     # The device sign-in: a code the person approves on the server, signed in with GitHub.
@@ -7781,7 +7790,7 @@ module Gembani
     # never made) is only named. Sessions already open keep the old entry until they end:
     # the old name still runs this program, and the moved files are linked.
     def connect_claude
-      command = [ RbConfig.ruby, installed_program, "mcp" ]
+      command = Needs.mcp_command(installed_program)
       old = old_claude_entries
       gone = old.select { |entry| entry["scope"] == "user" && !entry["runs"] }
       gone.each { |entry| @out.puts "Claude Code's \"#{entry['name']}\" MCP server runs #{entry['program']}, which no longer exists: it is replaced by \"#{PROGRAM}\"." }

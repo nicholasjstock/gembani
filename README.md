@@ -5,7 +5,7 @@ read-only copy of each of your projects' source there, connects Claude Code to F
 or branch on localhost for you to look at, or copies any change for your agent to run.
 
 It is one file of plain Ruby (`bin/gembani`), standard library only, with no secret in it. It runs on the Ruby
-runtime that Paneyard bundles, which the install line downloads once (about 80-130 MB depending on your platform),
+runtime that Paneyard bundles, which the install line downloads once (a download of about 80-130 MB depending on your platform, about 300 MB on disk once unpacked),
 so a machine needs no Ruby of its own (a Mac's own is 2.6, too old). You need curl, tar, a SHA-256 utility
 (`sha256sum` or `shasum`), git that can read your repositories on GitHub, and the address of a Factory server.
 
@@ -113,7 +113,7 @@ gembani setup https://<factory>                       # walk through what this m
 
 The install line needs only a POSIX shell, curl (or wget), tar and a SHA-256 utility (`sha256sum` or `shasum`); no
 system Ruby is used (a stock Mac has 2.6, which is too old). It downloads, once, the Ruby runtime of the Paneyard
-release gembani pins (about 80-130 MB depending on your platform, from github.com/nicholasjstock/paneyard
+release gembani pins (a download of about 80-130 MB depending on your platform, about 300 MB on disk once unpacked, from github.com/nicholasjstock/paneyard
 releases, its SHA-256 checked) into `~/.local/share/gembani/runtime/<key>/`, and puts a small launcher at
 `~/.local/bin/gembani` that runs gembani on it (`gembani update` follows the pin to a new runtime, and keeps the
 old). `gembani work` uses that same runtime for its Paneyard when the release is the same, so it is not downloaded
