@@ -245,7 +245,7 @@ class MachineChecksTest < ClientTest
     %w[pid command.pid].each { |name| File.write(File.join(@checks_root, "check-step-1", name), other.to_s) }
     assert_equal({ "stopped" => false }, machine.execute("stop_check", { "key" => "check-step-1" }))
 
-    sleep 0.2
+    sleep 0.2 # time passing: a wrong signal would have landed by now
     assert alive?(other), "a process this machine's checks did not start is still running"
     Process.kill("KILL", -other)
     Process.wait(other)

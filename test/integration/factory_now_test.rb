@@ -404,7 +404,7 @@ class FactoryNowTest < ClientTest
     fake_lab(waits: WAITS)
     start_dashboard
     found = data
-    50.times { break unless found["needs_you_unread"]; sleep 0.1; found = data }
+    wait_until("the dashboard to have read the waits") { found = data; !found["needs_you_unread"] }
     assert_equal "(2) gembani: this machine", found["title"]
     assert_equal [ "Add the thing", "A quiet machine is low" ], found["needs_you"].map { |item| item["title"] }
     assert_equal [ "Fix the other" ], found["stopped"].map { |item| item["title"] }
@@ -420,7 +420,7 @@ class FactoryNowTest < ClientTest
     assert_match "Needs you:\n  Nothing.\n", status
     start_dashboard
     found = data
-    50.times { break unless found["needs_you_unread"]; sleep 0.1; found = data }
+    wait_until("the dashboard to have read the waits") { found = data; !found["needs_you_unread"] }
     assert_equal "gembani: this machine", found["title"]
     assert_empty found["needs_you"]
     assert_empty found["stopped"]
@@ -430,7 +430,7 @@ class FactoryNowTest < ClientTest
     fake_lab(waits: [ WAITS[1] ])
     start_dashboard
     found = data
-    50.times { break unless found["needs_you_unread"]; sleep 0.1; found = data }
+    wait_until("the dashboard to have read the waits") { found = data; !found["needs_you_unread"] }
     assert_equal "gembani: this machine", found["title"]
     assert_empty found["needs_you"]
     assert_equal [ "Fix the other" ], found["stopped"].map { |item| item["title"] }
@@ -610,7 +610,7 @@ class FactoryNowTest < ClientTest
 
     said = JSON.parse(ask("/attach", post: { "run_id" => "run-20260101-000001-aaaa" }).body)
     assert said["opened"], said.inspect
-    50.times { break if File.size?(opened); sleep 0.1 }
+    wait_until("the terminal to be opened") { File.size?(opened) }
     assert_equal "-e #{bin}/paneyard attach run-20260101-000001-aaaa\n", File.read(opened)
 
     assert_equal "422", ask("/cancel", post: { "run_id" => "run-20260101-000001-aaaa", "queued" => true }).code, "it started since"
@@ -730,7 +730,7 @@ class FactoryNowTest < ClientTest
     start_dashboard
     assert_equal "200", ask("/log?run=#{RUN}&from=0").code
     @paneyard.idle = true
-    sleep 2.1 # the dashboard's own view of Paneyard is re-read after 2 seconds
+    sleep 2.1 # time passing: the dashboard's own view of Paneyard is re-read after 2 seconds
     assert_empty data["running"]
     assert_equal "422", ask("/log?run=#{RUN}&from=0").code
   end

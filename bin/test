@@ -1,0 +1,98 @@
+#!/usr/bin/env ruby
+# Runs each test/**/*_test.rb as its own ruby process, GEMBANI_TEST_WORKERS at a time (default: the number of
+# processors; 1 is one after another). Plain Ruby, standard library only.
+#   bin/test [--seed N] [file or directory ...]
+require "etc"
+require "json"
+require "open3"
+require "rbconfig"
+
+ROOT = File.expand_path("..", __dir__)
+TIMES = File.join(ROOT, "test", ".last-times.json") # gitignored: the last run's seconds per file
+
+seed = nil
+paths = []
+args = ARGV.dup
+until args.empty?
+  arg = args.shift
+  case arg
+  when "--seed" then seed = args.shift
+  when /\A--seed=(.*)/ then seed = Regexp.last_match(1)
+  when "-h", "--help"
+    puts "usage: bin/test [--seed N] [file or directory ...]   (GEMBANI_TEST_WORKERS=N files at a time)"
+    exit 0
+  else paths << arg
+  end
+end
+
+files =
+  if paths.empty?
+    Dir[File.join(ROOT, "test/**/*_test.rb")]
+  else
+    paths.flat_map do |path|
+      full = File.expand_path(path)
+      if File.directory?(full) then Dir[File.join(full, "**/*_test.rb")]
+      elsif File.file?(full) then [ full ]
+      else abort "bin/test: no such file or directory: #{path}"
+      end
+    end
+  end
+files = files.uniq.sort
+abort "bin/test: no test files" if files.empty?
+
+workers = Integer(ENV["GEMBANI_TEST_WORKERS"] || Etc.nprocessors, exception: false)
+abort "bin/test: GEMBANI_TEST_WORKERS must be a whole number of 1 or more" unless workers && workers >= 1
+
+before = begin JSON.parse(File.read(TIMES)) rescue {} end
+before = {} unless before.is_a?(Hash)
+name = ->(file) { file.delete_prefix("#{ROOT}/") }
+# Slowest first, so the whole ends near the slowest file's time.
+order = files.sort_by { |file| [ -(before[name.(file)] || 0), -File.size(file), file ] }
+
+results = {}
+queue = Queue.new
+order.each { |file| queue << file }
+queue.close
+lock = Mutex.new
+started = Time.now
+
+threads = Array.new([ workers, files.size ].min) do
+  Thread.new do
+    while (file = queue.pop)
+      command = [ RbConfig.ruby, file ]
+      command += [ "--seed", seed ] if seed
+      t = Time.now
+      out, status = Open3.capture2e(*command, chdir: ROOT)
+      lock.synchronize { results[file] = { out: out, status: status, time: Time.now - t } }
+    end
+  end
+end
+threads.each(&:join)
+
+totals = Hash.new(0)
+failed = []
+files.each do |file|
+  r = results.fetch(file)
+  puts "=== #{name.(file)} (#{format('%.1f', r[:time])} s)"
+  puts r[:out]
+  if (m = r[:out].match(/(\d+) runs, (\d+) assertions, (\d+) failures, (\d+) errors, (\d+) skips/))
+    %i[runs assertions failures errors skips].each_with_index { |key, i| totals[key] += m[i + 1].to_i }
+  else
+    totals[:errors] += 1 # it never got to say how it ended
+    puts "bin/test: #{name.(file)} did not report a result"
+  end
+  failed << name.(file) unless r[:status].success? && m
+end
+
+puts
+puts "#{totals[:runs]} runs, #{totals[:assertions]} assertions, #{totals[:failures]} failures, #{totals[:errors]} errors, " \
+     "#{totals[:skips]} skips in #{format('%.1f', Time.now - started)} s (#{files.size} files, #{[ workers, files.size ].min} at a time)"
+puts "Slowest:"
+files.sort_by { |file| -results[file][:time] }.first(5).each { |file| puts format("  %6.1f s  %s", results[file][:time], name.(file)) }
+puts "Failed: #{failed.join(', ')}" unless failed.empty?
+
+# Times are kept only from a run of every file, so a run of one file does not forget the others.
+if paths.empty?
+  File.write(TIMES, JSON.generate(files.to_h { |file| [ name.(file), results[file][:time].round(2) ] })) rescue nil
+end
+exit(failed.empty? ? 0 : 1)

@@ -122,12 +122,12 @@ class GembaniWorkTest < ClientTest
     first = start
     wait_for(first, /gembani #{Regexp.escape(Gembani::VERSION)} is there \(this is 0\.1\): taking no new work/)
     pid = first[:thread].pid
-    sleep 3
+    sleep 3 # time passing: the test is that nothing happens in it
     assert_not_includes first[:said], "moving to gembani", "a job runs: it waits"
     assert_match(/VERSION = "0\.1"/, File.read(@client))
     assert_equal pid.to_s, File.read(File.join(@factory_state, "work.lock")).strip
     claims = @server.claims.size
-    sleep 3
+    sleep 3 # time passing: nothing new may be asked for in it
     assert_equal claims, @server.claims.size, "nothing new is asked for meanwhile"
     capabilities = @server.events.select { |event| event["kind"] == "machine" }.last.dig("payload", "capabilities", "gembani")
     assert_equal({ "version" => "0.1", "moving_to" => Gembani::VERSION }, capabilities)
@@ -158,7 +158,7 @@ class GembaniWorkTest < ClientTest
     wait_until { first[:said].scan("machine: serving").size == 2 }
     assert_match(/VERSION = "#{Regexp.escape(Gembani::VERSION)}"/, File.read(@client))
     assert_equal first[:thread].pid.to_s, File.read(File.join(@factory_state, "work.lock")).strip
-    sleep 2
+    sleep 2 # time passing: it must not move again in it
     assert_equal 1, first[:said].scan("Starting again").size, "the newer one does not move again"
   end
 

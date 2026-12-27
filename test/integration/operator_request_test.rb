@@ -244,7 +244,7 @@ class OperatorRequestTest < ClientTest
   def ask(tool, id, reason)
     before = Dir[File.join(@spool, "requests", "*.json")].size
     send_message(tool, call(id, reason))
-    Timeout.timeout(5) { sleep 0.02 until Dir[File.join(@spool, "requests", "*.json")].size > before }
+    wait_until("a request to be written", timeout: 5) { Dir[File.join(@spool, "requests", "*.json")].size > before }
   end
 
   def call(id, reason)

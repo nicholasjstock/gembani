@@ -161,9 +161,7 @@ class SmokeCheckoutPushTest < ClientTest
 
   test "TERM after the push still deletes the branch" do
     Open3.popen2e(environment("hangs"), RbConfig.ruby, SMOKE, "--github", "someone/scratch", "--claude", @player) do |_, out, waiter|
-      deadline = Time.now + 60
-      sleep 0.05 until File.file?(@seen) || Time.now > deadline
-      assert File.file?(@seen), "never checked out"
+      wait_until("the agent to check out", timeout: 60) { File.file?(@seen) }
       assert_equal 1, written.size
       assert_operator own_processes, :>, 0 # what assert_nothing_left counts does see this run
       Process.kill("TERM", waiter.pid)

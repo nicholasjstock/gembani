@@ -69,6 +69,17 @@ class ClientTest < Minitest::Test
     super
   end
 
+  # Waits for the condition itself, polling every 0.05 s, and fails saying what it waited for.
+  def wait_until(what = nil, timeout: 10, &condition)
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+    until (found = condition.call)
+      flunk "timed out after #{timeout} s waiting for #{what || 'the condition'}" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+
+      sleep 0.05
+    end
+    found
+  end
+
   def assert_not(value, message = nil) = refute(value, message)
   def assert_no_match(pattern, text, message = nil) = refute_match(pattern, text, message)
 

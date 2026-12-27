@@ -80,7 +80,7 @@ class FactoryProgramTest < ClientTest
     second = commit("README.md" => "two")
     @projects.first[:base_commit] = second
     Open3.popen2(@client_env.merge("GEMBANI_FOLLOW_SECONDS" => "0.2"), "ruby", program, "mcp") do |input, _, _|
-      40.times { break if File.read(File.join(@source, "sim", "README.md")) == "two"; sleep 0.1 }
+      wait_until("the follow to bring README.md to two", timeout: 4) { File.read(File.join(@source, "sim", "README.md")) == "two" }
       input.close
     end
     assert_equal "two", File.read(File.join(@source, "sim", "README.md")), "nobody asked: it had fetched a moment before, and followed anyway"

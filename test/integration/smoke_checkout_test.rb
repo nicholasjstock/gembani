@@ -101,8 +101,7 @@ class SmokeCheckoutTest < ClientTest
 
   test "TERM still cleans up" do
     Open3.popen2e({ "PLAYER" => "hangs", "SEEN" => @seen, "TMPDIR" => @tmp }, RbConfig.ruby, SMOKE, "--claude", @player) do |_, out, waiter|
-      deadline = Time.now + 20
-      sleep 0.05 until (File.file?(@seen) && File.read(@seen) == "started") || Time.now > deadline
+      wait_until("the agent to start", timeout: 20) { File.file?(@seen) && File.read(@seen) == "started" }
       Process.kill("TERM", waiter.pid)
       said = out.read
       assert_not waiter.value.success?

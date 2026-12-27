@@ -6,7 +6,7 @@ commands:
   tests: >-
     ruby -c bin/gembani && ruby -c bin/factory && ruby -c bin/factory-mcp &&
     HOME="$(mktemp -d)" "$(ruby -rrbconfig -e 'print RbConfig.ruby')" bin/gembani --help &&
-    ruby -e 'Dir["test/**/*_test.rb"].sort.each { |file| require File.expand_path(file) }'
+    "$(ruby -rrbconfig -e 'print RbConfig.ruby')" bin/test
 
 # These are the workflows Factory runs this project's work through, each naming commands from `commands:` above.
 workflows:
