@@ -78,6 +78,9 @@ class RecordSetupTest < Minitest::Test
     factory = YAML.safe_load(File.read(File.join(ROOT, "factory.yml")))
     flow = factory.fetch("workflows").fetch("record-setup")
     assert_equal [ { "agent" => "record-setup" } ], flow["then"]
+    assert_equal false, flow["make"]
+    assert_equal [ { "name" => "work", "type" => "work" } ], flow["inputs"]
+    refute_includes flow.to_s, "combine"
     assert_operator flow["description"].length, :<=, 200
     text = File.read(File.join(ROOT, "factory/agents/record-setup.md"))
     front, body = text.match(/\A---\n(.*?)\n---\n(.*)\z/m).captures

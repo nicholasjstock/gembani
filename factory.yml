@@ -13,9 +13,15 @@ workflows:
   default:
     then:
     - test
-  # record-setup makes no change: its agent runs script/record-setup and asks the operator for each sign-in.
+  # record-setup makes no change and queues no make job: it takes the code to record as one work input and its one
+  # step is the record-setup agent on exactly that. Start it with start_run, workflow record-setup, inputs
+  # { work: [ { branch: "main" } ] }. The agent runs script/record-setup and asks the operator for each sign-in;
+  # the files it leaves in its job's out/ (out.mp4, out.gif) are the run's result.
   record-setup:
-    description: "The operator's to start: makes the setup video on a fresh Docker machine; asks the operator for each sign-in through request_operator."
+    description: "Operator's to start (work: [ { branch: main } ]): makes gembani's setup video as given on a fresh Docker machine; asks for each sign-in via request_operator. Changes no code."
+    inputs:
+      - { name: work, type: work }
+    make: false
     then: [ { agent: record-setup } ]
   # DANGEROUS: these two merge on GitHub with nobody's yes. Only for work the operator chose, by name, to let
   # through unattended (a plan left to run overnight, say); every other run goes through a workflow with an ask.
