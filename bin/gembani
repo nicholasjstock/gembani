@@ -46,11 +46,11 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.21"
+  VERSION = "2.22"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
-  PANEYARD_COMMIT = "651414a2498a8616deb0b02d0b2936b0923be34d"
+  PANEYARD_COMMIT = "2661532c3d5e94ca18dd79ab95697992ad6ca7ec"
 
   USAGE = <<~TEXT
     #{PROGRAM} #{VERSION}: use Factory from this machine.
@@ -2059,6 +2059,7 @@ module Gembani
       stop_left_over(say)
       chosen = port(say)
       FileUtils.mkdir_p([ File.join(state, "storage"), File.join(state, "run_sessions"), File.dirname(log_file) ])
+      write_extra_mcp_servers!
       log = File.open(log_file, "a")
       log.puts("--- #{Time.now.utc.iso8601} #{PROGRAM} #{VERSION}: starting Paneyard #{short} on port #{chosen}")
       log.flush
@@ -2128,8 +2129,25 @@ module Gembani
         # No herdr: a socket that is never there, so its sessions are processes and it never reaches the operator's herdr.
         "HERDR_SOCKET_PATH" => File.join(state, "no-herdr.sock"),
         "SECRET_KEY_BASE" => secret,
+        # Extra MCP servers for every job's agent (Paneyard from 2661532, run 713; an older one ignores it): the request_operator tool.
+        "PANEYARD_EXTRA_MCP_SERVERS" => extra_mcp_servers_file,
         "PATH" => [ File.dirname(ruby), @env["PATH"] ].compact.join(File::PATH_SEPARATOR)
       )
+    end
+
+    def extra_mcp_servers_file
+      File.join(state, "extra_mcp_servers.json")
+    end
+
+    # Writes extra_mcp_servers_file: `gembani operator-mcp` (this program) as the server `request_operator`,
+    # told where the machine agent's spool is, with a call timeout above a job's default (240 minutes).
+    def write_extra_mcp_servers!(program: File.realpath(__FILE__))
+      servers = { "mcpServers" => { "request_operator" => {
+        "command" => program, "args" => [ "operator-mcp" ],
+        "env" => { "GEMBANI_OPERATOR_DIR" => MachineRole::OperatorRequests.directory }, "timeout" => 14_400_000
+      } } }
+      FileUtils.mkdir_p(state)
+      Gembani.write_file(extra_mcp_servers_file, "#{JSON.pretty_generate(servers)}\n")
     end
 
     private
