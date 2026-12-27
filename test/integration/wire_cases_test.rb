@@ -135,6 +135,10 @@ GH_STAND_IN = <<~'RUBY'
     pr = find.(args[2])
     pr["baseRefName"] = flag.("--base") if args.include?("--base")
     pr["body"] = File.read(flag.("--body-file")) if args.include?("--body-file")
+  when "pr close"
+    pr = find.(args[2])
+    pr["state"] = "CLOSED"
+    pr["comment"] = flag.("--comment")
   when "pr merge"
     pr = find.(args[2])
     stop.("Pull request ##{pr['number']} head commit does not match") unless pr["headRefOid"] == flag.("--match-head-commit")

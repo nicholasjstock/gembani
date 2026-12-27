@@ -1,0 +1,30 @@
+says: a PR that is closed already is answered as closed, and nothing is run
+since: "2.25"
+needs: [pull_requests, close_pr]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    merged: { parent: change, files: { "merge.txt": "m\n" } }
+  origin:
+    sim: { main: base, lab/pr-greet: change, other: change }
+  github: { prs: [ { number: 7, baseRefName: main, headRefName: lab/pr-greet, headRefOid: change, state: CLOSED } ] }
+command:
+  op: close_pr
+  arguments: { repository: acme/sim, number: 7, head: change, comment: "Replaced by acme/sim#9, which has merged." }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        number: 7
+        url: https://github.com/acme/sim/pull/7
+        closed: true
+        state: CLOSED
+        already: true
+leaves:
+  origin: {}
+  github:  []
+  paneyard: []

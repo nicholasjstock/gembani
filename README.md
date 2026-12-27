@@ -452,6 +452,9 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
     `{number, url, base, retargeted}`; `retargeted` is false when it was against that base already; one that is not open is refused.
   - `edit_pr` (2.24, capability `edit_pr: true`) `{repository, number, head, body}`: replaces the whole description of a `lab/pr-*` PR, only while it is at `head`
     (the full commit), with `gh pr edit <number> -R <repository> --body-file <tmpfile>`; nothing else of the PR changes. Result: `{number, url, edited: true}`; see `wire/README.md`.
+  - `close_pr` (2.25, capability `close_pr: true`) `{repository, number, head, comment}`: closes a `lab/pr-*` PR, only while it is at `head` (the full commit), posting `comment`
+    (plain text) first: `gh pr close <number> -R <repository> --comment <comment>`; the branch is never deleted. A merged PR is refused; one already closed is answered, nothing run.
+    Result: `{number, url, closed: true, state: "CLOSED"}`, with `already: true` when it was closed before; see `wire/README.md`.
   - `merge_pr` `{repository, number, head}`: `head` the full commit. `gh pr merge <number> -R <repository> --merge --match-head-commit <head>`. Refused, with
     nothing run, when the PR's head is another commit (`the head has moved: #7 is at <commit>, not <head>; nothing was merged`), and by GitHub when it moves
     under it. Result: `{number, url, merged: true, merge_commit}`, with `already: true` when it was merged at that head before (nothing is merged twice);

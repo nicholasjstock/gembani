@@ -150,6 +150,30 @@ class MachinePullRequestsTest < ClientTest
     end
   end
 
+  test "close_pr closes only a run's own PR at its head with the comment, never deleting the branch; a merged one or a moved head is refused, a closed one answered without gh pr close" do
+    closing = { "repository" => REPOSITORY, "number" => 7, "head" => HEAD, "comment" => "Replaced by #9" }
+    gh("pr view", out: JSON.generate(pr))
+    gh("pr close")
+    assert_equal({ "number" => 7, "url" => URL, "closed" => true, "state" => "CLOSED" }, worker.execute("close_pr", closing))
+    close = ran.find { |run| run["argv"][1] == "close" }["argv"]
+    assert_equal %w[pr close 7 -R acme/sim --comment], close.first(6)
+    assert_equal 7, close.size, "no --delete-branch"
+
+    File.write(@ran, "")
+    gh("pr view", out: JSON.generate(pr("state" => "CLOSED")))
+    assert_equal({ "number" => 7, "url" => URL, "closed" => true, "state" => "CLOSED", "already" => true }, worker.execute("close_pr", closing))
+    assert_equal [ "view" ], ran.map { |run| run["argv"][1] }
+
+    [ [ pr("headRefName" => "feature"), /not a run's own branch/ ], [ pr("headRefOid" => MOVED), /the head has moved: #7 is at #{MOVED}, not #{HEAD}; nothing was closed/ ],
+      [ pr("state" => "MERGED"), /is merged/ ] ].each do |found, message|
+      File.write(@ran, "")
+      gh("pr view", out: JSON.generate(found))
+      error = assert_raises(Role::Worker::Refused) { worker.execute("close_pr", closing) }
+      assert_match message, error.message
+      assert_equal [ "view" ], ran.map { |run| run["argv"][1] }
+    end
+  end
+
   test "merge_pr is refused when the head has moved: here when gh says so before the merge, and by GitHub when it moves under it" do
     gh("pr view", out: JSON.generate(pr("headRefOid" => MOVED)))
     error = assert_raises(Role::Worker::Refused) { worker.execute("merge_pr", merging) }

@@ -1,0 +1,26 @@
+says: what GitHub refuses is said in its own words, and the PR stays open
+since: "2.25"
+needs: [pull_requests, close_pr]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    merged: { parent: change, files: { "merge.txt": "m\n" } }
+  origin:
+    sim: { main: base, lab/pr-greet: change, other: change }
+  github: { prs: [ { number: 7, baseRefName: main, headRefName: lab/pr-greet, headRefOid: change } ], fails: { "pr close": "GraphQL: Resource not accessible (closePullRequest)" } }
+command:
+  op: close_pr
+  arguments: { repository: acme/sim, number: 7, head: change, comment: "Replaced by acme/sim#9, which has merged." }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: 'gh pr close: gh: GraphQL: Resource not accessible (closePullRequest)'
+leaves:
+  origin: {}
+  github:  []
+  paneyard: []

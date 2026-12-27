@@ -13,7 +13,7 @@ repository `sim`, branches `main` and `lab/pr-greet`, a GitHub repository `acme/
   first gembani version that reports it.
 * `cases/<operation>/<behaviour>.yml`: one case per behaviour: a success and the main refusals of
   each operation the agent takes (`queue_job`, `cancel_job`, `push_branch`, `add_to_branch`,
-  `run_check`, `stop_check`, `open_pr`, `ready_pr`, `retarget_pr`, `merge_pr`, `edit_pr`, `answer_operator_request`), and of each kind of
+  `run_check`, `stop_check`, `open_pr`, `ready_pr`, `retarget_pr`, `merge_pr`, `edit_pr`, `close_pr`, `answer_operator_request`), and of each kind of
   event it sends (`machine`, `command_result`, `job`, `check`, `refs`, `subscription_usage`, `operator_request`, `operator_request_ended`).
 * `cases/calls/<name>.yml`: the calls the client makes to the server that are neither commands
   nor events (the repositories list, previews, signing in and out).
@@ -69,6 +69,14 @@ which older machines report without it), so Lab asks "can this machine edit a PR
 head branch is not `lab/pr-*` or its head is another commit (`the head has moved: #7 is at <commit>, not <head>; nothing was edited`), else runs
 `gh pr edit <number> -R <repository> --body-file <tmpfile>` with its own gh login, changing nothing else. Result `{number, url, edited: true}`; GitHub's refusal is
 the `error` in its words (`gh pr edit: <what gh said>`). Cases: `cases/edit_pr/`.
+
+### Closing a PR (2.25, capability `close_pr`)
+
+`close_pr` `{repository, number, head, comment}` closes a PR of Lab's own branch with a comment: `head` is the full commit the server expects the PR to be at, `comment`
+plain text posted on the PR before it is closed. The capability is its own top-level `close_pr: true`. The machine reads the PR and refuses (nothing run) when its head
+branch is not `lab/pr-*`, its head is another commit (`the head has moved: #7 is at <commit>, not <head>; nothing was closed`) or it is merged; one already closed is
+answered as closed with `already: true`, nothing run. Else it runs `gh pr close <number> -R <repository> --comment <comment>` with its own gh login and never deletes the
+branch. Result `{number, url, closed: true, state: "CLOSED"}`; GitHub's refusal is the `error` in its words (`gh pr close: <what gh said>`). Cases: `cases/close_pr/`.
 
 ### Operator requests (2.20, capability `operator_requests`; docs/request-operator.md)
 

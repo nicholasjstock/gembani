@@ -38,6 +38,7 @@ then:
         repository_sets: true
         operator_requests: true
         edit_pr: true
+        close_pr: true
 - event:
     kind: refs
     payload:
