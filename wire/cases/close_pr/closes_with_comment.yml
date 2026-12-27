@@ -1,0 +1,32 @@
+says: a PR of a run's own branch is closed with the comment, at the head it was asked for; its branch stays
+since: "2.25"
+needs: [pull_requests, close_pr]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    merged: { parent: change, files: { "merge.txt": "m\n" } }
+  origin:
+    sim: { main: base, lab/pr-greet: change, other: change }
+  github: { prs: [ { number: 7, baseRefName: main, headRefName: lab/pr-greet, headRefOid: change } ] }
+command:
+  op: close_pr
+  arguments: { repository: acme/sim, number: 7, head: change, comment: "Replaced by acme/sim#9, which has merged." }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        number: 7
+        url: https://github.com/acme/sim/pull/7
+        closed: true
+        state: CLOSED
+leaves:
+  origin: {}
+  github: 
+  - number: 7
+    state: CLOSED
+    comment: "Replaced by acme/sim#9, which has merged."
+  paneyard: []
