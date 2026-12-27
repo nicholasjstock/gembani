@@ -6,7 +6,7 @@ world:
     base: { files: { "README.md": "x\n" } }
   workspace: { paneyard/job-1: base }
   origin:
-    sim: { main: base, factory.yml: { commands: { tests: 'echo "in=${FACTORY_IN:-none}"' } } }
+    sim: { main: base, factory.yml: { commands: { tests: 'sleep 2; echo "in=${FACTORY_IN:-none}"' } } }
 command:
   op: run_check
   arguments: { key: check-step-1, step_id: 1, repository: sim, base_branch: main, workspace: sim, name: tests, commit: base }
@@ -18,7 +18,7 @@ then:
       ok: true
       result:
         started: true
-        run: echo "in=${FACTORY_IN:-none}"
+        run: sleep 2; echo "in=${FACTORY_IN:-none}"
         from: repository
 - upload:
     check: check-step-1
