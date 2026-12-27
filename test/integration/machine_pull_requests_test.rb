@@ -198,16 +198,16 @@ class MachinePullRequestsTest < ClientTest
   end
 
   test "a write gh does not finish in time may have happened: no answer, not a refusal, and it is not tried again; a look that does not finish is a refusal" do
-    slow = Role::Worker.new(pull_requests: Role::PullRequests.new(timeout: 0.5))
+    slow = Role::Worker.new(pull_requests: Role::PullRequests.new(timeout: 5))
     gh("pr view", out: JSON.generate(pr))
     gh("pr merge", sleep: 20)
     error = assert_raises(Role::Worker::NoAnswer) { slow.execute("merge_pr", merging) }
-    assert_equal "gh pr merge did not end in 0.5 seconds: it may have happened", error.message
+    assert_equal "gh pr merge did not end in 5 seconds: it may have happened", error.message
     assert_equal 1, ran.count { |run| run["argv"][1] == "merge" }
 
     gh("pr view", sleep: 20)
     error = assert_raises(Role::Worker::Refused) { slow.execute("merge_pr", merging) }
-    assert_equal "gh pr view did not end in 0.5 seconds", error.message
+    assert_equal "gh pr view did not end in 5 seconds", error.message
   end
 
   test "a machine without gh refuses, saying so" do

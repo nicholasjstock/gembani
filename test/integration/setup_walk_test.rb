@@ -53,7 +53,7 @@ class SetupWalkTest < ClientTest
   end
 
   # Runs setup on a pseudo-terminal. `script` is a list of [text to wait for, what to send
-  # (a block is called first)]; returns the whole output and the exit status.
+  # (a block is called first; nil sends nothing, only waits)]; returns the whole output and the exit status.
   def walk(script, *arguments)
     asks_role = !arguments.delete("--ask-role").nil?
     arguments << "--both" unless asks_role || arguments.intersect?(%w[--sessions --jobs --both])
@@ -63,6 +63,8 @@ class SetupWalkTest < ClientTest
       script.each do |wait, send, &before|
         begin; Timeout.timeout(15) { out << reader.readpartial(4096).delete("\r") until out.index(wait, from) }; rescue Timeout::Error; flunk "waited for #{wait.inspect}, got:\n#{out}"; end
         from = out.index(wait, from) + wait.size
+        next if send.nil?
+
         send.call if send.respond_to?(:call)
         writer.write(send.is_a?(String) ? send : "\n") unless send.respond_to?(:call) && send.call.nil?
       end

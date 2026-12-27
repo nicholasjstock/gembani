@@ -2019,7 +2019,12 @@ module Gembani
           at, = Open3.capture2("git", "-C", target, "rev-parse", "HEAD")
           raise Problem, "#{@origin} gave #{at.strip} for #{commit}" unless at.strip == commit
 
-          run!("sh", File.join(target, "script", "install_plugin_runtime"), chdir: target, env: clean_env)
+          if (shared = shared_runtime(target))
+            say.call("Its runtime is the one already installed for gembani (#{shared}): nothing to download.")
+            link_runtime(shared, target)
+          else
+            run!("sh", File.join(target, "script", "install_plugin_runtime"), chdir: target, env: clean_env)
+          end
           raise Problem, "its runtime has no #{ruby}" unless File.executable?(ruby)
         rescue Problem
           FileUtils.rm_rf(target)
@@ -2029,6 +2034,43 @@ module Gembani
       end
       say.call("Paneyard #{short} is installed.")
       true
+    end
+
+    # Where the runtimes install.sh downloaded are kept, one directory per release key (GEMBANI_RUNTIME_HOME).
+    def runtimes
+      File.expand_path(Gembani.env("RUNTIME_HOME") || File.join(File.dirname(home), "runtime"))
+    end
+
+    # The key of a runtime release: the SHA-256 of the four files Paneyard's script/install_plugin_runtime
+    # hashes, as that script does (a test holds the two to the same answer).
+    def runtime_key(directory)
+      Digest::SHA256.hexdigest(%w[.ruby-version Gemfile Gemfile.lock script/build_plugin_runtime].map { |file| File.binread(File.join(directory, file)) }.join)
+    end
+
+    # The whole runtime install.sh keeps for the release `checkout` (a Paneyard checkout) needs, or nil.
+    def shared_runtime(checkout)
+      shared = File.join(runtimes, runtime_key(checkout))
+      shared if File.file?(File.join(shared, ".gembani-runtime")) && File.executable?(File.join(shared, ".paneyard", "runtime", "bin", "ruby"))
+    rescue SystemCallError
+      nil
+    end
+
+    # Puts a copy of the shared runtime in the checkout, where it stays as it would from a download: hard links
+    # where the disk allows (no second 400 MB), else copies. What Paneyard's script would have left there.
+    def link_runtime(shared, target)
+      parts = [ ".paneyard", ".bundle", File.join("vendor", "bundle") ]
+      parts.each do |part|
+        from = File.join(shared, part)
+        next unless File.exist?(from)
+
+        to = File.join(target, part)
+        FileUtils.mkdir_p(File.dirname(to))
+        next if system("cp", "-al", from, to, out: File::NULL, err: File::NULL)
+
+        FileUtils.rm_rf(to)
+        run!("cp", "-R", from, to)
+      end
+      File.write(File.join(target, ".paneyard", "runtime-key"), "#{File.basename(shared)}\n")
     end
 
     # The port it keeps: chosen once (GEMBANI_PANEYARD_PORT, else a free one) and kept,
@@ -6690,12 +6732,14 @@ module Gembani
     Line = Struct.new(:key, :label, :ok, :said, :fix, :optional)
 
     RUBY_FLOOR = "3.0"
-    GH_INSTALL = "`sudo apt install gh`, `brew install gh`, or https://cli.github.com".freeze
+    # What to do about a Ruby that is too old: never to install one by hand, but to run the install line, which brings its own.
+    RUNTIME_FIX = "run the install line again (`curl -fsSL <factory>/client/install.sh | sh`): it downloads the Ruby runtime #{PROGRAM} runs on " \
+                  "(or, to use a Ruby of your own, GEMBANI_RUBY=/path/to/ruby, 3.0 or newer, in front of it)".freeze
     CLAUDE_INSTALL = "`curl -fsSL https://claude.ai/install.sh | bash` (https://docs.claude.com/en/docs/claude-code/setup)".freeze
     # The real commands setup runs, attached to the person's terminal, on a yes: each check's own fix.
     RUN = { gh_login: %w[gh auth login], git_github: %w[gh auth setup-git], claude_login: %w[claude auth login] }.freeze
     # Where to read how to install what setup never installs itself.
-    PAGES = { ruby: "https://www.ruby-lang.org/en/documentation/installation/", git: "https://git-scm.com/downloads", curl: "https://curl.se/download.html",
+    PAGES = { git: "https://git-scm.com/downloads", curl: "https://curl.se/download.html",
               tar: "https://www.gnu.org/software/tar/", gh: "https://cli.github.com", claude: "https://docs.claude.com/en/docs/claude-code/setup" }.freeze
     GH_FIX_GIT = "`gh auth setup-git` (so that git itself uses gh's sign-in), or add an SSH key to your GitHub account".freeze
 
@@ -6728,6 +6772,7 @@ module Gembani
     # line), otherwise the page to read. Setup only says it; it never installs.
     def self.install_words(key)
       return "`curl -fsSL https://claude.ai/install.sh | bash` (#{PAGES[:claude]})" if key == :claude
+      return RUNTIME_FIX if key == :ruby
 
       package = key.to_s
       if mac? then "`brew install #{package}`"
@@ -6737,7 +6782,7 @@ module Gembani
     end
 
     # The command setup offers to run to install `key` (what install_words says), or nil where none is known
-    # (no Homebrew on a Mac, a system that is neither Debian nor Ubuntu, Ruby: it is the one running now).
+    # (no Homebrew on a Mac, a system that is neither Debian nor Ubuntu, Ruby: the install line brings its own).
     # CLAUDE_VERSION in the environment pins Claude Code's installer to that version.
     def self.install_command(key)
       return nil if key == :ruby
@@ -6750,6 +6795,16 @@ module Gembani
       if mac? then on_path?("brew") ? "brew install #{package}" : nil
       elsif debian? then "sudo apt install #{package}"
       end
+    end
+
+    # The command Claude Code runs for the MCP server: through the launcher when gembani was installed by
+    # install.sh (GEMBANI_LAUNCHER), so a later `gembani update` onto another runtime is followed without
+    # registering again; otherwise the running Ruby and the installed program.
+    def self.mcp_command(program)
+      launcher = ENV["GEMBANI_LAUNCHER"].to_s
+      return [ File.expand_path(launcher), "mcp" ] unless launcher.empty?
+
+      [ RbConfig.ruby, program, "mcp" ]
     end
 
     def self.run_words(key) = "`#{RUN.fetch(key).join(' ')}`"
@@ -6830,9 +6885,9 @@ module Gembani
 
     def check_ruby
       if Gem::Version.new(RUBY_VERSION) >= Gem::Version.new(RUBY_FLOOR)
-        ok(:ruby, "Ruby", "#{RUBY_VERSION} (#{RUBY_FLOOR} or newer is needed)")
+        ok(:ruby, "Ruby", "#{RUBY_VERSION} is the runtime #{PROGRAM} runs on (#{RbConfig.ruby})")
       else
-        bad(:ruby, "Ruby", "#{RUBY_VERSION} is too old (#{RUBY_FLOOR} or newer is needed)", self.class.install("ruby"))
+        bad(:ruby, "Ruby", "#{PROGRAM} is running on Ruby #{RUBY_VERSION} (#{RbConfig.ruby}), and needs #{RUBY_FLOOR} or newer", RUNTIME_FIX)
       end
     end
 
@@ -6850,7 +6905,7 @@ module Gembani
 
     def check_gh
       found = self.class.on_path?("gh") && version("gh")
-      found ? ok(:gh, "gh", found) : bad(:gh, "gh", "not installed (GitHub's command line)", GH_INSTALL)
+      found ? ok(:gh, "gh", found) : bad(:gh, "gh", "not installed (GitHub's command line)", self.class.install_words(:gh))
     end
 
     # The login gh says it is signed in as, read from `gh auth status` (no token is read).
@@ -6866,7 +6921,7 @@ module Gembani
     end
 
     def check_gh_login
-      return bad(:gh_login, "gh signed in", "cannot be told: gh is not installed", "install gh first (#{Needs::GH_INSTALL}), then #{Needs.run_words(:gh_login)}") unless self.class.on_path?("gh")
+      return bad(:gh_login, "gh signed in", "cannot be told: gh is not installed", "install gh first (#{Needs.install_words(:gh)}), then #{Needs.run_words(:gh_login)}") unless self.class.on_path?("gh")
 
       login = gh_login
       login ? ok(:gh_login, "gh signed in", "as #{login}") : bad(:gh_login, "gh signed in", "gh is not signed in to GitHub", Needs.run_words(:gh_login))
@@ -7157,7 +7212,7 @@ module Gembani
     end
 
     def fresh_needs
-      Needs.new(@settings, claude_file: claude_file, program_command: [ RbConfig.ruby, installed_program, "mcp" ], role: @role || "both")
+      Needs.new(@settings, claude_file: claude_file, program_command: Needs.mcp_command(installed_program), role: @role || "both")
     end
 
     # The command needs its program, and git's sign-in needs git as well.
@@ -7260,7 +7315,7 @@ module Gembani
     def say_install(key, line)
       @out.puts "#{line.label}: #{line.said}.", "  Install it: #{Needs.install_words(key)}"
       loop do
-        suffix = key == :ruby ? "then run `#{PROGRAM} setup` again with it (this Ruby is the one running now)" : "Run that in another terminal or here after quitting, then press Enter to check again"
+        suffix = key == :ruby ? "then run `#{PROGRAM} setup` again (this is the runtime #{PROGRAM} is running on now)" : "Run that in another terminal or here after quitting, then press Enter to check again"
         answer = reply("  #{suffix} (s to skip, q to quit): ")
         case answer
         when nil, "q"
@@ -7400,14 +7455,14 @@ module Gembani
     def github_advice(names, said = nil)
       lines = [ "GitHub: this machine's git cannot read #{names.size == 1 ? 'a repository' : "#{names.size} repositories"} of your projects, so #{names.join(', ')} #{names.size == 1 ? 'is' : 'are'} not cloned." ]
       lines << "  For example, #{said}." if said
-      lines << (on_path?("gh") ? "  Sign git in with gh (GitHub's command line):" : "  gh (GitHub's command line) is not installed: #{Needs::GH_INSTALL}. Then:")
+      lines << (on_path?("gh") ? "  Sign git in with gh (GitHub's command line):" : "  gh (GitHub's command line) is not installed: #{Needs.install_words(:gh)}. Then:")
       lines << "    gh auth login" << "    gh auth setup-git    (so that git itself uses that sign-in)"
       lines << "  Or use an SSH key added to your GitHub account (`ssh -T git@github.com` once, to accept GitHub's host key)."
       lines << "  Then: #{PROGRAM} sync"
     end
 
     def github_commands
-      "#{"install gh (#{Needs::GH_INSTALL}), " unless on_path?('gh')}`gh auth login` and `gh auth setup-git` (or add an SSH key)"
+      "#{"install gh (#{Needs.install_words(:gh)}), " unless on_path?('gh')}`gh auth login` and `gh auth setup-git` (or add an SSH key)"
     end
 
     # The device sign-in: a code the person approves on the server, signed in with GitHub.
@@ -7491,8 +7546,28 @@ module Gembani
         @out.puts "Installed #{PROGRAM} #{newer} as #{target}#{" (it was #{had})" if had}. #{running} is its old name and is left as it is: " \
           "use `#{PROGRAM}` from now on, and run `#{PROGRAM} setup` to connect Claude Code to it as #{PROGRAM}."
       end
+      runtime_follows(target)
       skill_follows(target)
       paneyard_follows(target, newer, replaced: true)
+    end
+
+    # gembani, its Paneyard pin and the runtime it runs on move together. Run through install.sh's launcher
+    # (GEMBANI_LAUNCHER), when the new program pins another Paneyard its runtime may be another release: the
+    # server's install script (idempotent: it reuses a runtime already here, downloads only a new one, and
+    # writes the launcher to point at it) is run again, so the launcher is never left on a runtime that is gone
+    # (runtimes are not removed). A launcher for a GEMBANI_RUBY of the person's own stays as it is.
+    def runtime_follows(target)
+      launcher = ENV["GEMBANI_LAUNCHER"].to_s
+      return if launcher.empty? || !File.file?(launcher) || File.read(launcher).include?("# custom-ruby")
+      return if File.read(target)[/^\s*PANEYARD_COMMIT = "(\h+)"/, 1] == PANEYARD_COMMIT
+
+      script = server.file("/client/install.sh")
+      return unless script.include?("gembani-runtime") # a server whose installer does not know the runtime
+
+      @out.puts "Its Paneyard is another release: getting the Ruby runtime that matches."
+      said, status = Open3.capture2e({ "GEMBANI_BIN" => File.dirname(launcher), "GEMBANI_URL" => @settings.url }, "sh", "-c", script)
+      @out.puts said.strip unless said.strip.empty?
+      raise Problem, "The Ruby runtime for #{PROGRAM} could not be installed: #{PROGRAM} stays on the one it has. Run the install line again." unless status.success?
     end
 
     # The skill moves with the program: the program now at `target` refreshes it, so a
@@ -7749,7 +7824,7 @@ module Gembani
     # never made) is only named. Sessions already open keep the old entry until they end:
     # the old name still runs this program, and the moved files are linked.
     def connect_claude
-      command = [ RbConfig.ruby, installed_program, "mcp" ]
+      command = Needs.mcp_command(installed_program)
       old = old_claude_entries
       gone = old.select { |entry| entry["scope"] == "user" && !entry["runs"] }
       gone.each { |entry| @out.puts "Claude Code's \"#{entry['name']}\" MCP server runs #{entry['program']}, which no longer exists: it is replaced by \"#{PROGRAM}\"." }
