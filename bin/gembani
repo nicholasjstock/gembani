@@ -6328,6 +6328,7 @@ module Gembani
         unless @moving # once it will move, it takes nothing new: what is queued waits for the new version
           asked = @server.claim(looked: (@repositories && @repositories.looked) || {}, disk: disk)
           take_commands(asked.fetch("commands"))
+          flush if started_check?(asked.fetch("commands"))
           report_budget(asked["budget_drivers"])
           sync_repositories(asked["repositories"])
           sweep_trials
@@ -6450,6 +6451,13 @@ module Gembani
           say("#{payload['repository']}: #{payload['problem'] || payload['refs'].map { |branch, sha| "#{branch} #{sha[0, 12]}" }.join(', ')}")
         end
         @state.save
+      end
+
+      # A claim of run_checks alone: what they said goes up before the uploads of the checks they started,
+      # which can end within this turn whatever the load (wire/cases/run_check). A claim that also stops a
+      # check or does other work keeps the order its cases say (wire/cases/stop_check, wire/cases/sequence).
+      def started_check?(commands)
+        commands.any? && commands.all? { |command| command["op"] == "run_check" }
       end
 
       def take_commands(commands)
