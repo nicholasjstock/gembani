@@ -1,6 +1,6 @@
-# The recording of a whole first start, as a new person does it: the install line, then `gembani setup`, on a machine
-# with neither gh nor Claude Code. Setup says what is missing and prints the command; the tape types that command, and
-# runs setup again. Everything else is setup asking and the person answering.
+# The recording of a whole first start, as a new person does it: the install line, then one `gembani setup`, on a
+# machine with neither gh nor Claude Code. Setup offers to install what is missing and to sign in; the tape only
+# answers (Enter or y) as a person would, to setup's own closing summary, and then uses Claude with Factory once.
 # script/record-setup fills in the @...@ words and runs it, and drops the marked parts it does not want.
 Output out.mp4
 Output out.gif
@@ -15,7 +15,7 @@ Set TypingSpeed 60ms
 
 # Off camera: a shell on the fresh machine, kept in a log so the script can read the code.
 Hide
-Type "exec docker exec -it -e TERM=xterm-256color @MACHINE@ script -qfc 'bash --norc' /tmp/session.log"
+Type "exec docker exec -it -e TERM=xterm-256color -e GEMBANI_CLAUDE_VERSION=@CLAUDE_VERSION@ @MACHINE@ script -qfc 'bash --norc' /tmp/session.log"
 Enter
 Sleep 2s
 Type "PS1='$ '; clear"
@@ -30,38 +30,20 @@ Enter
 Wait+Screen@90s /Next: gembani setup/
 Sleep 2s
 
-# Setup: the whole list first, then the first thing missing is gh. It says the command and waits; a single terminal
-# cannot run it beside setup, so the person quits, installs it, and runs setup again.
+# Setup first asks what this computer will do: Enter takes the default, Both (this fresh machine runs jobs too).
+# Then the whole list, then the first thing missing is gh: setup offers to install it, and the person says yes.
+# Jobs would be offered as a service (`gembani work --install`) once all is ready; the container has no systemd,
+# so setup says so plainly and asks nothing, and the video has nothing to answer.
 Type "gembani setup @FACTORY@@NOCLAUDE@"
 Sleep 500ms
 Enter
-Wait+Screen@60s /q to quit/
-Sleep 8s
-Type "q"
-Sleep 500ms
+Wait+Screen@60s /What will this computer do/
+Sleep 5s
 Enter
-Wait+Screen@30s /Stopped/
+Wait+Screen@60s /Install it now \(`sudo apt install gh`\)/
 Sleep 3s
-Type "sudo apt install gh"
-Sleep 500ms
 Enter
-Wait+Screen@120s /Do you want to continue/
-Sleep 2s
-Type "y"
-Sleep 500ms
-Enter
-Wait+Line@5m /^\$\s*$/
-Sleep 2s
-
-# Again: gh is passed over, and setup offers to sign it in.
-Hide
-Type "clear"
-Enter
-Show
-Type "gembani setup @FACTORY@@NOCLAUDE@"
-Sleep 500ms
-Enter
-Wait+Screen@60s /Do this now \(`gh auth login`\)/
+Wait+Screen@5m /Do this now \(`gh auth login`\)/
 Sleep 3s
 Enter
 Wait+Screen@60s /What account do you want to log into/
@@ -86,31 +68,14 @@ Wait+Screen@@WAIT@ /Logged in as|failed|expired/
 Show
 Sleep 3s
 
-# claude: Claude Code is the next thing missing (WITH_CLAUDE=0 leaves this out). The same: the command, quit, run it, again.
-Wait+Screen@60s /q to quit/
-Sleep 5s
-Type "q"
-Sleep 500ms
-Enter
-Wait+Screen@30s /Stopped/
+# claude: Claude Code is the next thing missing (WITH_CLAUDE=0 leaves this out): setup offers its install line too.
+Wait+Screen@60s /Install it now \(`curl -fsSL/
 Sleep 3s
-Type "curl -fsSL https://claude.ai/install.sh | bash -s @CLAUDE_VERSION@"
-Sleep 500ms
 Enter
-# The download is not shown; the command is.
+# The download is not shown; the question and the answer are.
 Hide
-Wait+Line@10m /^\$\s*$/
-Type "claude-shim"
-Enter
-Sleep 1s
-Type "clear"
-Enter
-Sleep 1s
+Wait+Screen@10m /Do this now \(`claude auth login`\)/
 Show
-Type "gembani setup @FACTORY@@NOCLAUDE@"
-Sleep 500ms
-Enter
-Wait+Screen@60s /Do this now \(`claude auth login`\)/
 Sleep 3s
 Enter
 # The page's code is typed into the script's terminal, passed in by it and never shown here.
@@ -126,27 +91,18 @@ Sleep 3s
 Wait+Screen@60s /It expires in/
 Sleep 5s
 Hide
-Wait+Screen@@WAIT@ /use Factory from Claude now|Setup is not finished/
+Wait+Screen@@WAIT@ /Two machines, or one|Setup is not finished/
 Show
 Sleep 6s
 
-Type "gembani status"
-Sleep 500ms
-Enter
-Wait+Screen@60s /This machine can:/
+# Setup's own summary of what is ready.
+Wait+Screen@60s /Everything this machine needs is ready|things? to fix/
 Sleep 8s
 
 # claude: one short real use of Claude with Factory on this machine.
 Type "claude -p 'Using the gembani MCP, name the Factory projects you can see, one short line.' --allowedTools 'mcp__gembani'"
 Sleep 500ms
 Enter
-Wait+Line@3m /^\$\s*$/
+Wait+Screen@3m /(?m)^\$ *$/
 Sleep 8s
 # end claude
-
-# Once more at the end: all ready.
-Type "gembani check"
-Sleep 500ms
-Enter
-Wait+Screen@60s /Everything this machine needs is ready|things? to fix/
-Sleep 8s

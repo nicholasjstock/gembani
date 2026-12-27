@@ -60,7 +60,9 @@ module Gembani
                                    what is not installed it says the command and waits for you. Then it signs
                                    in to Factory (as login), fetches the projects' source, connects Claude Code
                                    and installs the #{PROGRAM} skill. Run it again to go on. --no-ask (or no
-                                   terminal) asks nothing; --no-browser, --no-claude
+                                   terminal) asks nothing; --no-browser, --no-claude. It first asks what this
+                                   computer will do (--sessions, --jobs or --both choose without asking; the
+                                   answer is remembered) and goes through only what that needs
       #{PROGRAM} login [server-url]   sign this machine in: it shows a code, you approve it on the server
                                    signed in with GitHub, and this machine keeps its own token
                                    (--name NAME, --no-browser)
@@ -116,15 +118,17 @@ module Gembani
       #{PROGRAM} version              print the version
 
     Two machines
-      One computer you talk to Claude from, one that runs the jobs (or one computer doing both):
-      - Sessions machine: `#{PROGRAM} setup <server-url>` and nothing more. Claude reaches Factory through
-        `#{PROGRAM} mcp`. No `#{PROGRAM} work`, no Paneyard there.
-      - Jobs machine: the same install line and `#{PROGRAM} setup <server-url>`, then `#{PROGRAM} work --install`
-        (a service; `#{PROGRAM} work` by hand), with its own Paneyard.
-      - Both on one computer: `#{PROGRAM} work --install` there.
-      Factory sends a run to the asking machine if it runs jobs, else your default machine that runs
-      jobs, else your first active one; with none, a run is refused. Setup and `#{PROGRAM} status` say
-      what this machine is and what to do; nothing registers a machine or makes it the default.
+      One computer you talk to Claude from, one that runs the jobs (or one computer doing both).
+      `#{PROGRAM} setup` asks first what this computer will do, and checks only what that needs:
+      - Sessions (`--sessions`): Claude reaches Factory through `#{PROGRAM} mcp`. No `#{PROGRAM} work`, no
+        Paneyard there.
+      - Jobs (`--jobs`): a worker; Factory's runs execute here, with its own Paneyard, under
+        `#{PROGRAM} work`. Setup offers `#{PROGRAM} work --install` (a service) once everything is ready.
+      - Both (`--both`, the default): one computer doing everything; a second machine is optional.
+      The other machine: the same install line, then `#{PROGRAM} setup <server-url> --jobs` or `--sessions`.
+      `#{PROGRAM} status` shows the role chosen. Factory sends a run to the asking machine if it runs jobs,
+      else your default machine that runs jobs, else your first active one; with none, a run is refused.
+      Nothing registers a machine or makes it the default.
 
     #{OLD_NAMES.join(' and ')} are its old names: they still run it, for one version.
   TEXT
@@ -6698,6 +6702,22 @@ module Gembani
       end
     end
 
+    # The command setup offers to run to install `key` (what install_words says), or nil where none is known
+    # (no Homebrew on a Mac, a system that is neither Debian nor Ubuntu, Ruby: it is the one running now).
+    # CLAUDE_VERSION in the environment pins Claude Code's installer to that version.
+    def self.install_command(key)
+      return nil if key == :ruby
+
+      if key == :claude
+        version = Gembani.env("CLAUDE_VERSION").to_s
+        return "curl -fsSL https://claude.ai/install.sh | bash#{" -s #{version}" if version.match?(/\A[0-9][0-9.]*\z/)}"
+      end
+      package = key.to_s
+      if mac? then on_path?("brew") ? "brew install #{package}" : nil
+      elsif debian? then "sudo apt install #{package}"
+      end
+    end
+
     def self.run_words(key) = "`#{RUN.fetch(key).join(' ')}`"
 
     # The claude command that connects gembani to Claude Code (what setup runs).
@@ -6705,11 +6725,26 @@ module Gembani
       "claude mcp add --scope user #{PROGRAM} -- #{command.join(' ')}"
     end
 
-    def initialize(settings, claude_file:, program_command:)
+    ROLES = %w[sessions jobs both].freeze
+
+    # The checks a role needs, by the groups above (jobs also needs gh itself, to sign it in).
+    def self.keys_for(role)
+      case role.to_s
+      when "sessions" then GROUPS.first.last
+      when "jobs" then GROUPS.last.last | %i[gh]
+      else GROUPS.flat_map(&:last).uniq
+      end
+    end
+
+    # `role`: sessions, jobs or both. A check outside it is still looked at (`lines`), but is no problem here.
+    def initialize(settings, claude_file:, program_command:, role: "both")
       @settings = settings
       @claude_file = claude_file
       @program_command = program_command
+      @role = role.to_s
     end
+
+    def needed?(key) = Needs.keys_for(@role).include?(key)
 
     def lines
       @lines ||= %i[ruby git curl tar gh gh_login git_github claude claude_login claude_mcp codex factory].map { |key| send("check_#{key}") }
@@ -6719,17 +6754,20 @@ module Gembani
     def recheck(key) = send("check_#{key}")
 
     def problems
-      lines.reject { |line| line.ok || line.optional }
+      lines.reject { |line| line.ok || line.optional || !needed?(line.key) }
     end
 
     # The report, as lines of text: by what each need is for, then one line to end on.
     def report
       by_key = lines.to_h { |line| [ line.key, line ] }
       out = []
-      GROUPS.each do |title, keys|
+      GROUPS.each_with_index do |(title, keys), at|
+        next if @role == "sessions" && at.positive? || @role == "jobs" && at.zero?
+
         out << "Needed #{title}:"
         keys.each { |key| out.concat(render(by_key[key])) }
       end
+      out << "Not needed for this role (#{@role}): #{by_key.values.reject { |line| needed?(line.key) }.map(&:label).join(', ')}." unless @role == "both"
       out << summary
     end
 
@@ -6963,6 +7001,7 @@ module Gembani
     # Signs this machine in, as the person approves it, unless it already is. A token
     # given in GEMBANI_TOKEN or FACTORY_TOKEN (the operator's `machine:register`) is saved instead.
     def setup
+      @role = choose_role
       needs_report("What this machine needs, before anything is changed:")
       walk_needs if asking?
       url = positional || (@settings.connected? && !@settings.url.empty? ? @settings.url : nil) || ask("Where is Factory? (e.g. https://factory.example.com)", @settings.url)
@@ -6977,15 +7016,68 @@ module Gembani
       end
       unreadable = github_access
       projects = report(true, unreadable: unreadable)
-      connect_claude unless @arguments.include?("--no-claude")
-      install_skill(claude: !@arguments.include?("--no-claude"))
+      claude = !@arguments.include?("--no-claude") && @role != "jobs"
+      connect_claude if claude
+      install_skill(claude: claude)
       missing = projects.select { |project| project["problem"] && !File.directory?(File.join(project["path"], ".git")) }
       needs_report("What this machine needs, now:")
+      offer_work_service if missing.empty?
       two_machines(url, missing.empty?)
       return if missing.empty?
 
       fix = missing.any? { |project| project["unreadable"] } ? "#{github_commands}, then `#{PROGRAM} sync`" : "see PROBLEM above, then `#{PROGRAM} sync`"
       @out.puts "Setup is not finished: #{missing.size} of #{projects.size} projects were not cloned (#{missing.map { |project| project['project'] }.join(', ')}). To get them: #{fix}."
+    end
+
+    ROLE_FILE = "role".freeze
+    ROLE_WORDS = { "sessions" => "talk to Claude here (sessions)", "jobs" => "run the jobs (a worker)", "both" => "both: sessions and jobs" }.freeze
+
+    def role_file = File.join(File.dirname(@settings.file), ROLE_FILE)
+
+    # The role remembered from last time (in gembani's own config, beside machine.env), or nil.
+    def remembered_role
+      said = File.file?(role_file) ? File.read(role_file).strip : nil
+      Needs::ROLES.include?(said) ? said : nil
+    rescue SystemCallError
+      nil
+    end
+
+    def remember_role(role)
+      FileUtils.mkdir_p(File.dirname(role_file))
+      File.write(role_file, "#{role}\n")
+    end
+
+    # What this computer will do: a flag, else asked (with the remembered answer as the default),
+    # else, with nobody to ask, the remembered answer, else both (said). Remembered once chosen.
+    def choose_role
+      flags = Needs::ROLES.select { |name| @arguments.include?("--#{name}") }
+      raise Problem, "Choose one of --sessions, --jobs and --both." if flags.size > 1
+
+      role = flags.first
+      if role.nil? && asking?
+        @out.puts "", "Two kinds of machine use Factory: one you talk to Claude from (sessions), one that runs the jobs (a worker),",
+                  "and one computer can be both. Setup checks and walks through only what the one you choose needs."
+        default = remembered_role || "both"
+        @out.puts "What will this computer do?",
+                  "  1. Talk to Claude here (sessions: you use Factory from Claude Code on this computer, through `#{PROGRAM} mcp`; no jobs run here)",
+                  "  2. Run the jobs (a worker: Factory's runs execute here, with its own Paneyard, under `#{PROGRAM} work`)",
+                  "  3. Both (one computer doing everything)"
+        loop do
+          answer = reply("Choose 1, 2 or 3 [#{Needs::ROLES.index(default) + 1}]: ")
+          role = default if answer.nil? || answer.empty?
+          role ||= { "1" => "sessions", "2" => "jobs", "3" => "both" }[answer] || Needs::ROLES.find { |name| name == answer }
+          break if role
+        end
+      elsif role.nil?
+        role = remembered_role
+        @out.puts(role ? "This computer's role, as remembered from last time: #{role} (`#{PROGRAM} setup --sessions`, `--jobs` or `--both` changes it)." :
+                         "No terminal to ask on and no --sessions, --jobs or --both: doing both (`#{PROGRAM} setup --sessions` or `--jobs` for one only).")
+        role ||= "both"
+        return role
+      end
+      remember_role(role)
+      @out.puts "This computer will #{ROLE_WORDS.fetch(role)}. (Remembered; run `#{PROGRAM} setup` again with another answer to change it.)"
+      role
     end
 
     # Setup asks (and waits) only with a person at a terminal, and not with --no-ask.
@@ -6996,14 +7088,20 @@ module Gembani
     # The order a person has to do things in. Each is looked at again as it comes, so a
     # run after quitting passes over what is ready.
     WALK = %i[ruby git curl tar gh gh_login git_github claude claude_login].freeze
+    WALK_LABELS = { ruby: "Ruby", git: "git", curl: "curl", tar: "tar", gh: "gh", gh_login: "gh signed in", git_github: "git signs in to GitHub",
+                    claude: "Claude Code", claude_login: "Claude Code signed in" }.freeze
 
     # Setup's walk through what `check` checks. A sign-in is run for the person, attached to
-    # their terminal, on a yes (gembani never sees a code or token); an install is only said,
-    # with the command, and waited for. What is skipped is left for the end report.
+    # their terminal, on a yes (gembani never sees a code or token); so is an install where a command is
+    # known, and otherwise it is said and waited for. What is skipped is left for the end report.
     def walk_needs
       @skipped = []
       @out.puts "", "Going through it in order (answer n or s to skip a step; run `#{PROGRAM} setup` again to go on)."
       WALK.each do |key|
+        unless Needs.keys_for(@role).include?(key)
+          @out.puts "-- #{WALK_LABELS.fetch(key)}: not needed for this role (#{@role})"
+          next
+        end
         if @arguments.include?("--no-claude") && %i[claude claude_login].include?(key)
           @out.puts "-- #{key == :claude ? 'Claude Code' : 'Claude Code signed in'}: left out (--no-claude)"
           next
@@ -7025,7 +7123,7 @@ module Gembani
     end
 
     def fresh_needs
-      Needs.new(@settings, claude_file: claude_file, program_command: [ RbConfig.ruby, installed_program, "mcp" ])
+      Needs.new(@settings, claude_file: claude_file, program_command: [ RbConfig.ruby, installed_program, "mcp" ], role: @role || "both")
     end
 
     # The command needs its program, and git's sign-in needs git as well.
@@ -7075,7 +7173,57 @@ module Gembani
       end
     end
 
+    # What is missing: where a command is known, offered and run on a yes; otherwise the command is said
+    # and waited for. Nothing is run without the yes.
     def wait_for_install(key, line)
+      command = Needs.install_command(key)
+      return offer_install(key, line, command) if command
+
+      say_install(key, line)
+    end
+
+    def offer_install(key, line, command)
+      @out.puts "#{line.label}: #{line.said}."
+      stopped = "Stopped. Install what is missing, then run `#{PROGRAM} setup` again: whatever is ready is passed over."
+      loop do
+        answer = reply("  Install it now (`#{command}`)? [Y/n] ")
+        raise Problem, stopped if answer.nil? || answer.start_with?("q")
+        return false if answer.start_with?("n") || answer.start_with?("s")
+        next unless answer.empty? || answer.start_with?("y")
+
+        discard_typeahead
+        ran = begin
+          system("/bin/sh", "-c", command)
+        rescue SystemCallError => error
+          @out.puts "  #{command} could not be run: #{error.message}"
+          nil
+        end
+        failure = ran ? nil : (ran.nil? ? "it did not run" : "exit #{$?.exitstatus}")
+        found_claude if key == :claude
+        again = fresh_needs.recheck(key)
+        if again.ok
+          @out.puts "ok #{again.label}: #{again.said}"
+          return true
+        end
+        @out.puts failure ? "  The install did not finish well (#{failure})." : "  The install finished, but #{again.said}."
+        case reply("  Try again, skip or quit? [T/s/q] ")
+        when nil, "q" then raise Problem, stopped
+        when "s", "n" then return false
+        end
+      end
+    end
+
+    # Claude Code's installer puts `claude` in ~/.local/bin, which this process's PATH may not have yet:
+    # add it here (so the rest of this run finds it) and say once how to put it on PATH.
+    def found_claude
+      directory = File.join(Dir.home, ".local", "bin")
+      return if on_path?("claude") || !File.executable?(File.join(directory, "claude"))
+
+      ENV["PATH"] = [ directory, ENV["PATH"] ].compact.join(File::PATH_SEPARATOR)
+      @out.puts "  Claude Code is in #{directory}, which is not on your PATH yet. For new terminals: `echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/.profile` (or your shell's own file)."
+    end
+
+    def say_install(key, line)
       @out.puts "#{line.label}: #{line.said}.", "  Install it: #{Needs.install_words(key)}"
       loop do
         suffix = key == :ruby ? "then run `#{PROGRAM} setup` again with it (this Ruby is the one running now)" : "Run that in another terminal or here after quitting, then press Enter to check again"
@@ -7108,18 +7256,65 @@ module Gembani
       false
     end
 
-    # Setup's last words: what this machine can do now and what to do on each machine of a
-    # two-machine setup. Nothing here registers or changes anything.
+    # Whether systemd's user manager answers here (a container often has none).
+    def systemd_here?
+      return true if service.platform == :launchd
+
+      _, status = Open3.capture2e("systemctl", "--user", "show-environment")
+      status.success?
+    rescue SystemCallError
+      false
+    end
+
+    # For jobs and both, once everything is ready: offer `work --install`, run on a yes only.
+    def offer_work_service
+      return if @role == "sessions" || fresh_needs.problems.any?
+
+      if runs_jobs?
+        return @out.puts("`#{PROGRAM} work` already runs on this machine: nothing to start.")
+      end
+      unless systemd_here?
+        return @out.puts("Jobs cannot be started as a service here: systemd is not running on this computer. Run `#{PROGRAM} work` in a terminal to run jobs.")
+      end
+      return unless asking?
+
+      answer = reply("Start running jobs here now, as a service (`#{PROGRAM} work --install`)? [Y/n] ")
+      return @out.puts("Not started. Later: `#{PROGRAM} work --install`.") unless answer && (answer.empty? || answer.start_with?("y"))
+
+      missing = needed_for_work
+      return @out.puts("Jobs cannot run here yet: #{missing.join('; ')}.") unless missing.empty?
+
+      prepare_paneyard if paneyard_mode == "bundled"
+      install_service
+      @out.puts "Installed: #{service.path}. To stop it: `#{PROGRAM} work --uninstall`."
+    rescue Problem => error
+      @out.puts "The service was not installed: #{error.message}"
+    end
+
+    # Setup's last words, for the chosen role: what this machine does now, and what the other
+    # machine is for and how to set it up. Nothing here registers or changes anything.
     def two_machines(url, cloned)
-      needs = Needs.new(@settings, claude_file: claude_file, program_command: [ RbConfig.ruby, installed_program, "mcp" ])
-      ready = needs.problems.none? { |line| Needs::GROUPS.first.last.include?(line.key) }
-      jobs = runs_jobs? ? " It also runs jobs (`#{PROGRAM} work`)." : ""
-      @out.puts "This machine can use Factory from Claude now.#{jobs}" if cloned
-      @out.puts "Still to fix before Claude can use Factory from this machine: see above.#{jobs}" unless ready
+      role = @role || "both"
+      problems = fresh_needs.problems
+      ready = problems.empty?
+      claude_ready = problems.none? { |line| Needs::GROUPS.first.last.include?(line.key) }
+      install = "install #{PROGRAM} there (`curl -fsSL #{url}/client/install.sh | sh`) and run `#{PROGRAM} setup #{url}"
+      jobs = runs_jobs? && role != "sessions" ? " It also runs jobs (`#{PROGRAM} work`)." : ""
+      @out.puts "This machine can use Factory from Claude now.#{jobs}" if cloned && role != "jobs"
+      @out.puts "Still to fix before this machine can do its part: see above." unless ready || (!claude_ready && role != "jobs")
+      @out.puts "Still to fix before Claude can use Factory from this machine: see above." unless claude_ready || role == "jobs"
       @out.puts "Two machines, or one:"
-      @out.puts "  - This machine (your Claude sessions, reaching Factory through `#{PROGRAM} mcp`): #{ready ? 'nothing more is needed' : 'fix what is listed above, then nothing more is needed'}."
-      @out.puts "  - The machine that runs the jobs: install #{PROGRAM} there (`curl -fsSL #{url}/client/install.sh | sh`), `#{PROGRAM} setup #{url}`, then `#{PROGRAM} work --install` (it keeps running, with its own Paneyard)."
-      @out.puts "  - One machine doing both: `#{PROGRAM} work --install` here."
+      case role
+      when "sessions"
+        @out.puts "  - This machine talks to Claude: it uses Factory through `#{PROGRAM} mcp`#{' now' if cloned && claude_ready}; no jobs run here."
+        @out.puts "  - The other machine runs the jobs (Factory's runs execute there, with its own Paneyard): #{install} --jobs`."
+      when "jobs"
+        @out.puts "  - This machine runs the jobs#{runs_jobs? ? ' (`' + PROGRAM + ' work` runs here)' : ": `#{PROGRAM} work --install` starts them"}; Claude sessions are not used from it."
+        @out.puts "  - The other machine is the one you talk to Claude from (sessions): #{install} --sessions`."
+      else
+        @out.puts "  - This machine does everything: Claude reaches Factory through `#{PROGRAM} mcp`#{runs_jobs? ? ", and `#{PROGRAM} work` runs the jobs here" : ", and `#{PROGRAM} work --install` runs the jobs here"}."
+        @out.puts "  - A second machine is optional: #{install} --jobs` (a worker) or `--sessions` (to talk to Claude from)."
+      end
       @out.puts "  Details: `#{PROGRAM} help`, \"Two machines\"."
     end
 
@@ -7133,6 +7328,7 @@ module Gembani
       else "none yet: not signed in, and `#{PROGRAM} work` is not running here (`#{PROGRAM} setup <server-url>`)"
       end
       lines = [ "Role of this machine: #{role}." ]
+      lines << "  Chosen in setup: #{ROLE_WORDS.fetch(remembered_role)}." if remembered_role
       lines << "  Your runs go to a machine of yours that runs jobs (`#{PROGRAM} work`): Factory chooses it, and this machine cannot see which. " \
                "If you have none, a run is refused: install #{PROGRAM} on a computer that will run jobs, `#{PROGRAM} setup #{@settings.url}`, then `#{PROGRAM} work --install` there (or here, to do both)." if sessions && !jobs
       lines
@@ -7146,7 +7342,7 @@ module Gembani
 
     # Says every need and how to fix each; returns how many are to fix.
     def needs_report(title = nil)
-      needs = Needs.new(@settings, claude_file: claude_file, program_command: [ RbConfig.ruby, installed_program, "mcp" ])
+      needs = fresh_needs
       @out.puts title if title
       needs.report.each { |line| @out.puts line }
       needs.problems.size
