@@ -1,5 +1,7 @@
 #!/usr/bin/env ruby
-# Claude CLI sign-in on a machine with no browser (the recording's step 3). `claude auth login` prints a URL and
+# Claude CLI sign-in on a machine with no browser. `gembani setup` runs `claude auth login`; on the recording
+# machine claude-shim makes that call come here (CLAUDE_REAL is the real claude, the arguments are the same).
+# `claude auth login` prints a URL and
 # asks "Paste code here if prompted >". This runs it in its own terminal, writes the URL to /tmp/claude-login.url
 # for script/record-setup, and when script/record-setup puts the code the page gave into /tmp/claude-login.code
 # it types it in and shows none of Claude's output after that: the code is on neither the screen nor the log.
@@ -14,7 +16,7 @@ seen = +""
 sent = false
 status = nil
 
-PTY.spawn("claude", "auth", "login") do |reader, writer, pid|
+PTY.spawn(ENV.fetch("CLAUDE_REAL", "claude"), *ARGV) do |reader, writer, pid|
   reader.winsize = [ 50, 4000 ] # wide, so Claude does not break the URL
   loop do
     if !sent && File.exist?(CODE)

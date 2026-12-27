@@ -165,11 +165,23 @@ host's processes or services. See `sandbox/worker/README.md`.
 script/record-setup            # --factory URL, --out DIR (default ./recording), --dry-run
 ```
 
-This writes `recording/gembani-setup.mp4` and `.gif`: a new person's first minutes on a fresh machine, signed in
-for real, in this order: install gembani; `gh auth login --web` and `gh auth setup-git` (GitHub); Claude's own
-sign-in (`claude auth login`); `gembani setup --no-browser`, which now clones the private projects;
-`gembani status`; and one short `claude -p` asking what Factory projects Claude sees through the gembani MCP. It
-needs only Docker (on a Mac, `brew install colima docker && colima start`); vhs runs in its own image.
+This writes `recording/gembani-setup.mp4` and `.gif`: a new person's first minutes, on a fresh machine with Ruby, git,
+curl and tar but neither `gh` nor Claude Code. The video is two commands and what they ask for, in this order:
+
+1. The install line (`curl -fsSL <factory>/client/install.sh | sh`), then `gembani setup <factory>`.
+2. Setup says `gh` is missing and prints its command. One terminal cannot run it beside setup, so the video quits
+   (`q`), types `sudo apt install gh` (the machine's apt is pinned to one day of Ubuntu, so the same `gh` each time),
+   and runs `gembani setup` again.
+3. Setup offers `gh auth login` on a yes; the video answers gh's prompts. **You approve GitHub's code.**
+4. Setup says Claude Code is missing; the video quits, types its install line pinned to `CLAUDE_VERSION` (set in
+   `sandbox/Dockerfile`; the download is hidden, the command is not), and runs setup again.
+5. Setup offers `claude auth login`. **You approve Claude's page and paste its code into the script's terminal.**
+6. Setup signs in to Factory. **You approve its code.** Then it clones and connects Claude Code.
+7. `gembani status`, one short `claude -p` asking what Factory projects Claude sees through the gembani MCP, and
+   `gembani check` saying everything is ready.
+
+It needs only Docker (on a Mac, `brew install colima docker && colima start`); vhs runs in its own image. The sign-ins
+run inside setup, so the machine must be served a gembani that has the walk (`setup` asking, 2.21 or newer).
 
 Three approvals wait for you, each up to 10 minutes, each left out of the video (it is hidden while you wait). The
 script prints **WAITING FOR YOUR APPROVAL** with what to do:
@@ -177,16 +189,18 @@ script prints **WAITING FOR YOUR APPROVAL** with what to do:
 - **GitHub**: open https://github.com/login/device and enter the code shown. Leaves a GitHub CLI token on the machine.
 - **Claude**: open the address shown, sign in, and paste the code the page gives into the script's terminal. It is
   not echoed, and reaches the machine without going on camera or into any log. Leaves a Claude login on the machine.
+  Run from a session with no terminal, the script says so and prints the one command that delivers the code
+  (`docker exec -i <machine> sh -c 'umask 077; cat > /tmp/claude-login.code'`), and goes on waiting.
 - **Factory**: open the address shown and approve the code. Leaves a registered machine (`fresh-machine`).
 
-`WITH_CLAUDE=0` records without Claude (no CLI, no second approval, no final `claude -p`). The script exits
-non-zero unless the machine ended signed in to Factory and GitHub (`gh auth status`) and Claude. Whatever happens it
-then runs `gembani logout`, `gh auth logout` and `claude auth logout` on the machine and removes it. GitHub's and
-Claude's tokens are only removed from that throwaway machine: to have them gone at once, revoke GitHub under
-Settings > Applications > Authorized OAuth Apps > GitHub CLI, and Claude in its account settings.
+`WITH_CLAUDE=0` records without Claude at all (setup runs with `--no-claude`: no install, no sign-in, no final
+`claude -p`). The script exits non-zero unless the machine ended signed in to Factory and GitHub (`gh auth status`)
+and Claude. Whatever happens it then runs `gembani logout`, `gh auth logout` and `claude auth logout` on the machine and
+removes it. GitHub's and Claude's tokens are only removed from that throwaway machine: to have them gone at once,
+revoke GitHub under Settings > Applications > Authorized OAuth Apps > GitHub CLI, and Claude in its account settings.
 
 The video shows your project names and, in `status`, the load, memory and disk of the computer Docker runs on:
-watch it before you publish it. `--dry-run` stops once GitHub's code is shown, with nothing to approve.
+watch it before you publish it. `--dry-run` stops at the first code, GitHub's (after `gh` is installed on camera), with nothing to approve.
 
 ## Update
 

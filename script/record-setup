@@ -7,9 +7,12 @@ usage() {
 usage: script/record-setup [--factory URL] [--out DIR] [--dry-run]
   --factory URL  the Factory server (default https://factory.gembani.com)
   --out DIR      where the video goes (default ./recording)
-  --dry-run      stop once the first code (GitHub's) is shown: nothing to approve
-Three sign-ins wait for you: GitHub and Factory (approve a code in your browser) and Claude (paste back the code
-its page gives). WITH_CLAUDE=0 records without Claude (the machine has no Claude CLI).
+  --dry-run      stop at the first code, nothing to approve: it is GitHub's, shown once the video has installed
+                 gh (setup says gh is missing, the video types its install command and runs setup again)
+The video is the install line, then gembani setup on a machine with no gh and no Claude Code; from there setup asks
+and the video answers. Three sign-ins inside setup wait for you: GitHub and Factory (approve a code in your browser)
+and Claude (paste back the code its page gives). WITH_CLAUDE=0 records without Claude at all (no install of it, no
+sign-in, setup runs with --no-claude).
 USAGE
 }
 
@@ -77,11 +80,19 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 echo "Building the fresh machine and the recorder..."
-docker build -q --build-arg "WITH_CLAUDE=$claude" -t "$image" "$sandbox" >/dev/null
+docker build -q -t "$image" "$sandbox" >/dev/null
 docker build -q -t "$recorder_image" - < "$sandbox/recorder.Dockerfile" >/dev/null
 
 # The script gives up on each approval after 10 minutes; the tape waits a minute longer, so the script speaks first.
-sed -e "s|@FACTORY@|$url|g" -e "s|@MACHINE@|$machine|g" -e "s|@WAIT@|11m|g" "$sandbox/setup.tape" > "$tmp/setup.tape"
+# Claude Code is installed on camera at the version the Dockerfile pins (CLAUDE_VERSION overrides it).
+claude_version=${CLAUDE_VERSION:-$(sed -n 's/^ARG CLAUDE_VERSION=//p' "$sandbox/Dockerfile")}
+case $claude_version in
+  ''|*[!0-9.]*) echo "not a Claude Code version: $claude_version" >&2; exit 2 ;;
+esac
+noclaude=
+[ "$claude" != 0 ] || noclaude=" --no-claude"
+sed -e "s|@FACTORY@|$url|g" -e "s|@MACHINE@|$machine|g" -e "s|@WAIT@|11m|g" -e "s|@CLAUDE_VERSION@|$claude_version|g" \
+  -e "s|@NOCLAUDE@|$noclaude|g" "$sandbox/setup.tape" > "$tmp/setup.tape"
 if [ "$claude" = 0 ]; then
   sed '/^# claude:/,/^# end claude/d' "$tmp/setup.tape" > "$tmp/plain.tape"
   mv "$tmp/plain.tape" "$tmp/setup.tape"
@@ -156,12 +167,17 @@ while kill -0 "$runner" 2>/dev/null; do
       if [ -n "$claude_url" ]; then
         mark=$now
         printf '\n>>> WAITING FOR YOUR APPROVAL: Claude (up to 10 minutes)\n>>> Open %s\n>>> sign in, then paste the code the page gives you here and press Enter (it is not shown as you type):\n' "$claude_url"
-        tty_state=$(stty -g </dev/tty 2>/dev/null || true)
-        [ -z "$tty_state" ] || stty -echo </dev/tty 2>/dev/null || true
-        # Straight into the machine's login: never in a file here, an argument, the session log or the video.
-        ( IFS= read -r pasted </dev/tty &&
-          printf '%s\n' "$pasted" | docker exec -i "$machine" sh -c 'umask 077; cat > /tmp/claude-login.code' ) &
-        reader=$!
+        if (: </dev/tty) 2>/dev/null; then
+          tty_state=$(stty -g </dev/tty 2>/dev/null || true)
+          [ -z "$tty_state" ] || stty -echo </dev/tty 2>/dev/null || true
+          # Straight into the machine's login: never in a file here, an argument, the session log or the video.
+          ( IFS= read -r pasted </dev/tty &&
+            printf '%s\n' "$pasted" | docker exec -i "$machine" sh -c 'umask 077; cat > /tmp/claude-login.code' ) &
+          reader=$!
+        else
+          # Run from a session: there is no terminal to paste into, so say the one command that delivers the code.
+          printf '>>> There is no terminal here to paste the code into. Give the code to the machine with this command, typed\n>>> where you can enter it (the code goes in on its input, not in the command):\n>>>   docker exec -i %s sh -c '"'"'umask 077; cat > /tmp/claude-login.code'"'"'\n>>> Still waiting for it (up to 10 minutes).\n' "$machine" >&2
+        fi
       fi
     elif [ -n "$claude_url" ] && [ -z "$claude_done" ]; then
       case $said in

@@ -6986,6 +6986,10 @@ module Gembani
       @skipped = []
       @out.puts "", "Going through it in order (answer n or s to skip a step; run `#{PROGRAM} setup` again to go on)."
       WALK.each do |key|
+        if @arguments.include?("--no-claude") && %i[claude claude_login].include?(key)
+          @out.puts "-- #{key == :claude ? 'Claude Code' : 'Claude Code signed in'}: left out (--no-claude)"
+          next
+        end
         line = fresh_needs.recheck(key)
         if line.ok
           @out.puts "ok #{line.label}: #{line.said}"
@@ -7011,7 +7015,18 @@ module Gembani
       on_path?(Needs::RUN[key].first) && (key != :git_github || on_path?("git"))
     end
 
+    # Whatever sits unread on the terminal now (a terminal's late reply to a query some program
+    # sent, or keys pressed early) is not an answer: drop it before asking and before handing the
+    # terminal to gh or claude, so it cannot arrive at their prompts as typing.
+    def discard_typeahead
+      require "io/console"
+      $stdin.iflush if $stdin.tty?
+    rescue SystemCallError, IOError, NotImplementedError
+      nil
+    end
+
     def reply(prompt)
+      discard_typeahead
       @out.print prompt
       @out.flush
       $stdin.gets&.strip&.downcase
@@ -7025,6 +7040,7 @@ module Gembani
         return false if answer.nil? || answer.start_with?("n")
         next unless answer.empty? || answer.start_with?("y")
 
+        discard_typeahead
         ran = begin
           system(*command)
         rescue SystemCallError => error

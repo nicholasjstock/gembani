@@ -101,6 +101,15 @@ class SetupWalkTest < ClientTest
     assert_match(/What this machine needs, now:.*3 things to fix/m, said)
   end
 
+  test "--no-claude leaves Claude Code out of the walk: no install is asked, no sign-in" do
+    tools(except: [ "claude" ])
+    said, status = walk([ [ "Do this now (`gh auth login`)? [Y/n]", "y\n" ], [ "Do this now (`gh auth setup-git`)? [Y/n]", "\n" ] ], "--no-claude")
+    assert status.success?, said
+    assert_includes said, "left out (--no-claude)"
+    refute_includes said, "q to quit"
+    assert_equal %w[gh-login-ran gh-setup-git-ran], ran
+  end
+
   test "an install is said with its command for this system and waited for, then found on Enter" do
     tools(except: [ "gh" ])
     said, status = walk([ [ "Run that in another terminal", -> { stub("gh", gh_body) } ], [ "Do this now (`gh auth login`)? [Y/n]", "n\n" ],
@@ -113,7 +122,7 @@ class SetupWalkTest < ClientTest
 
   test "an install that is not there yet is checked again, and q quits with what to do next" do
     tools(except: [ "tar" ])
-    said, status = walk([ [ "(s to skip, q to quit):", "\n" ], [ "Not there yet: not installed", "q\n" ] ])
+    said, status = walk([ [ "(s to skip, q to quit):", "\n" ], [ "(s to skip, q to quit):", "q\n" ] ])
     assert_not status.success?
     assert_includes said, "Install it: `sudo apt install tar`"
     assert_includes said, "Not there yet"

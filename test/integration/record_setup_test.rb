@@ -11,17 +11,52 @@ class RecordSetupTest < Minitest::Test
     TAPE.scan(/^Type "(.*)"$/).flatten
   end
 
+  def test_steps_are_in_order
+    wanted = [ "curl -fsSL @FACTORY@/client/install.sh | sh", "gembani setup @FACTORY@", "q", "sudo apt install gh", "gembani setup @FACTORY@", "q",
+               "curl -fsSL https://claude.ai/install.sh | bash -s @CLAUDE_VERSION@", "gembani setup @FACTORY@", "gembani status", "claude -p", "gembani check" ]
+    at = []
+    wanted.each { |step| at << (typed.each_index.find { |i| i > (at.last || -1) && (typed[i] == step || (step != "q" && typed[i].start_with?(step))) } or flunk("the tape never types #{step}")) }
+    refute_match(/gh auth|claude-login|--no-browser/, typed.join("\n")) # the sign-ins are setup's, not typed
+  end
+
+  def test_the_machine_starts_without_gh_and_claude_and_the_tape_installs_them_as_setup_says
+    install = DOCKERFILE[/install -y.*?procps/m]
+    %w[ruby git curl tar].each { |tool| assert_match(/\b#{tool}\b/, install) }
+    refute_match(/\bgh=|\bgh\b/, install)
+    refute_includes DOCKERFILE, "claude.ai/install.sh"
+    assert_includes DOCKERFILE, "Candidate: $GH_VERSION"
+    assert_match(/ARG GH_VERSION=\d+\.\d+\.\d+-\S+/, DOCKERFILE)
+    assert_match(/ARG CLAUDE_VERSION=\d+\.\d+\.\d+/, DOCKERFILE)
+    assert_includes SCRIPT, "claude_version=${CLAUDE_VERSION:-"
+    assert_includes SCRIPT, "@NOCLAUDE@|$noclaude"
+    assert_equal 2, TAPE.scan(/^Type "q"$/).size # setup's own "q to quit", then the install, then setup again
+    assert_includes TAPE, "q to quit"
+    assert_includes DOCKERFILE, "claude-shim"
+  end
+
+  def test_the_claude_install_is_typed_and_only_its_wait_is_hidden
+    lines = TAPE.lines.map(&:strip).reject { |l| l.empty? || l.start_with?("#") }
+    at = lines.index { |l| l.start_with?('Type "curl -fsSL https://claude.ai/install.sh') }
+    assert_equal [ "Enter", "Hide" ], lines[at + 2, 2]
+    assert_match(%r{\AWait\+Line@10m }, lines[at + 4])
+    assert_equal "Show", lines[lines[at..].index("Show") + at]
+  end
+
+  def test_gh_prompts_are_answered_in_the_order_gh_asks
+    asks = [ "What account do you want to log into", "preferred protocol", "Authenticate Git with your GitHub credentials", "How would you like to authenticate", "one-time code" ]
+    asks.each_cons(2) { |a, b| assert_match(%r{Wait\+Screen@60s /#{a}/\nSleep 1s\nEnter\nWait\+Screen@60s /#{b}/}, TAPE) }
+  end
+
+  def test_without_a_terminal_it_says_the_command_that_delivers_the_code
+    assert_includes SCRIPT, "if (: </dev/tty) 2>/dev/null"
+    assert_includes SCRIPT, "umask 077; cat > /tmp/claude-login.code"
+    assert_match(/docker exec -i %s sh -c/, SCRIPT) # the machine's name filled in
+    assert_includes SCRIPT, "no terminal here"
+  end
+
   def test_scripts_parse
     assert system("sh", "-n", File.join(ROOT, "script/record-setup"))
     assert system(RbConfig.ruby, "-c", File.join(ROOT, "sandbox/claude-login"), out: File::NULL)
-  end
-
-  def test_steps_are_in_order
-    wanted = [ "curl -fsSL @FACTORY@/client/install.sh | sh", "gembani check", "gh auth login --web", "gh auth setup-git", "claude-login",
-               "gembani setup @FACTORY@ --no-browser", "gembani status", "claude -p" ]
-    at = wanted.map { |step| typed.index { |line| line.start_with?(step) } or flunk("the tape never types #{step}") }
-    assert_equal at.sort, at
-    assert_includes typed[at[2]], "--git-protocol https"
   end
 
   def test_every_wait_is_hidden
@@ -37,17 +72,18 @@ class RecordSetupTest < Minitest::Test
 
   def test_dry_run_ends_at_the_first_code
     dry = TAPE.sub(/^# approval:.*\z/m, "")
-    assert_includes dry, "gh auth login"
+    assert_includes dry, "Do this now"
     assert_includes dry, "one-time code"
-    refute_match(/claude-login|^Type "gembani (?!check)|@WAIT@/, dry.gsub(/^#.*$/, ""))
+    refute_match(/claude-shim|^Type "gembani (?!setup)|@WAIT@/, dry.gsub(/^#.*$/, ""))
     assert_includes SCRIPT, %q(sed '/^# approval:/,$d')
   end
 
   def test_claude_can_be_left_out
     assert_includes SCRIPT, "claude=${WITH_CLAUDE:-1}"
     assert_includes SCRIPT, "/^# claude:/,/^# end claude/d"
-    plain = TAPE.gsub(/^# claude:.*?^# end claude\n/m, "")
-    refute_match(/claude/, plain.gsub(/^#.*$/, "").gsub(/from Claude/, ""))
+    assert_includes TAPE, "@NOCLAUDE@"
+    plain = TAPE.gsub(/^# claude:.*?^# end claude\n/m, "").gsub("@NOCLAUDE@", "")
+    refute_match(/claude|Claude/, plain.gsub(/^#.*$/, "").gsub(/from Claude/, ""))
   end
 
   def test_cleanup_signs_out_of_all_three
@@ -73,32 +109,6 @@ class RecordSetupTest < Minitest::Test
     refute_match(/(puts|print|write)\b.*\#\{code/, LOGIN.gsub('writer.write("#{code}\\r")', ""))
   end
 
-  def test_gh_is_pinned_and_claude_still_is
-    assert_match(/\bgh=\d+\.\d+\.\d+-\S+/, DOCKERFILE)
-    assert_match(/ARG CLAUDE_VERSION=\d+\.\d+\.\d+/, DOCKERFILE)
-  end
-
-  def test_the_tape_types_no_flag_the_pinned_gh_lacks
-    refute_includes TAPE, "--skip-ssh-key" # gh 2.45 has none; with --git-protocol https it asks nothing about SSH keys
-    login = typed.find { |line| line.start_with?("gh auth login") }
-    assert_equal %w[--web --hostname --git-protocol], login.scan(/--[a-z-]+/)
-    assert_empty typed.grep(/^gh auth (status|setup-git)/).flat_map { |line| line.scan(/--[a-z-]+/) }
-  end
-
-  def test_the_check_is_shown_on_the_bare_machine_and_again_at_the_end
-    checks = typed.each_index.select { |i| typed[i] == "gembani check" }
-    assert_equal 2, checks.size
-    assert_operator checks.first, :<, typed.index { |l| l.start_with?("gh auth login") }
-    assert_operator checks.last, :>, typed.index { |l| l.start_with?("gembani status") }
-    assert_includes TAPE, "Everything this machine needs is ready"
-    # the first one is before the dry run's cut, so a dry run shows it too
-    assert_includes TAPE.sub(/^# approval:.*\z/m, ""), 'Type "gembani check"'
-  end
-
-  def test_gh_asks_to_authenticate_git_and_the_tape_answers
-    assert_match(%r{Wait\+Screen@60s /Authenticate Git with your GitHub credentials/\nSleep 1s\nEnter\nWait\+Screen@60s /one-time code/}, TAPE)
-  end
-
   def test_the_last_wait_is_a_line_not_the_screen_end
     refute_includes TAPE, '/\$ $/'
     assert_includes TAPE, 'Wait+Line@3m /^\$\s*$/'
@@ -106,11 +116,6 @@ class RecordSetupTest < Minitest::Test
 
   def test_the_session_is_read_without_colour_codes
     assert_includes SCRIPT[/^session\(\) \{.*?^\}/m], %q(sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g')
-  end
-
-  def test_the_machine_has_what_the_check_needs
-    %w[ruby git curl tar gh].each { |tool| assert_match(/\b#{tool}\b/, DOCKERFILE[/apt-get[^\n]*install.*?\n\s*&&|install -y.*?rm -rf/m].to_s) }
-    assert_includes DOCKERFILE, "claude.ai/install.sh"
   end
 
   def test_the_session_log_colour_does_not_hide_the_code

@@ -1,0 +1,10 @@
+#!/bin/sh
+# Run (off camera) right after Claude Code is installed on the recording machine: `claude auth login` then goes
+# through claude-login, which hands the code the script passes in to Claude's own prompt; every other
+# `claude ...` runs the real one unchanged.
+set -eu
+bin=$HOME/.local/bin/claude
+real=$(readlink -f "$bin")
+rm -f "$bin"
+printf '#!/bin/sh\nif [ "$1 $2" = "auth login" ]; then CLAUDE_REAL=%s exec claude-login "$@"; fi\nexec %s "$@"\n' "$real" "$real" > "$bin"
+chmod 755 "$bin"
