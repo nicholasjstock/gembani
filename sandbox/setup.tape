@@ -35,7 +35,7 @@ Sleep 2s
 Type "gembani setup @FACTORY@@NOCLAUDE@"
 Sleep 500ms
 Enter
-Wait+Screen@60s /q to quit/
+Wait+Screen@60s /check again/
 Sleep 8s
 Type "q"
 Sleep 500ms
@@ -45,12 +45,7 @@ Sleep 3s
 Type "sudo apt install gh"
 Sleep 500ms
 Enter
-Wait+Screen@120s /Do you want to continue/
-Sleep 2s
-Type "y"
-Sleep 500ms
-Enter
-Wait+Line@5m /^\$\s*$/
+Wait+Screen@5m /(?m)^\$ *$/
 Sleep 2s
 
 # Again: gh is passed over, and setup offers to sign it in.
@@ -87,7 +82,7 @@ Show
 Sleep 3s
 
 # claude: Claude Code is the next thing missing (WITH_CLAUDE=0 leaves this out). The same: the command, quit, run it, again.
-Wait+Screen@60s /q to quit/
+Wait+Screen@60s /check again/
 Sleep 5s
 Type "q"
 Sleep 500ms
@@ -99,7 +94,7 @@ Sleep 500ms
 Enter
 # The download is not shown; the command is.
 Hide
-Wait+Line@10m /^\$\s*$/
+Wait+Screen@10m /(?m)^\$ *$/
 Type "claude-shim"
 Enter
 Sleep 1s
@@ -140,7 +135,7 @@ Sleep 8s
 Type "claude -p 'Using the gembani MCP, name the Factory projects you can see, one short line.' --allowedTools 'mcp__gembani'"
 Sleep 500ms
 Enter
-Wait+Line@3m /^\$\s*$/
+Wait+Screen@3m /(?m)^\$ *$/
 Sleep 8s
 # end claude
 

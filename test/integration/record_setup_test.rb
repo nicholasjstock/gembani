@@ -30,7 +30,7 @@ class RecordSetupTest < Minitest::Test
     assert_includes SCRIPT, "claude_version=${CLAUDE_VERSION:-"
     assert_includes SCRIPT, "@NOCLAUDE@|$noclaude"
     assert_equal 2, TAPE.scan(/^Type "q"$/).size # setup's own "q to quit", then the install, then setup again
-    assert_includes TAPE, "q to quit"
+    assert_includes TAPE, "check again"
     assert_includes DOCKERFILE, "claude-shim"
   end
 
@@ -38,7 +38,7 @@ class RecordSetupTest < Minitest::Test
     lines = TAPE.lines.map(&:strip).reject { |l| l.empty? || l.start_with?("#") }
     at = lines.index { |l| l.start_with?('Type "curl -fsSL https://claude.ai/install.sh') }
     assert_equal [ "Enter", "Hide" ], lines[at + 2, 2]
-    assert_match(%r{\AWait\+Line@10m }, lines[at + 4])
+    assert_match(%r{\AWait\+Screen@10m }, lines[at + 4])
     assert_equal "Show", lines[lines[at..].index("Show") + at]
   end
 
@@ -111,7 +111,18 @@ class RecordSetupTest < Minitest::Test
 
   def test_the_last_wait_is_a_line_not_the_screen_end
     refute_includes TAPE, '/\$ $/'
-    assert_includes TAPE, 'Wait+Line@3m /^\$\s*$/'
+    assert_includes TAPE, 'Wait+Screen@3m /(?m)^\$ *$/'
+  end
+
+  # Waits that never matched on a real recording: setup's "(s to skip, q to quit)" line wraps at the tape's width,
+  # apt installs gh without asking, and vhs never matches a bare prompt with Wait+Line.
+  def test_no_wait_is_for_text_that_wraps_or_never_appears
+    waits = TAPE.lines.grep(/^Wait/)
+    refute(waits.any? { |w| w.include?("q to quit") })
+    refute(waits.any? { |w| w.include?("Do you want to continue") })
+    refute(waits.any? { |w| w.start_with?("Wait+Line") && w.include?('^\$') })
+    assert_equal 3, waits.count { |w| w.include?(%q((?m)^\$ *$)) }
+    assert_equal 2, waits.count { |w| w.include?("/check again/") }
   end
 
   def test_the_session_is_read_without_colour_codes
