@@ -46,7 +46,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.21"
+  VERSION = "2.22"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -6680,6 +6680,22 @@ module Gembani
       end
     end
 
+    # The command setup offers to run to install `key` (what install_words says), or nil where none is known
+    # (no Homebrew on a Mac, a system that is neither Debian nor Ubuntu, Ruby: it is the one running now).
+    # CLAUDE_VERSION in the environment pins Claude Code's installer to that version.
+    def self.install_command(key)
+      return nil if key == :ruby
+
+      if key == :claude
+        version = Gembani.env("CLAUDE_VERSION").to_s
+        return "curl -fsSL https://claude.ai/install.sh | bash#{" -s #{version}" if version.match?(/\A[0-9][0-9.]*\z/)}"
+      end
+      package = key.to_s
+      if mac? then on_path?("brew") ? "brew install #{package}" : nil
+      elsif debian? then "sudo apt install #{package}"
+      end
+    end
+
     def self.run_words(key) = "`#{RUN.fetch(key).join(' ')}`"
 
     # The claude command that connects gembani to Claude Code (what setup runs).
@@ -6980,8 +6996,8 @@ module Gembani
     WALK = %i[ruby git curl tar gh gh_login git_github claude claude_login].freeze
 
     # Setup's walk through what `check` checks. A sign-in is run for the person, attached to
-    # their terminal, on a yes (gembani never sees a code or token); an install is only said,
-    # with the command, and waited for. What is skipped is left for the end report.
+    # their terminal, on a yes (gembani never sees a code or token); so is an install where a command is
+    # known, and otherwise it is said and waited for. What is skipped is left for the end report.
     def walk_needs
       @skipped = []
       @out.puts "", "Going through it in order (answer n or s to skip a step; run `#{PROGRAM} setup` again to go on)."
@@ -7057,7 +7073,57 @@ module Gembani
       end
     end
 
+    # What is missing: where a command is known, offered and run on a yes; otherwise the command is said
+    # and waited for. Nothing is run without the yes.
     def wait_for_install(key, line)
+      command = Needs.install_command(key)
+      return offer_install(key, line, command) if command
+
+      say_install(key, line)
+    end
+
+    def offer_install(key, line, command)
+      @out.puts "#{line.label}: #{line.said}."
+      stopped = "Stopped. Install what is missing, then run `#{PROGRAM} setup` again: whatever is ready is passed over."
+      loop do
+        answer = reply("  Install it now (`#{command}`)? [Y/n] ")
+        raise Problem, stopped if answer.nil? || answer.start_with?("q")
+        return false if answer.start_with?("n") || answer.start_with?("s")
+        next unless answer.empty? || answer.start_with?("y")
+
+        discard_typeahead
+        ran = begin
+          system("/bin/sh", "-c", command)
+        rescue SystemCallError => error
+          @out.puts "  #{command} could not be run: #{error.message}"
+          nil
+        end
+        failure = ran ? nil : (ran.nil? ? "it did not run" : "exit #{$?.exitstatus}")
+        found_claude if key == :claude
+        again = fresh_needs.recheck(key)
+        if again.ok
+          @out.puts "ok #{again.label}: #{again.said}"
+          return true
+        end
+        @out.puts failure ? "  The install did not finish well (#{failure})." : "  The install finished, but #{again.said}."
+        case reply("  Try again, skip or quit? [T/s/q] ")
+        when nil, "q" then raise Problem, stopped
+        when "s", "n" then return false
+        end
+      end
+    end
+
+    # Claude Code's installer puts `claude` in ~/.local/bin, which this process's PATH may not have yet:
+    # add it here (so the rest of this run finds it) and say once how to put it on PATH.
+    def found_claude
+      directory = File.join(Dir.home, ".local", "bin")
+      return if on_path?("claude") || !File.executable?(File.join(directory, "claude"))
+
+      ENV["PATH"] = [ directory, ENV["PATH"] ].compact.join(File::PATH_SEPARATOR)
+      @out.puts "  Claude Code is in #{directory}, which is not on your PATH yet. For new terminals: `echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> ~/.profile` (or your shell's own file)."
+    end
+
+    def say_install(key, line)
       @out.puts "#{line.label}: #{line.said}.", "  Install it: #{Needs.install_words(key)}"
       loop do
         suffix = key == :ruby ? "then run `#{PROGRAM} setup` again with it (this Ruby is the one running now)" : "Run that in another terminal or here after quitting, then press Enter to check again"

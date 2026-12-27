@@ -110,24 +110,118 @@ class SetupWalkTest < ClientTest
     assert_equal %w[gh-login-ran gh-setup-git-ran], ran
   end
 
-  test "an install is said with its command for this system and waited for, then found on Enter" do
+  # Where no command is known (nixos here), an install is said with the page to read and waited for, then found on Enter.
+  def unknown_system = File.write(File.join(@sandbox, "os-release"), "ID=nixos\n")
+
+  test "where no install command is known, the page is said and waited for, then found on Enter" do
+    unknown_system
     tools(except: [ "gh" ])
     said, status = walk([ [ "Run that in another terminal", -> { stub("gh", gh_body) } ], [ "Do this now (`gh auth login`)? [Y/n]", "n\n" ],
                           [ "Do this now (`gh auth setup-git`)? [Y/n]", "n\n" ], [ "Do this now (`claude auth login`)? [Y/n]", "n\n" ] ])
     assert status.success?, said
-    assert_includes said, "Install it: `sudo apt install gh`"
+    assert_includes said, "Install it: read https://cli.github.com"
     assert_includes said, "Run that in another terminal or here after quitting, then press Enter to check again (s to skip, q to quit): "
     assert_includes said, "ok gh: gh version 2.45.0"
+    assert_not_includes said, "Install it now"
   end
 
   test "an install that is not there yet is checked again, and q quits with what to do next" do
+    unknown_system
     tools(except: [ "tar" ])
     said, status = walk([ [ "(s to skip, q to quit):", "\n" ], [ "(s to skip, q to quit):", "q\n" ] ])
     assert_not status.success?
-    assert_includes said, "Install it: `sudo apt install tar`"
     assert_includes said, "Not there yet"
     assert_includes said, "run `gembani setup` again"
     assert_not_includes said, "Connected to"
+  end
+
+  # What `sudo apt install gh` does here: puts the (stub) gh on PATH.
+  def stub_apt(exit_status: 0)
+    File.write(File.join(@sandbox, "gh.sh"), "#!/bin/sh\n#{gh_body}\n")
+    stub("sudo", "echo \"sudo $*\" >> #{@state}/ran; test #{exit_status} = 0 && /bin/cp #{@sandbox}/gh.sh #{@bin}/gh && /bin/chmod 755 #{@bin}/gh; exit #{exit_status}")
+  end
+
+  NO_SIGN_IN = [ [ "Do this now (`gh auth login`)? [Y/n]", "n\n" ], [ "Do this now (`gh auth setup-git`)? [Y/n]", "n\n" ], [ "Do this now (`claude auth login`)? [Y/n]", "n\n" ] ].freeze
+
+  test "a missing gh is offered with its command, installed on a yes in the foreground, checked again, and the walk goes on" do
+    tools(except: [ "gh" ])
+    stub_apt
+    said, status = walk([ [ "Install it now (`sudo apt install gh`)? [Y/n] ", "y\n" ] ] + NO_SIGN_IN)
+    assert status.success?, said
+    assert_equal [ "sudo apt install gh" ], ran
+    assert_includes said, "ok gh: gh version 2.45.0"
+    assert_operator said.index("ok gh: gh version"), :<, said.index("Do this now (`gh auth login`)")
+    assert_not_includes said, "Install it: "
+  end
+
+  test "Enter is a yes for an install" do
+    tools(except: [ "gh" ])
+    stub_apt
+    said, status = walk([ [ "Install it now (`sudo apt install gh`)? [Y/n] ", "\n" ] ] + NO_SIGN_IN)
+    assert status.success?, said
+    assert_equal [ "sudo apt install gh" ], ran
+  end
+
+  test "a no or s to an install skips it: nothing is run, and the end report says it is missing" do
+    tools(except: [ "gh" ])
+    stub_apt
+    said, status = walk([ [ "Install it now (`sudo apt install gh`)? [Y/n] ", "n\n" ], [ "Do this now (`claude auth login`)? [Y/n]", "n\n" ] ])
+    assert status.success?, said
+    assert_empty ran
+    assert_match(/Skipped for now: gh,/, said)
+    assert_match(/What this machine needs, now:.*gh.*not installed/m, said)
+  end
+
+  test "a failed install says what failed and offers to try again, skip or quit" do
+    tools(except: [ "gh" ])
+    stub_apt(exit_status: 100)
+    said, status = walk([ [ "Install it now (`sudo apt install gh`)? [Y/n] ", "y\n" ], [ "Try again, skip or quit? [T/s/q] ", "t\n" ],
+                          [ "Install it now (`sudo apt install gh`)? [Y/n] ", "y\n" ], [ "Try again, skip or quit? [T/s/q] ", "s\n" ] ] + NO_SIGN_IN.last(1))
+    assert status.success?, said
+    assert_equal [ "sudo apt install gh", "sudo apt install gh" ], ran
+    assert_includes said, "The install did not finish well (exit 100)."
+    assert_match(/Skipped for now: gh,/, said)
+  end
+
+  test "a failed install can be quit" do
+    tools(except: [ "gh" ])
+    stub_apt(exit_status: 1)
+    said, status = walk([ [ "Install it now (`sudo apt install gh`)? [Y/n] ", "y\n" ], [ "Try again, skip or quit? [T/s/q] ", "q\n" ] ])
+    assert_not status.success?
+    assert_includes said, "run `gembani setup` again"
+    assert_not_includes said, "Connected to"
+  end
+
+  test "Claude Code is installed with its own line, found in ~/.local/bin though PATH lacks it, and PATH is explained once" do
+    tools(except: [ "claude" ])
+    File.write(File.join(@sandbox, "claude.sh"), "#!/bin/sh\n#{claude_body}\n")
+    stub("curl", "echo \"curl $*\" >> #{@state}/ran; echo \"/bin/mkdir -p #{@home}/.local/bin; /bin/cp #{@sandbox}/claude.sh #{@home}/.local/bin/claude; /bin/chmod 755 #{@home}/.local/bin/claude\"")
+    stub("bash", "echo \"bash $*\" >> #{@state}/ran; exec /bin/sh")
+    said, status = walk([ [ "Do this now (`gh auth login`)? [Y/n]", "n\n" ], [ "Do this now (`gh auth setup-git`)? [Y/n]", "n\n" ],
+                          [ "Install it now (`curl -fsSL https://claude.ai/install.sh | bash`)? [Y/n] ", "y\n" ], [ "Do this now (`claude auth login`)? [Y/n]", "y\n" ] ])
+    assert status.success?, said
+    assert_equal [ "curl -fsSL https://claude.ai/install.sh", "bash", "claude-login-ran" ], ran
+    assert_includes said, "ok Claude Code: 2.1.358 (Claude Code)"
+    assert_equal 1, said.scan(".local/bin:$PATH").size
+    assert_includes said, "ok Claude Code signed in"
+  end
+
+  test "Claude Code's install is pinned when CLAUDE_VERSION is set" do
+    tools(except: [ "claude" ])
+    define_singleton_method(:environment) { super().merge("GEMBANI_CLAUDE_VERSION" => "2.1.348") }
+    said, = walk([ [ "Do this now (`gh auth login`)? [Y/n]", "n\n" ], [ "Do this now (`gh auth setup-git`)? [Y/n]", "n\n" ],
+                   [ "Install it now (`curl -fsSL https://claude.ai/install.sh | bash -s 2.1.348`)? [Y/n] ", "n\n" ] ])
+    assert_empty ran
+    assert_match(/Skipped for now:.*, Claude Code, Claude Code signed in/, said)
+  end
+
+  test "with no terminal nothing is installed and nothing is asked: the report only" do
+    tools(except: [ "gh" ])
+    stub_apt
+    said, status = Open3.capture2e(environment, RbConfig.ruby, PROGRAM, "setup", "--url", @server.url, "--no-claude", stdin_data: "")
+    assert status.success?, said
+    assert_not_includes said, "Install it now"
+    assert_empty ran
   end
 
   test "on a system where no command is known, the page to read is said" do

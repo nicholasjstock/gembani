@@ -12,11 +12,21 @@ class RecordSetupTest < Minitest::Test
   end
 
   def test_steps_are_in_order
-    wanted = [ "curl -fsSL @FACTORY@/client/install.sh | sh", "gembani setup @FACTORY@", "q", "sudo apt install gh", "gembani setup @FACTORY@", "q",
-               "curl -fsSL https://claude.ai/install.sh | bash -s @CLAUDE_VERSION@", "gembani setup @FACTORY@", "gembani status", "claude -p", "gembani check" ]
+    wanted = [ "curl -fsSL @FACTORY@/client/install.sh | sh", "gembani setup @FACTORY@", "claude -p" ]
     at = []
-    wanted.each { |step| at << (typed.each_index.find { |i| i > (at.last || -1) && (typed[i] == step || (step != "q" && typed[i].start_with?(step))) } or flunk("the tape never types #{step}")) }
-    refute_match(/gh auth|claude-login|--no-browser/, typed.join("\n")) # the sign-ins are setup's, not typed
+    wanted.each { |step| at << (typed.each_index.find { |i| i > (at.last || -1) && typed[i].start_with?(step) } or flunk("the tape never types #{step}")) }
+    assert_equal wanted.size, typed.drop(2).size, typed.inspect # after the two hidden lines that open the shell, nothing else is typed
+    assert_equal 1, typed.count { |t| t.start_with?("gembani setup") }
+    refute(typed.any? { |t| t.match?(/gembani (check|status)|^q$|apt install|claude\.ai\/install|gh auth|claude-login|claude-shim|--no-browser/) })
+  end
+
+  def test_each_question_is_answered_as_setup_asks_it
+    assert_match(%r{Wait\+Screen@60s /Install it now \\\(`sudo apt install gh`\\\)/\nSleep 3s\nEnter\nWait\+Screen@5m /Do this now \\\(`gh auth login`\\\)/\nSleep 3s\nEnter}, TAPE)
+    assert_match(%r{/Install it now \\\(`curl -fsSL/\nSleep 3s\nEnter}, TAPE)
+    assert_includes TAPE, 'Wait+Screen@10m /Do this now \(`claude auth login`\)/'
+    assert_includes TAPE, "GEMBANI_CLAUDE_VERSION=@CLAUDE_VERSION@"
+    assert_includes TAPE.sub(/^# claude: one short.*\z/m, ""), "Everything this machine needs is ready" # setup's own summary
+    assert_includes SCRIPT, "claude-shim"
   end
 
   def test_the_machine_starts_without_gh_and_claude_and_the_tape_installs_them_as_setup_says
@@ -29,17 +39,16 @@ class RecordSetupTest < Minitest::Test
     assert_match(/ARG CLAUDE_VERSION=\d+\.\d+\.\d+/, DOCKERFILE)
     assert_includes SCRIPT, "claude_version=${CLAUDE_VERSION:-"
     assert_includes SCRIPT, "@NOCLAUDE@|$noclaude"
-    assert_equal 2, TAPE.scan(/^Type "q"$/).size # setup's own "q to quit", then the install, then setup again
-    assert_includes TAPE, "check again"
+    assert_equal 0, TAPE.scan(/^Type "q"$/).size # setup installs, the video never quits it
     assert_includes DOCKERFILE, "claude-shim"
   end
 
-  def test_the_claude_install_is_typed_and_only_its_wait_is_hidden
+  def test_the_claude_install_is_answered_and_only_its_wait_is_hidden
     lines = TAPE.lines.map(&:strip).reject { |l| l.empty? || l.start_with?("#") }
-    at = lines.index { |l| l.start_with?('Type "curl -fsSL https://claude.ai/install.sh') }
-    assert_equal [ "Enter", "Hide" ], lines[at + 2, 2]
+    at = lines.index { |l| l.start_with?("Wait+Screen@60s /Install it now \\(`curl") }
+    assert_equal [ "Sleep 3s", "Enter", "Hide" ], lines[at + 1, 3]
     assert_match(%r{\AWait\+Screen@10m }, lines[at + 4])
-    assert_equal "Show", lines[lines[at..].index("Show") + at]
+    assert_equal "Show", lines[at + 5]
   end
 
   def test_gh_prompts_are_answered_in_the_order_gh_asks
@@ -121,8 +130,8 @@ class RecordSetupTest < Minitest::Test
     refute(waits.any? { |w| w.include?("q to quit") })
     refute(waits.any? { |w| w.include?("Do you want to continue") })
     refute(waits.any? { |w| w.start_with?("Wait+Line") && w.include?('^\$') })
-    assert_equal 3, waits.count { |w| w.include?(%q((?m)^\$ *$)) }
-    assert_equal 2, waits.count { |w| w.include?("/check again/") }
+    refute(waits.any? { |w| w.include?("check again") })
+    assert_equal 1, waits.count { |w| w.include?(%q((?m)^\$ *$)) } # the end of `claude -p`
   end
 
   def test_the_session_is_read_without_colour_codes
