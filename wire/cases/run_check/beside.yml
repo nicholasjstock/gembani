@@ -12,7 +12,7 @@ world:
   workspaces:
     lib: { paneyard/job-1: libchange, paneyard/job-2: liblater }
   origin:
-    sim: { main: base, factory.yml: { commands: { tests: 'git -C ../lib rev-parse HEAD > "$FACTORY_OUT/lib_at.txt"; test -f ok.txt && test -f ../lib/lib2.rb && test ! -e ../lib/later.rb' } } }
+    sim: { main: base, factory.yml: { commands: { tests: 'sleep 2; git -C ../lib rev-parse HEAD > "$FACTORY_OUT/lib_at.txt"; test -f ok.txt && test -f ../lib/lib2.rb && test ! -e ../lib/later.rb' } } }
     lib: { main: libbase }
 command:
   op: run_check
@@ -25,7 +25,7 @@ then:
       ok: true
       result:
         started: true
-        run: git -C ../lib rev-parse HEAD > "$FACTORY_OUT/lib_at.txt"; test -f ok.txt
+        run: sleep 2; git -C ../lib rev-parse HEAD > "$FACTORY_OUT/lib_at.txt"; test -f ok.txt
           && test -f ../lib/lib2.rb && test ! -e ../lib/later.rb
         from: repository
 - upload:

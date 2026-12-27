@@ -8,7 +8,7 @@ world:
     later: { parent: change, files: { "later.txt": "no\n" } }
   workspace: { paneyard/job-1: change, paneyard/job-2: later }
   origin:
-    sim: { main: base, factory.yml: { commands: { tests: 'pwd > "$FACTORY_OUT/where.txt"; git rev-parse HEAD > "$FACTORY_OUT/at.txt"; test -f ok.txt && test ! -e later.txt' } } }
+    sim: { main: base, factory.yml: { commands: { tests: 'sleep 2; pwd > "$FACTORY_OUT/where.txt"; git rev-parse HEAD > "$FACTORY_OUT/at.txt"; test -f ok.txt && test ! -e later.txt' } } }
 command:
   op: run_check
   arguments: { key: check-step-1, step_id: 1, repository: sim, base_branch: main, workspace: sim, name: tests, commit: change }
@@ -20,7 +20,7 @@ then:
       ok: true
       result:
         started: true
-        run: pwd > "$FACTORY_OUT/where.txt"; git rev-parse HEAD > "$FACTORY_OUT/at.txt"; test -f ok.txt && test ! -e later.txt
+        run: sleep 2; pwd > "$FACTORY_OUT/where.txt"; git rev-parse HEAD > "$FACTORY_OUT/at.txt"; test -f ok.txt && test ! -e later.txt
         from: repository
 - upload:
     check: check-step-1
