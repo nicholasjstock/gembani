@@ -46,7 +46,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.23"
+  VERSION = "2.24"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -4577,6 +4577,8 @@ module Gembani
         found["repository_sets"] = true
         # A job's agent can ask the operator and wait (request_operator): operator_request events out, answer_operator_request in (OperatorRequests).
         found["operator_requests"] = true
+        # edit_pr: the whole description of a PR of a run's own branch rewritten with this machine's own `gh` login (PullRequests#edit_pr).
+        found["edit_pr"] = true
         found
       end
 
@@ -5590,6 +5592,7 @@ module Gembani
     #   open_pr      { "number", "url", "opened" (false: one was open for that head already), "base", "draft" }
     #   ready_pr     { "number", "url", "ready" => true }
     #   retarget_pr  { "number", "url", "base", "retargeted" (false: it was against that base already) }
+    #   edit_pr      { "number", "url", "edited" => true }
     #   merge_pr     { "number", "url", "merged" => true, "merge_commit", "already" => true when it was merged at that head before }
     class PullRequests
       # Nothing was written.
@@ -5649,6 +5652,29 @@ module Gembani
 
         gh("pr", "edit", pr["number"].to_s, "-R", repository, "--base", base, write: true)
         said(pr).merge("base" => base, "retargeted" => true)
+      end
+
+      # The whole description of a PR of a run's own branch (lab/pr-*), at exactly `head` (the
+      # full commit): refused, with nothing run, when the PR's head is another branch or commit.
+      # Nothing else of the PR (title, base, labels, reviewers) is touched.
+      def edit_pr(arguments)
+        repository = repository(arguments)
+        head, body = arguments.values_at("head", "body")
+        raise Refused, "#{head.inspect} is not a full commit" unless head.is_a?(String) && head.match?(Repositories::COMMIT)
+        raise Refused, "the PR's body is not text" unless body.is_a?(String)
+
+        pr = view(repository, number(arguments))
+        unless pr["headRefName"].is_a?(String) && pr["headRefName"].match?(Repositories::OWN_BRANCH)
+          raise Refused, "##{pr['number']} is from #{pr['headRefName'].inspect}, not a run's own branch (lab/pr-*): its description is not edited"
+        end
+        raise Refused, "the head has moved: ##{pr['number']} is at #{pr['headRefOid']}, not #{head}; nothing was edited" if pr["headRefOid"] != head
+
+        Dir.mktmpdir("edit-pr") do |directory|
+          file = File.join(directory, "body.md")
+          File.write(file, body)
+          gh("pr", "edit", pr["number"].to_s, "-R", repository, "--body-file", file, write: true)
+        end
+        said(pr).merge("edited" => true)
       end
 
       # A merge commit of exactly `head` (the full commit), never a squash or a rebase: refused
@@ -5899,7 +5925,7 @@ module Gembani
     end
 
     class Worker
-      OPS = %w[queue_job cancel_job run_check stop_check push_branch add_to_branch open_pr ready_pr retarget_pr merge_pr answer_operator_request].freeze
+      OPS = %w[queue_job cancel_job run_check stop_check push_branch add_to_branch open_pr ready_pr retarget_pr merge_pr edit_pr answer_operator_request].freeze
 
       # Nothing happened here.
       class Refused < StandardError; end
@@ -6229,7 +6255,7 @@ module Gembani
 
       # A person's PR opened, made ready, retargeted or merged with this machine's own `gh`
       # login (PullRequests), once: handed out again, the answer kept is said again (Agent).
-      %w[open_pr ready_pr retarget_pr merge_pr].each do |op|
+      %w[open_pr ready_pr retarget_pr merge_pr edit_pr].each do |op|
         define_method(op) { |arguments| @pull_requests.public_send(op, arguments) }
       end
 

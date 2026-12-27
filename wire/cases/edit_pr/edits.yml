@@ -1,0 +1,30 @@
+says: the whole description of a PR of a run's own branch is replaced at the head it was asked for, and nothing else of it
+since: "2.24"
+needs: [pull_requests, edit_pr]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    merged: { parent: change, files: { "merge.txt": "m\n" } }
+  origin:
+    sim: { main: base, lab/pr-greet: change, other: change }
+  github: { prs: [ { number: 7, baseRefName: main, headRefName: lab/pr-greet, headRefOid: change, title: Greet people, body: "the others are opened after this one" } ] }
+command:
+  op: edit_pr
+  arguments: { repository: acme/sim, number: 7, head: change, body: "Merges together with, in order (this one is 1 of 2):\n\n- acme/sim#8\n" }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        number: 7
+        url: https://github.com/acme/sim/pull/7
+        edited: true
+leaves:
+  origin: {}
+  github:
+  - number: 7
+    body: "Merges together with, in order (this one is 1 of 2):\n\n- acme/sim#8\n"
+  paneyard: []

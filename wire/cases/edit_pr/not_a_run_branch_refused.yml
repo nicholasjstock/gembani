@@ -1,0 +1,26 @@
+says: the description of a PR that is not from a lab/pr-* branch is not edited
+since: "2.24"
+needs: [pull_requests, edit_pr]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    merged: { parent: change, files: { "merge.txt": "m\n" } }
+  origin:
+    sim: { main: base, lab/pr-greet: change, other: change }
+  github: { prs: [ { number: 7, baseRefName: main, headRefName: other, headRefOid: change, body: old } ] }
+command:
+  op: edit_pr
+  arguments: { repository: acme/sim, number: 7, head: change, body: new }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: '#7 is from "other", not a run''s own branch (lab/pr-*): its description is not edited'
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

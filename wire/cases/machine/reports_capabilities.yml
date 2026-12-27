@@ -35,6 +35,8 @@ then:
         files_commit: true
         repository_sets: true
         operator_requests: true
+        edit_pr: true
+        edit_pr: true
 - event:
     kind: refs
     payload:

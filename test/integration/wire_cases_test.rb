@@ -131,7 +131,10 @@ GH_STAND_IN = <<~'RUBY'
     puts url
   when "pr view" then puts JSON.generate(find.(args[2]).slice(*FIELDS))
   when "pr ready" then find.(args[2])["isDraft"] = false
-  when "pr edit" then find.(args[2])["baseRefName"] = flag.("--base")
+  when "pr edit"
+    pr = find.(args[2])
+    pr["baseRefName"] = flag.("--base") if args.include?("--base")
+    pr["body"] = File.read(flag.("--body-file")) if args.include?("--body-file")
   when "pr merge"
     pr = find.(args[2])
     stop.("Pull request ##{pr['number']} head commit does not match") unless pr["headRefOid"] == flag.("--match-head-commit")
