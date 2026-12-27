@@ -6,7 +6,7 @@ world:
     base: { files: { "README.md": "x\n" } }
   workspace: { paneyard/job-1: base }
   origin:
-    sim: { main: base, factory.yml: { commands: { tests: 'echo ran >> "$FACTORY_OUT/count.txt"' } } }
+    sim: { main: base, factory.yml: { commands: { tests: 'sleep 2; echo ran >> "$FACTORY_OUT/count.txt"' } } }
 commands:
 - op: run_check
   key: check-step-1
@@ -22,7 +22,7 @@ then:
       ok: true
       result:
         started: true
-        run: echo ran >> "$FACTORY_OUT/count.txt"
+        run: sleep 2; echo ran >> "$FACTORY_OUT/count.txt"
         from: repository
 - event:
     kind: command_result
@@ -31,7 +31,7 @@ then:
       ok: true
       result:
         started: true
-        run: echo ran >> "$FACTORY_OUT/count.txt"
+        run: sleep 2; echo ran >> "$FACTORY_OUT/count.txt"
         from: repository
 - upload:
     check: check-step-1
