@@ -1,4 +1,5 @@
 require_relative "../test_helper"
+require "yaml"
 
 # script/record-setup and sandbox/: read, never run. Nothing here signs in, calls GitHub or Claude, or builds an image.
 class RecordSetupTest < Minitest::Test
@@ -48,10 +49,33 @@ class RecordSetupTest < Minitest::Test
   end
 
   def test_without_a_terminal_it_says_the_command_that_delivers_the_code
-    assert_includes SCRIPT, "if (: </dev/tty) 2>/dev/null"
+    assert_includes SCRIPT, "(: </dev/tty) 2>/dev/null"
     assert_includes SCRIPT, "umask 077; cat > /tmp/claude-login.code"
     assert_match(/docker exec -i %s sh -c/, SCRIPT) # the machine's name filled in
     assert_includes SCRIPT, "no terminal here"
+  end
+
+  def test_an_agent_can_force_the_no_terminal_way
+    assert_includes SCRIPT, 'if [ -z "${RECORD_SETUP_NO_TTY:-}" ] && (: </dev/tty) 2>/dev/null; then'
+    assert_includes SCRIPT, "RECORD_SETUP_NO_TTY=1 never reads"
+  end
+
+  def test_the_record_setup_workflow_and_its_agent
+    factory = YAML.safe_load(File.read(File.join(ROOT, "factory.yml")))
+    flow = factory.fetch("workflows").fetch("record-setup")
+    assert_equal [ { "agent" => "record-setup" } ], flow["then"]
+    assert_operator flow["description"].length, :<=, 200
+    text = File.read(File.join(ROOT, "factory/agents/record-setup.md"))
+    front, body = text.match(/\A---\n(.*?)\n---\n(.*)\z/m).captures
+    meta = YAML.safe_load(front)
+    assert_equal %w[description requires starts_from], meta.keys.sort
+    assert_equal "base", meta["starts_from"]
+    assert_operator body.length, :<=, 15_000
+    assert_empty body.scan(/\{\{(\w+)\}\}/).flatten - %w[output base strategy note finding change records experiments]
+    assert_includes body, "docker exec -i <container> sh -c 'umask 077; cat > /tmp/claude-login.code'"
+    assert_includes body, "RECORD_SETUP_NO_TTY=1"
+    assert_includes body, "10 minutes"
+    assert_includes body, "request_operator"
   end
 
   def test_scripts_parse

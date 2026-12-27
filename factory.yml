@@ -11,6 +11,10 @@ workflows:
   default:
     then:
     - test
+  # record-setup makes no change: its agent runs script/record-setup and asks the operator for each sign-in.
+  record-setup:
+    description: "The operator's to start: makes the setup video on a fresh Docker machine; asks the operator for each sign-in through request_operator."
+    then: [ { agent: record-setup } ]
   # DANGEROUS: these two merge on GitHub with nobody's yes. Only for work the operator chose, by name, to let
   # through unattended (a plan left to run overnight, say); every other run goes through a workflow with an ask.
   # dangerous-merge takes finished results (a run's result, and the result of an earlier dangerous-merge run

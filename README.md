@@ -199,6 +199,11 @@ and Claude. Whatever happens it then runs `gembani logout`, `gh auth logout` and
 removes it. GitHub's and Claude's tokens are only removed from that throwaway machine: to have them gone at once,
 revoke GitHub under Settings > Applications > Authorized OAuth Apps > GitHub CLI, and Claude in its account settings.
 
+To have a Paneyard agent record it and ask you for each sign-in through `request_operator`
+(docs/request-operator.md), start the Factory workflow `record-setup` (`start_run` workflow `record-setup`): it needs
+Docker and vhs on that machine, leaves `out.mp4` and `out.gif` in the job's `out/`, and sets `RECORD_SETUP_NO_TTY=1` so
+the Claude code is always delivered by the printed `docker exec` command, never read from a terminal.
+
 The video shows your project names and, in `status`, the load, memory and disk of the computer Docker runs on:
 watch it before you publish it. `--dry-run` stops at the first code, GitHub's (after `gh` is installed on camera), with nothing to approve.
 

@@ -13,6 +13,8 @@ The video is the install line, then gembani setup on a machine with no gh and no
 and the video answers. Three sign-ins inside setup wait for you: GitHub and Factory (approve a code in your browser)
 and Claude (paste back the code its page gives). WITH_CLAUDE=0 records without Claude at all (no install of it, no
 sign-in, setup runs with --no-claude).
+RECORD_SETUP_NO_TTY=1 never reads the Claude code from the terminal (for an agent that may have one): the script prints
+the command that delivers it, and waits.
 USAGE
 }
 
@@ -167,7 +169,7 @@ while kill -0 "$runner" 2>/dev/null; do
       if [ -n "$claude_url" ]; then
         mark=$now
         printf '\n>>> WAITING FOR YOUR APPROVAL: Claude (up to 10 minutes)\n>>> Open %s\n>>> sign in, then paste the code the page gives you here and press Enter (it is not shown as you type):\n' "$claude_url"
-        if (: </dev/tty) 2>/dev/null; then
+        if [ -z "${RECORD_SETUP_NO_TTY:-}" ] && (: </dev/tty) 2>/dev/null; then
           tty_state=$(stty -g </dev/tty 2>/dev/null || true)
           [ -z "$tty_state" ] || stty -echo </dev/tty 2>/dev/null || true
           # Straight into the machine's login: never in a file here, an argument, the session log or the video.
