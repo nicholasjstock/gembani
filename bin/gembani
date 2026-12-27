@@ -46,7 +46,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.20"
+  VERSION = "2.21"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -55,8 +55,12 @@ module Gembani
   USAGE = <<~TEXT
     #{PROGRAM} #{VERSION}: use Factory from this machine.
 
-      #{PROGRAM} setup [server-url]   sign this machine in (as login), fetch the projects' source,
-                                   connect Claude Code to Factory and install the #{PROGRAM} skill
+      #{PROGRAM} setup [server-url]   walk this machine through what it needs, in order: on a yes it runs
+                                   `gh auth login`, `gh auth setup-git` and `claude auth login` for you; for
+                                   what is not installed it says the command and waits for you. Then it signs
+                                   in to Factory (as login), fetches the projects' source, connects Claude Code
+                                   and installs the #{PROGRAM} skill. Run it again to go on. --no-ask (or no
+                                   terminal) asks nothing; --no-browser, --no-claude
       #{PROGRAM} login [server-url]   sign this machine in: it shows a code, you approve it on the server
                                    signed in with GitHub, and this machine keeps its own token
                                    (--name NAME, --no-browser)
@@ -6632,6 +6636,11 @@ module Gembani
     RUBY_FLOOR = "3.0"
     GH_INSTALL = "`sudo apt install gh`, `brew install gh`, or https://cli.github.com".freeze
     CLAUDE_INSTALL = "`curl -fsSL https://claude.ai/install.sh | bash` (https://docs.claude.com/en/docs/claude-code/setup)".freeze
+    # The real commands setup runs, attached to the person's terminal, on a yes: each check's own fix.
+    RUN = { gh_login: %w[gh auth login], git_github: %w[gh auth setup-git], claude_login: %w[claude auth login] }.freeze
+    # Where to read how to install what setup never installs itself.
+    PAGES = { ruby: "https://www.ruby-lang.org/en/documentation/installation/", git: "https://git-scm.com/downloads", curl: "https://curl.se/download.html",
+              tar: "https://www.gnu.org/software/tar/", gh: "https://cli.github.com", claude: "https://docs.claude.com/en/docs/claude-code/setup" }.freeze
     GH_FIX_GIT = "`gh auth setup-git` (so that git itself uses gh's sign-in), or add an SSH key to your GitHub account".freeze
 
     GROUPS = [
@@ -6652,6 +6661,27 @@ module Gembani
       mac? ? "`brew install #{package}`" : "`sudo apt install #{package}`"
     end
 
+    def self.debian?
+      File.read(Gembani.env("OS_RELEASE") || "/etc/os-release").lines.any? { |line| line.match?(/\A(ID|ID_LIKE)=.*(debian|ubuntu)/i) }
+    rescue SystemCallError
+      false
+    end
+
+    # What to tell a person to run to install `key` here, as text: the exact command where
+    # this system is known (Homebrew on a Mac, apt on Debian and Ubuntu, Claude Code's own
+    # line), otherwise the page to read. Setup only says it; it never installs.
+    def self.install_words(key)
+      return "`curl -fsSL https://claude.ai/install.sh | bash` (#{PAGES[:claude]})" if key == :claude
+
+      package = key.to_s
+      if mac? then "`brew install #{package}`"
+      elsif debian? then "`sudo apt install #{package}`"
+      else "read #{PAGES.fetch(key)}"
+      end
+    end
+
+    def self.run_words(key) = "`#{RUN.fetch(key).join(' ')}`"
+
     # The claude command that connects gembani to Claude Code (what setup runs).
     def self.claude_add(command)
       "claude mcp add --scope user #{PROGRAM} -- #{command.join(' ')}"
@@ -6666,6 +6696,9 @@ module Gembani
     def lines
       @lines ||= %i[ruby git curl tar gh gh_login git_github claude claude_login claude_mcp codex factory].map { |key| send("check_#{key}") }
     end
+
+    # One check, looked at again now (setup, after the person did what it asked).
+    def recheck(key) = send("check_#{key}")
 
     def problems
       lines.reject { |line| line.ok || line.optional }
@@ -6743,10 +6776,10 @@ module Gembani
     end
 
     def check_gh_login
-      return bad(:gh_login, "gh signed in", "cannot be told: gh is not installed", "install gh first (#{Needs::GH_INSTALL}), then `gh auth login`") unless self.class.on_path?("gh")
+      return bad(:gh_login, "gh signed in", "cannot be told: gh is not installed", "install gh first (#{Needs::GH_INSTALL}), then #{Needs.run_words(:gh_login)}") unless self.class.on_path?("gh")
 
       login = gh_login
-      login ? ok(:gh_login, "gh signed in", "as #{login}") : bad(:gh_login, "gh signed in", "gh is not signed in to GitHub", "`gh auth login`")
+      login ? ok(:gh_login, "gh signed in", "as #{login}") : bad(:gh_login, "gh signed in", "gh is not signed in to GitHub", Needs.run_words(:gh_login))
     end
 
     # Whether git itself reads the repositories: through gh's credential helper, or an SSH key.
@@ -6773,7 +6806,7 @@ module Gembani
     end
 
     def check_claude_login
-      return bad(:claude_login, "Claude Code signed in", "cannot be told: Claude Code is not installed", "install it (#{CLAUDE_INSTALL}), then `claude auth login`") unless self.class.on_path?("claude")
+      return bad(:claude_login, "Claude Code signed in", "cannot be told: Claude Code is not installed", "install it (#{CLAUDE_INSTALL}), then #{Needs.run_words(:claude_login)}") unless self.class.on_path?("claude")
 
       said, status = Timeout.timeout(20) { Open3.capture2e("claude", "auth", "status") }
       info = begin
@@ -6786,10 +6819,10 @@ module Gembani
         method = info["authMethod"] if info.is_a?(Hash)
         ok(:claude_login, "Claude Code signed in", method ? "signed in (#{method})" : "signed in")
       else
-        bad(:claude_login, "Claude Code signed in", "Claude Code is not signed in", "`claude auth login`")
+        bad(:claude_login, "Claude Code signed in", "Claude Code is not signed in", Needs.run_words(:claude_login))
       end
     rescue SystemCallError, Timeout::Error
-      bad(:claude_login, "Claude Code signed in", "Claude Code did not say", "`claude auth login`")
+      bad(:claude_login, "Claude Code signed in", "Claude Code did not say", Needs.run_words(:claude_login))
     end
 
     def check_claude_mcp
@@ -6913,7 +6946,9 @@ module Gembani
     # given in GEMBANI_TOKEN or FACTORY_TOKEN (the operator's `machine:register`) is saved instead.
     def setup
       needs_report("What this machine needs, before anything is changed:")
-      url = (positional || ask("Where is Factory? (e.g. https://factory.example.com)", @settings.url)).to_s.strip.chomp("/")
+      walk_needs if asking?
+      url = positional || (@settings.connected? && !@settings.url.empty? ? @settings.url : nil) || ask("Where is Factory? (e.g. https://factory.example.com)", @settings.url)
+      url = url.to_s.strip.chomp("/")
       raise Problem, "Setup needs where Factory is." if url.empty?
 
       if Gembani.env("TOKEN").nil?
@@ -6933,6 +6968,114 @@ module Gembani
 
       fix = missing.any? { |project| project["unreadable"] } ? "#{github_commands}, then `#{PROGRAM} sync`" : "see PROBLEM above, then `#{PROGRAM} sync`"
       @out.puts "Setup is not finished: #{missing.size} of #{projects.size} projects were not cloned (#{missing.map { |project| project['project'] }.join(', ')}). To get them: #{fix}."
+    end
+
+    # Setup asks (and waits) only with a person at a terminal, and not with --no-ask.
+    def asking?
+      $stdin.tty? && !@arguments.include?("--no-ask")
+    end
+
+    # The order a person has to do things in. Each is looked at again as it comes, so a
+    # run after quitting passes over what is ready.
+    WALK = %i[ruby git curl tar gh gh_login git_github claude claude_login].freeze
+
+    # Setup's walk through what `check` checks. A sign-in is run for the person, attached to
+    # their terminal, on a yes (gembani never sees a code or token); an install is only said,
+    # with the command, and waited for. What is skipped is left for the end report.
+    def walk_needs
+      @skipped = []
+      @out.puts "", "Going through it in order (answer n or s to skip a step; run `#{PROGRAM} setup` again to go on)."
+      WALK.each do |key|
+        if @arguments.include?("--no-claude") && %i[claude claude_login].include?(key)
+          @out.puts "-- #{key == :claude ? 'Claude Code' : 'Claude Code signed in'}: left out (--no-claude)"
+          next
+        end
+        line = fresh_needs.recheck(key)
+        if line.ok
+          @out.puts "ok #{line.label}: #{line.said}"
+          next
+        end
+        done = if Needs::RUN.key?(key)
+          ready_to_run?(key) ? sign_in(key, line) : (@out.puts("-- #{line.label}: skipped until #{Needs::RUN[key].first} is there") && false)
+        else
+          wait_for_install(key, line)
+        end
+        @skipped << line.label unless done
+      end
+      @out.puts "Skipped for now: #{@skipped.join(', ')}. They are in the report at the end." if @skipped.any?
+      @out.puts ""
+    end
+
+    def fresh_needs
+      Needs.new(@settings, claude_file: claude_file, program_command: [ RbConfig.ruby, installed_program, "mcp" ])
+    end
+
+    # The command needs its program, and git's sign-in needs git as well.
+    def ready_to_run?(key)
+      on_path?(Needs::RUN[key].first) && (key != :git_github || on_path?("git"))
+    end
+
+    # Whatever sits unread on the terminal now (a terminal's late reply to a query some program
+    # sent, or keys pressed early) is not an answer: drop it before asking and before handing the
+    # terminal to gh or claude, so it cannot arrive at their prompts as typing.
+    def discard_typeahead
+      require "io/console"
+      $stdin.iflush if $stdin.tty?
+    rescue SystemCallError, IOError, NotImplementedError
+      nil
+    end
+
+    def reply(prompt)
+      discard_typeahead
+      @out.print prompt
+      @out.flush
+      $stdin.gets&.strip&.downcase
+    end
+
+    def sign_in(key, line)
+      command = Needs::RUN.fetch(key)
+      @out.puts "#{line.label}: #{line.said}."
+      loop do
+        answer = reply("  Do this now (#{Needs.run_words(key)})? [Y/n] ")
+        return false if answer.nil? || answer.start_with?("n")
+        next unless answer.empty? || answer.start_with?("y")
+
+        discard_typeahead
+        ran = begin
+          system(*command)
+        rescue SystemCallError => error
+          @out.puts "  #{command.first} could not be run: #{error.message}"
+          nil
+        end
+        @out.puts "  #{Needs.run_words(key)} did not finish well (#{ran.nil? ? 'it did not run' : "exit #{$?.exitstatus}"})." unless ran
+        again = fresh_needs.recheck(key)
+        if again.ok
+          @out.puts "ok #{again.label}: #{again.said}"
+          return true
+        end
+        @out.puts "  Still not ready: #{again.said}. (n to skip it)"
+      end
+    end
+
+    def wait_for_install(key, line)
+      @out.puts "#{line.label}: #{line.said}.", "  Install it: #{Needs.install_words(key)}"
+      loop do
+        suffix = key == :ruby ? "then run `#{PROGRAM} setup` again with it (this Ruby is the one running now)" : "Run that in another terminal or here after quitting, then press Enter to check again"
+        answer = reply("  #{suffix} (s to skip, q to quit): ")
+        case answer
+        when nil, "q"
+          raise Problem, "Stopped. Install what is missing, then run `#{PROGRAM} setup` again: whatever is ready is passed over."
+        when "s" then return false
+        end
+        next if key == :ruby
+
+        again = fresh_needs.recheck(key)
+        if again.ok
+          @out.puts "ok #{again.label}: #{again.said}"
+          return true
+        end
+        @out.puts "  Not there yet: #{again.said}."
+      end
     end
 
     # Whether this machine runs jobs: `work` is running here (its lock is held) or installed as a service.

@@ -17,8 +17,16 @@ newer (no gems, no Bundler), git that can read your repositories on GitHub, and 
 `gembani check` looks at all of it at once (each line fine, with the version or login found, or what is wrong and
 the command that fixes it, `apt` on Linux and `brew` on macOS), ends with "everything is ready" or "N things to fix",
 and exits 1 when something is to fix. It installs, signs in and changes nothing, prints no token and calls no model.
-`gembani setup` runs it first (so a fresh machine sees the whole list before signing in) and again at its end,
-and `gembani status` includes it.
+`gembani setup` runs it first (so a fresh machine sees the whole list before anything changes) and again at its end,
+and `gembani status` includes it. At a terminal, setup then goes through the list in order (the tools, `gh`'s
+sign-in, git's sign-in to GitHub, Claude Code's sign-in, then Factory). For a sign-in it says what is missing and asks
+"Do this now? [Y/n]": on yes it runs the real `gh auth login`, `gh auth setup-git` or `claude auth login` in your
+terminal, so their own prompts and codes are yours to answer (gembani never sees a token or code), and checks again.
+What has to be installed (`gh`, Claude Code, a newer Ruby, git, curl, tar) it never installs: it prints the command
+for your system (`apt` on Debian and Ubuntu, Homebrew on a Mac, Claude Code's own line, otherwise the page to read) and
+waits: Enter checks again, `s` skips, `q` quits. Run `gembani setup` again to go on: what is ready is passed over in
+a line, and a machine already signed in to Factory is not signed in again. With no terminal, or `--no-ask`, nothing is
+asked or run: the report, then the Factory sign-in, as before.
 
 ## How it fits together
 
@@ -92,7 +100,7 @@ One piece of work, end to end:
 
 ```sh
 curl -fsSL https://<factory>/client/install.sh | sh   # puts gembani in ~/.local/bin (GEMBANI_BIN to change)
-gembani setup https://<factory>                       # sign in, fetch the source, connect Claude Code
+gembani setup https://<factory>                       # walk through what this machine needs, sign in, fetch the source, connect Claude Code
 ```
 
 `setup` signs the machine in as described above; `machine.env` is readable by you only. `--no-claude` leaves
@@ -157,11 +165,23 @@ host's processes or services. See `sandbox/worker/README.md`.
 script/record-setup            # --factory URL, --out DIR (default ./recording), --dry-run
 ```
 
-This writes `recording/gembani-setup.mp4` and `.gif`: a new person's first minutes on a fresh machine, signed in
-for real, in this order: install gembani; `gh auth login --web` and `gh auth setup-git` (GitHub); Claude's own
-sign-in (`claude auth login`); `gembani setup --no-browser`, which now clones the private projects;
-`gembani status`; and one short `claude -p` asking what Factory projects Claude sees through the gembani MCP. It
-needs only Docker (on a Mac, `brew install colima docker && colima start`); vhs runs in its own image.
+This writes `recording/gembani-setup.mp4` and `.gif`: a new person's first minutes, on a fresh machine with Ruby, git,
+curl and tar but neither `gh` nor Claude Code. The video is two commands and what they ask for, in this order:
+
+1. The install line (`curl -fsSL <factory>/client/install.sh | sh`), then `gembani setup <factory>`.
+2. Setup says `gh` is missing and prints its command. One terminal cannot run it beside setup, so the video quits
+   (`q`), types `sudo apt install gh` (the machine's apt is pinned to one day of Ubuntu, so the same `gh` each time),
+   and runs `gembani setup` again.
+3. Setup offers `gh auth login` on a yes; the video answers gh's prompts. **You approve GitHub's code.**
+4. Setup says Claude Code is missing; the video quits, types its install line pinned to `CLAUDE_VERSION` (set in
+   `sandbox/Dockerfile`; the download is hidden, the command is not), and runs setup again.
+5. Setup offers `claude auth login`. **You approve Claude's page and paste its code into the script's terminal.**
+6. Setup signs in to Factory. **You approve its code.** Then it clones and connects Claude Code.
+7. `gembani status`, one short `claude -p` asking what Factory projects Claude sees through the gembani MCP, and
+   `gembani check` saying everything is ready.
+
+It needs only Docker (on a Mac, `brew install colima docker && colima start`); vhs runs in its own image. The sign-ins
+run inside setup, so the machine must be served a gembani that has the walk (`setup` asking, 2.21 or newer).
 
 Three approvals wait for you, each up to 10 minutes, each left out of the video (it is hidden while you wait). The
 script prints **WAITING FOR YOUR APPROVAL** with what to do:
@@ -169,16 +189,18 @@ script prints **WAITING FOR YOUR APPROVAL** with what to do:
 - **GitHub**: open https://github.com/login/device and enter the code shown. Leaves a GitHub CLI token on the machine.
 - **Claude**: open the address shown, sign in, and paste the code the page gives into the script's terminal. It is
   not echoed, and reaches the machine without going on camera or into any log. Leaves a Claude login on the machine.
+  Run from a session with no terminal, the script says so and prints the one command that delivers the code
+  (`docker exec -i <machine> sh -c 'umask 077; cat > /tmp/claude-login.code'`), and goes on waiting.
 - **Factory**: open the address shown and approve the code. Leaves a registered machine (`fresh-machine`).
 
-`WITH_CLAUDE=0` records without Claude (no CLI, no second approval, no final `claude -p`). The script exits
-non-zero unless the machine ended signed in to Factory and GitHub (`gh auth status`) and Claude. Whatever happens it
-then runs `gembani logout`, `gh auth logout` and `claude auth logout` on the machine and removes it. GitHub's and
-Claude's tokens are only removed from that throwaway machine: to have them gone at once, revoke GitHub under
-Settings > Applications > Authorized OAuth Apps > GitHub CLI, and Claude in its account settings.
+`WITH_CLAUDE=0` records without Claude at all (setup runs with `--no-claude`: no install, no sign-in, no final
+`claude -p`). The script exits non-zero unless the machine ended signed in to Factory and GitHub (`gh auth status`)
+and Claude. Whatever happens it then runs `gembani logout`, `gh auth logout` and `claude auth logout` on the machine and
+removes it. GitHub's and Claude's tokens are only removed from that throwaway machine: to have them gone at once,
+revoke GitHub under Settings > Applications > Authorized OAuth Apps > GitHub CLI, and Claude in its account settings.
 
 The video shows your project names and, in `status`, the load, memory and disk of the computer Docker runs on:
-watch it before you publish it. `--dry-run` stops once GitHub's code is shown, with nothing to approve.
+watch it before you publish it. `--dry-run` stops at the first code, GitHub's (after `gh` is installed on camera), with nothing to approve.
 
 ## Update
 
@@ -194,7 +216,7 @@ repository) is updated with `git pull` instead.
 
 | Command | What it does |
 | --- | --- |
-| `gembani setup [server-url]` | Sign in, fetch the projects' source, connect Claude Code |
+| `gembani setup [server-url]` | Walk through what the machine needs (sign-ins run on a yes, installs said and waited for; `--no-ask` asks nothing), sign in, fetch the projects' source, connect Claude Code |
 | `gembani login [server-url]` | Sign this machine in (`--name NAME`, `--no-browser`) |
 | `gembani logout` | Revoke this machine's token on the server and forget it here |
 | `gembani check` | What this machine needs (Ruby, git, curl, tar, gh and its sign-in, Claude Code and its sign-in, Codex, Factory), all at once, each with its fix; changes nothing |
