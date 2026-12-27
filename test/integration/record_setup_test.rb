@@ -20,6 +20,11 @@ class RecordSetupTest < Minitest::Test
     refute(typed.any? { |t| t.match?(/gembani (check|status)|^q$|apt install|claude\.ai\/install|gh auth|claude-login|claude-shim|--no-browser/) })
   end
 
+  def test_the_role_question_is_answered_with_its_default_and_nothing_is_typed
+    assert_match(%r{Wait\+Screen@60s /What will this computer do/\nSleep 5s\nEnter\n}, TAPE)
+    assert_includes TAPE, "no systemd"
+  end
+
   def test_each_question_is_answered_as_setup_asks_it
     assert_match(%r{Wait\+Screen@60s /Install it now \\\(`sudo apt install gh`\\\)/\nSleep 3s\nEnter\nWait\+Screen@5m /Do this now \\\(`gh auth login`\\\)/\nSleep 3s\nEnter}, TAPE)
     assert_match(%r{/Install it now \\\(`curl -fsSL/\nSleep 3s\nEnter}, TAPE)

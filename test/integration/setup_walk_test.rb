@@ -55,6 +55,8 @@ class SetupWalkTest < ClientTest
   # Runs setup on a pseudo-terminal. `script` is a list of [text to wait for, what to send
   # (a block is called first)]; returns the whole output and the exit status.
   def walk(script, *arguments)
+    asks_role = !arguments.delete("--ask-role").nil?
+    arguments << "--both" unless asks_role || arguments.intersect?(%w[--sessions --jobs --both])
     out = +""
     from = 0
     PTY.spawn(environment, RbConfig.ruby, PROGRAM, "setup", "--url", @server.url, "--no-browser", *arguments) do |reader, writer, pid|
@@ -269,5 +271,90 @@ class SetupWalkTest < ClientTest
     assert_includes said, "did not finish well (exit 3)"
     assert_includes said, "Still not ready: gh is not signed in to GitHub."
     assert_includes said, "Skipped for now: gh signed in,"
+  end
+
+  ROLE_ASK = "Choose 1, 2 or 3 ["
+
+  test "the first question is what this computer will do; the default is both, and it is remembered" do
+    tools
+    said, status = walk([ [ "What will this computer do?", nil ], [ ROLE_ASK + "3]: ", "\n" ] ] + NO_SIGN_IN, "--ask-role")
+    assert status.success?, said
+    assert_operator said.index("What will this computer do?"), :<, said.index("What this machine needs, before anything is changed:")
+    assert_equal "both\n", File.read(File.join(File.dirname(@file), "role"))
+    again, = walk([ [ "What will this computer do?", nil ], [ ROLE_ASK + "3]: ", "2\n" ] ] + [ NO_SIGN_IN[0], NO_SIGN_IN[2] ], "--ask-role")
+    assert_equal "jobs\n", File.read(File.join(File.dirname(@file), "role"))
+    assert_includes again, "not needed for this role (jobs)"
+    third, = walk([ [ ROLE_ASK + "2]: ", "\n" ] ] + [ NO_SIGN_IN[0], NO_SIGN_IN[2] ], "--ask-role")
+    assert_includes third, "will run the jobs"
+  end
+
+  test "sessions on a terminal skips curl and tar without asking for them" do
+    tools(except: [ "curl", "tar" ])
+    said, status = walk(NO_SIGN_IN.first(2), "--sessions", "--no-claude")
+    assert status.success?, said
+    assert_not_includes said, "What will this computer do?"
+    assert_includes said, "-- curl: not needed for this role (sessions)"
+    assert_includes said, "-- tar: not needed for this role (sessions)"
+    assert_not_includes said, "Install it"
+  end
+
+  def stub_systemctl(works: true)
+    stub("systemctl", "echo \"systemctl $*\" >> #{@state}/ran; test #{works ? 0 : 1} = 0 || exit 1; exit 0")
+  end
+
+  def ready_machine
+    tools
+    FileUtils.touch([ "#{@state}/gh", "#{@state}/git", "#{@state}/claude" ])
+  end
+
+  def jobs_environment
+    define_singleton_method(:environment) { super().merge("XDG_CONFIG_HOME" => File.join(@home, ".config"), "GEMBANI_STATE" => File.join(@state, "agent.json"), "GEMBANI_PANEYARD" => "own", "PANEYARD_URL" => "http://127.0.0.1:1") }
+  end
+
+  test "jobs, once everything is ready, offers work --install and runs it on a yes" do
+    ready_machine
+    stub_systemctl
+    jobs_environment
+    said, status = walk([ [ "Start running jobs here now, as a service (`gembani work --install`)? [Y/n] ", "y\n" ] ], "--jobs", "--no-claude")
+    assert status.success?, said
+    assert_includes said, "Wrote #{@home}/.config/systemd/user/gembani-work.service"
+    assert_includes said, "To stop it: `gembani work --uninstall`"
+    assert_includes ran, "systemctl --user restart gembani-work.service"
+  end
+
+  test "a no to the work --install offer installs nothing" do
+    ready_machine
+    stub_systemctl
+    jobs_environment
+    said, status = walk([ [ "(`gembani work --install`)? [Y/n] ", "n\n" ] ], "--both", "--no-claude")
+    assert status.success?, said
+    assert_not_includes ran.join, "systemctl --user enable"
+    assert_not File.exist?("#{@home}/.config/systemd/user/gembani-work.service")
+  end
+
+  test "sessions is never offered the service; nor is a machine where work already runs; no systemd is said plainly" do
+    ready_machine
+    stub_systemctl
+    jobs_environment
+    said, = walk([], "--sessions", "--no-claude")
+    assert_not_includes said, "work --install)?"
+    FileUtils.mkdir_p("#{@home}/.config/systemd/user")
+    File.write("#{@home}/.config/systemd/user/gembani-work.service", "[Service]\n")
+    said, = walk([], "--jobs", "--no-claude")
+    assert_includes said, "`gembani work` already runs on this machine"
+    assert_not_includes said, "work --install)?"
+    File.delete("#{@home}/.config/systemd/user/gembani-work.service")
+    stub_systemctl(works: false)
+    said, = walk([], "--jobs", "--no-claude")
+    assert_includes said, "systemd is not running on this computer"
+    assert_not_includes said, "work --install)?"
+  end
+
+  test "with no terminal, nothing is offered or installed" do
+    ready_machine
+    stub_systemctl
+    said, = Open3.capture2e(environment, RbConfig.ruby, PROGRAM, "setup", "--url", @server.url, "--no-claude", "--jobs", stdin_data: "")
+    assert_not_includes said, "work --install)?"
+    assert_not_includes ran.join, "systemctl --user enable"
   end
 end

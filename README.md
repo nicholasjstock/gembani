@@ -129,18 +129,21 @@ Or run it from a clone of this repository (`bin/gembani setup https://<factory>`
 
 ## Two machines
 
-People use gembani on two computers: one where their Claude sessions run, one that runs the jobs.
+People use gembani on two computers: one where their Claude sessions run, one that runs the jobs. `gembani setup`
+starts by asking "What will this computer do?" and checks and walks through only what that needs
+(`--sessions`, `--jobs` or `--both` answer without asking; with no terminal and no flag it uses the answer
+remembered from last time, else both). The answer is kept beside `machine.env` and shown by `gembani status`;
+run setup again with another answer to change it.
 
-- **Sessions machine** (Claude reaches Factory through `gembani mcp`): `gembani setup https://<factory>` and
+- **Sessions** (Claude reaches Factory through `gembani mcp`): `gembani setup https://<factory> --sessions` and
   nothing more once `gembani check` is green. Never `gembani work` there, and no Paneyard.
-- **Jobs machine**: the same install line and `gembani setup https://<factory>`, then `gembani work --install`
-  (a service; `gembani work` by hand), with its own Paneyard.
-- **One computer doing both**: `gembani work --install` on it.
+- **Jobs** (a worker): the same install line and `gembani setup https://<factory> --jobs`; once everything is
+  ready setup offers `gembani work --install` (a service; `gembani work` by hand), with its own Paneyard.
+- **Both** (the default): one computer doing everything; a second machine is optional.
 
 Factory sends a run to the asking machine if it runs jobs, else your default machine that runs jobs, else
 your first active one; with none, a run is refused. The client cannot see which machine that is, so
-`gembani status` says only that your runs go to a machine of yours that runs jobs. `gembani setup` ends with these
-steps (with this server's address), and `gembani status` says which role this machine has: sessions only,
+`gembani status` says only that your runs go to a machine of yours that runs jobs. `gembani setup` ends with what this machine does now and the steps for the other one (with this server's address), and `gembani status` says which role this machine has: sessions only,
 runs jobs, or both. Neither registers a machine or makes it the default.
 
 ## Try it on a fresh machine
@@ -175,7 +178,9 @@ This writes `recording/gembani-setup.mp4` and `.gif`: a new person's first minut
 curl and tar but neither `gh` nor Claude Code. The video is the install line and one `gembani setup`, answering what
 setup asks, in this order:
 
-1. The install line (`curl -fsSL <factory>/client/install.sh | sh`), then `gembani setup <factory>`.
+1. The install line (`curl -fsSL <factory>/client/install.sh | sh`), then `gembani setup <factory>`. Setup asks
+   "What will this computer do?" and the video takes the default, Both. (Jobs would then be offered as a service,
+   `gembani work --install`; the container has no systemd, so setup says so and asks nothing.)
 2. Setup says `gh` is missing and offers `sudo apt install gh` (the machine's apt is pinned to one day of Ubuntu, so
    the same `gh` each time); the video says yes, then yes to `gh auth login` and answers gh's prompts.
    **You approve GitHub's code.**
@@ -222,7 +227,7 @@ repository) is updated with `git pull` instead.
 
 | Command | What it does |
 | --- | --- |
-| `gembani setup [server-url]` | Walk through what the machine needs (installs and sign-ins run on a yes; `--no-ask` asks nothing), sign in, fetch the projects' source, connect Claude Code |
+| `gembani setup [server-url]` | Ask what this computer will do (`--sessions`, `--jobs`, `--both`), walk through what that role needs (installs and sign-ins run on a yes; `--no-ask` asks nothing), sign in, fetch the projects' source, connect Claude Code |
 | `gembani login [server-url]` | Sign this machine in (`--name NAME`, `--no-browser`) |
 | `gembani logout` | Revoke this machine's token on the server and forget it here |
 | `gembani check` | What this machine needs (Ruby, git, curl, tar, gh and its sign-in, Claude Code and its sign-in, Codex, Factory), all at once, each with its fix; changes nothing |

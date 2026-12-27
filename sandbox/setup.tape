@@ -30,9 +30,15 @@ Enter
 Wait+Screen@90s /Next: gembani setup/
 Sleep 2s
 
-# Setup: the whole list first, then the first thing missing is gh: setup offers to install it, and the person says yes.
+# Setup first asks what this computer will do: Enter takes the default, Both (this fresh machine runs jobs too).
+# Then the whole list, then the first thing missing is gh: setup offers to install it, and the person says yes.
+# Jobs would be offered as a service (`gembani work --install`) once all is ready; the container has no systemd,
+# so setup says so plainly and asks nothing, and the video has nothing to answer.
 Type "gembani setup @FACTORY@@NOCLAUDE@"
 Sleep 500ms
+Enter
+Wait+Screen@60s /What will this computer do/
+Sleep 5s
 Enter
 Wait+Screen@60s /Install it now \(`sudo apt install gh`\)/
 Sleep 3s
@@ -85,7 +91,7 @@ Sleep 3s
 Wait+Screen@60s /It expires in/
 Sleep 5s
 Hide
-Wait+Screen@@WAIT@ /use Factory from Claude now|Setup is not finished/
+Wait+Screen@@WAIT@ /Two machines, or one|Setup is not finished/
 Show
 Sleep 6s
 

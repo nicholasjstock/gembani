@@ -207,7 +207,7 @@ while kill -0 "$runner" 2>/dev/null; do
       fi
     else
       case $said in
-        *"use Factory from Claude now"*|*"Setup is not finished"*) ;;
+        *"use Factory from Claude now"*|*"Two machines, or one"*|*"Setup is not finished"*) ;;
         *"Nobody approved the code in time"*) docker kill "$recorder" >/dev/null 2>&1 || true; break ;;
         *) [ $((now - mark)) -le $wait_secs ] || { expire Factory; break; } ;;
       esac
