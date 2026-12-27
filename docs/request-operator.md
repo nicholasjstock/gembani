@@ -9,7 +9,7 @@ It is an execution capability, not a workflow step: no workflow verb, `ask` is u
 their normal lifecycle, and Paneyard is not changed and knows nothing but "the agent is waiting for a tool result".
 The machine always calls out; nothing calls the machine. Credentials, sessions, browser state and transcripts stay here.
 
-## What was built (gembani 2.20, capability `operator_requests`)
+## What was built (gembani 2.20, capability `operator_requests`; claude jobs reach the tool since 2.22)
 
 ```
 agent ──stdio──> gembani operator-mcp ──files──> gembani machine ──HTTPS (events)──> Factory
@@ -50,8 +50,8 @@ Read in `app/services/orchestrator/runner/session_args.rb`, `runner/process.rb`,
   environment variables that bear on it (`PANEYARD_PROCESS_AGENT`) replace the agent command altogether. Paneyard's own
   variables are also dropped from what gembani passes it. A `claude` earlier on `PATH` is not a way either: Paneyard
   puts the operator's login-shell `PATH` (`ShellEnvironment`) before its own.
-* **Conclusion: for claude, a Paneyard change is necessary; for codex it is not.** This change does not make it. See
-  "What Paneyard needs" below. Until then `gembani operator-mcp` is wired into a job only where the agent's CLI
+* **Conclusion: for claude, a Paneyard change is necessary; for codex it is not.** Made in 2.22. See
+  "What Paneyard needed" below. Before that `gembani operator-mcp` is wired into a job only where the agent's CLI
   reads a config gembani can write without Paneyard: Codex, by registering the server once
   (`codex mcp add request_operator --env GEMBANI_OPERATOR_DIR=... -- gembani operator-mcp`, plus
   `tool_timeout_sec` below). The machine's half (events, command, capability) is complete and tested with the tool as it
@@ -118,19 +118,30 @@ words, not Factory's.
 spool, so the blocked call returns the same way). Not built: it is optional, and it would write the state file from a
 second process, which needs a lock the file does not have.
 
-## What Paneyard needs (and does not get here)
+## What Paneyard needed (done: Paneyard 2661532, run 713)
 
-The smallest change that gives claude jobs the tool: let Paneyard take extra MCP servers for a job and add them to what it
-writes. For example, `SessionArgs.write_claude_mcp_config` merges the `mcpServers` of a JSON file named by an environment
-variable of the Paneyard process (say `PANEYARD_EXTRA_MCP_SERVERS`; gembani already sets Paneyard's environment in
-`OwnPaneyard#environment`), and `codex_config_args` adds the same servers as `-c mcp_servers.<name>...` overrides. It is
-generic (nothing about Factory), it needs no new prompts, and gembani would set it to
-`{"mcpServers":{"request_operator":{"command":"<gembani>","args":["operator-mcp"],"timeout":14400000}}}`. Without it,
-claude's `--strict-mcp-config` keeps the tool out of reach.
+Claude's `--strict-mcp-config` keeps every server but Paneyard's own out of a job. Paneyard now takes extra MCP servers
+for its jobs: the Paneyard process's `PANEYARD_EXTRA_MCP_SERVERS` names a JSON file `{"mcpServers": {...}}`, merged into
+each job's `mcp.json` (claude; `paneyard` wins a name clash) and added as `-c mcp_servers.<name>...` (codex), with
+`PANEYARD_SCRATCH` given to each server. A bad file is logged and ignored. An older Paneyard ignores the variable.
+
+## How a claude job gets the tool (gembani 2.22)
+
+gembani's own Paneyard (`OwnPaneyard`, pinned at 2661532) is started with `PANEYARD_EXTRA_MCP_SERVERS` set to
+`<state>/extra_mcp_servers.json` (default `~/.local/state/gembani/paneyard/`), which `gembani work` writes at each start:
+
+```json
+{"mcpServers":{"request_operator":{"command":"<this gembani>","args":["operator-mcp"],
+  "env":{"GEMBANI_OPERATOR_DIR":"<the machine agent's spool>"},"timeout":14400000}}}
+```
+
+So every job of that Paneyard, claude or codex, can call `request_operator`; the 4 h `timeout` matches the default
+`timeoutMinutes`. Not exercised against a real claude. A machine on its own Paneyard (`--own-paneyard`) is not given this:
+use the Codex note below, or set the variable for that Paneyard yourself.
 
 ## Use
 
-On a machine whose jobs run Codex: `codex mcp add request_operator -- <path to gembani> operator-mcp`, then in
+On gembani's own Paneyard nothing is needed (above). On a machine whose jobs run Codex on another Paneyard: `codex mcp add request_operator -- <path to gembani> operator-mcp`, then in
 `~/.codex/config.toml` under `[mcp_servers.request_operator]`: `tool_timeout_sec = 14400` and
 `env_vars = ["PANEYARD_SCRATCH"]`. Any job started by `gembani machine` can then call `request_operator`; one started by
 hand gets an error result saying there is no operator to ask.

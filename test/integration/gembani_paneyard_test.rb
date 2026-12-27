@@ -74,6 +74,12 @@ class GembaniPaneyardTest < ClientTest
     assert_equal url, "http://127.0.0.1:#{environment['PORT']}"
     assert_empty environment.keys.grep(/\AHERDR_PLUGIN_|\ABUNDLE_/)
     assert_equal 128, environment["SECRET_KEY_BASE"].size
+    extra = File.join(@state, "extra_mcp_servers.json")
+    assert_equal extra, environment["PANEYARD_EXTRA_MCP_SERVERS"], "Paneyard is told the file of extra MCP servers for its jobs' agents"
+    assert_equal({ "mcpServers" => { "request_operator" => {
+      "command" => File.realpath(@client), "args" => [ "operator-mcp" ],
+      "env" => { "GEMBANI_OPERATOR_DIR" => File.join(@home, ".local/state/factory/operator") }, "timeout" => 14_400_000
+    } } }, JSON.parse(File.read(extra)))
     assert_equal "600", format("%o", File.stat(File.join(@state, "secret_key_base")).mode & 0o777)
     assert_includes mcp_calls, [ "update_settings", { "defaultBackend" => "process" } ]
 
@@ -337,5 +343,10 @@ class GembaniPaneyardTest < ClientTest
 
   def mcp_calls
     File.readlines(File.join(@state, "storage", "calls.jsonl")).map { |line| JSON.parse(line) }
+  end
+
+  test "the pinned Paneyard is one that takes PANEYARD_EXTRA_MCP_SERVERS (run 713), not an older one" do
+    pinned = File.read(PROGRAM)[/^\s*PANEYARD_COMMIT = "([^"]+)"/, 1]
+    assert_equal "2661532c3d5e94ca18dd79ab95697992ad6ca7ec", pinned, "the commit of Paneyard's main that holds the change; an older pin would ignore the variable, so the tool would not reach claude jobs"
   end
 end

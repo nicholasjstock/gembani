@@ -7,12 +7,14 @@ usage() {
 usage: script/record-setup [--factory URL] [--out DIR] [--dry-run]
   --factory URL  the Factory server (default https://factory.gembani.com)
   --out DIR      where the video goes (default ./recording)
-  --dry-run      stop at the first code, nothing to approve: it is GitHub's, shown once the video has installed
-                 gh (setup says gh is missing, the video types its install command and runs setup again)
-The video is the install line, then gembani setup on a machine with no gh and no Claude Code; from there setup asks
-and the video answers. Three sign-ins inside setup wait for you: GitHub and Factory (approve a code in your browser)
+  --dry-run      stop at the first code, nothing to approve: it is GitHub's, shown once setup has installed gh
+                 (on the video's yes)
+The video is the install line, then one gembani setup on a machine with no gh and no Claude Code; setup offers to
+install them and to sign in, and the video answers each question. Three sign-ins inside setup wait for you: GitHub and Factory (approve a code in your browser)
 and Claude (paste back the code its page gives). WITH_CLAUDE=0 records without Claude at all (no install of it, no
 sign-in, setup runs with --no-claude).
+RECORD_SETUP_NO_TTY=1 never reads the Claude code from the terminal (for an agent that may have one): the script prints
+the command that delivers it, and waits.
 USAGE
 }
 
@@ -129,6 +131,7 @@ wait_secs=600
 gh_code=
 claude_url=
 claude_done=
+shimmed=
 code=
 timed_out=
 mark=0
@@ -161,13 +164,19 @@ while kill -0 "$runner" 2>/dev/null; do
       *"Logged in as"*) ;;
       *) [ $((now - mark)) -le $wait_secs ] || { expire GitHub; break; } ;;
     esac
+    # Claude Code was just installed by setup: off camera, its sign-in is routed through claude-login (see claude-shim).
+    if [ "$claude" != 0 ] && [ -z "$shimmed" ]; then
+      case $said in
+        *"ok Claude Code: "*) docker exec "$machine" claude-shim >/dev/null 2>&1 && shimmed=1 || true ;;
+      esac
+    fi
     # 2. Claude: a page to open, and the code it gives pasted back here.
     if [ "$claude" != 0 ] && [ -z "$claude_url" ]; then
       claude_url=$(docker exec "$machine" cat /tmp/claude-login.url 2>/dev/null | tr -d '\r' | head -n 1 || true)
       if [ -n "$claude_url" ]; then
         mark=$now
         printf '\n>>> WAITING FOR YOUR APPROVAL: Claude (up to 10 minutes)\n>>> Open %s\n>>> sign in, then paste the code the page gives you here and press Enter (it is not shown as you type):\n' "$claude_url"
-        if (: </dev/tty) 2>/dev/null; then
+        if [ -z "${RECORD_SETUP_NO_TTY:-}" ] && (: </dev/tty) 2>/dev/null; then
           tty_state=$(stty -g </dev/tty 2>/dev/null || true)
           [ -z "$tty_state" ] || stty -echo </dev/tty 2>/dev/null || true
           # Straight into the machine's login: never in a file here, an argument, the session log or the video.
@@ -200,7 +209,7 @@ while kill -0 "$runner" 2>/dev/null; do
       fi
     else
       case $said in
-        *"use Factory from Claude now"*|*"Setup is not finished"*) ;;
+        *"use Factory from Claude now"*|*"Two machines, or one"*|*"Setup is not finished"*) ;;
         *"Nobody approved the code in time"*) docker kill "$recorder" >/dev/null 2>&1 || true; break ;;
         *) [ $((now - mark)) -le $wait_secs ] || { expire Factory; break; } ;;
       esac

@@ -164,11 +164,11 @@ class NeedsTest < ClientTest
     everything
     said = setup_said
     assert_includes said, "This machine can use Factory from Claude now."
-    assert_includes said, "nothing more is needed"
+    assert_includes said, "Claude reaches Factory through `gembani mcp`"
     assert_includes said, "curl -fsSL #{@server.url}/client/install.sh | sh"
     assert_includes said, "gembani setup #{@server.url}"
     assert_includes said, "gembani work --install"
-    assert_includes said, "One machine doing both: `gembani work --install` here"
+    assert_includes said, "A second machine is optional"
     assert_not_includes said, "It also runs jobs"
     assert_not_includes said, "fm_secret_token"
   end
@@ -179,6 +179,42 @@ class NeedsTest < ClientTest
     assert_includes setup_said, "It also runs jobs (`gembani work`)."
     File.delete(File.join(@bin, "claude"))
     assert_includes setup_said, "Still to fix before Claude can use Factory from this machine"
+  end
+
+  def role_said(*flags) = check("setup", "--url", @server.url, "--no-claude", *flags).first
+
+  test "each role checks only its items, and says what it skips" do
+    everything(except: %w[curl tar codex])
+    sessions = role_said("--sessions")
+    assert_includes sessions, "Needed to use Factory from Claude on this machine:"
+    assert_not_includes sessions, "Needed to run jobs here"
+    assert_includes sessions, "Everything this machine needs is ready."
+    assert_includes sessions, "Not needed for this role (sessions): curl, tar, Codex"
+    File.delete(File.join(@bin, "gh"))
+    jobs = role_said("--jobs")
+    assert_includes jobs, "Needed to run jobs here"
+    assert_not_includes jobs, "Needed to use Factory from Claude"
+    assert_match(/curl: not installed/, jobs)
+    assert_includes jobs, "Not needed for this role (jobs):"
+    assert_includes jobs, "This machine runs the jobs"
+    assert_includes jobs, "`gembani setup #{@server.url} --sessions`"
+    assert_includes sessions, "`gembani setup #{@server.url} --jobs`"
+  end
+
+  test "a role is remembered beside machine.env, used with no terminal and no flag, shown by status, and changed by another answer" do
+    everything
+    said = role_said
+    assert_includes said, "No terminal to ask on"
+    assert_includes said, "doing both"
+    assert_not File.exist?(File.join(File.dirname(@file), "role"))
+    role_said("--jobs")
+    assert_equal "jobs\n", File.read(File.join(File.dirname(@file), "role"))
+    assert_includes role_said, "remembered from last time: jobs"
+    assert_includes check("status").first, "Chosen in setup: run the jobs"
+    role_said("--sessions")
+    assert_equal "sessions\n", File.read(File.join(File.dirname(@file), "role"))
+    said = role_said("--jobs", "--sessions")
+    assert_includes said, "Choose one of"
   end
 
   test "status: a sessions-only machine says its role and that its runs go to a machine that runs jobs" do
