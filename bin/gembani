@@ -3065,6 +3065,40 @@ module Gembani
       end
     end
 
+    # What Lab is told of the machine with each check-in (capability host_load): the CPUs, the 1, 5 and
+    # 15 minute load averages, memory total and available, swap total and used (bytes). Only what could be
+    # read is in it; nothing is guessed.
+    def self.load_report
+      require "etc"
+      cpus = Etc.nprocessors
+      found = { "cpus" => cpus }
+      if File.readable?("/proc/loadavg")
+        one, five, fifteen = File.read("/proc/loadavg").split.first(3).map { |n| Float(n, exception: false) }
+      elsif (text = said("sysctl", "-n", "vm.loadavg"))
+        one, five, fifteen = text.scan(/\d+(?:\.\d+)?/).first(3).map(&:to_f)
+        one = five = fifteen = nil unless fifteen
+      end
+      found.merge!("load1" => one, "load5" => five, "load15" => fifteen)
+      if File.readable?("/proc/meminfo")
+        kb = File.read("/proc/meminfo").scan(/^(\w+):\s+(\d+)/).to_h.transform_values { |n| n.to_i * 1024 }
+        found.merge!("memory_total" => kb["MemTotal"], "memory_available" => kb["MemAvailable"], "swap_total" => kb["SwapTotal"],
+                     "swap_used" => (kb["SwapTotal"] - kb["SwapFree"] if kb["SwapTotal"] && kb["SwapFree"]))
+      else
+        total = Integer(said("sysctl", "-n", "hw.memsize").to_s.strip, exception: false)
+        pages = said("vm_stat").to_s
+        size = pages[/page size of (\d+)/, 1]
+        counts = %w[free inactive speculative].map { |kind| pages[/Pages #{kind}:\s+(\d+)/, 1] }
+        found["memory_total"] = total
+        found["memory_available"] = (counts.compact.size == 3 && size ? counts.sum(&:to_i) * size.to_i : nil)
+        if (swap = said("sysctl", "-n", "vm.swapusage").to_s) =~ /total = ([\d.]+)([KMG]).*used = ([\d.]+)([KMG])/
+          scale = { "K" => 1024, "M" => 1024**2, "G" => 1024**3 }
+          found["swap_total"] = ($1.to_f * scale[$2]).round
+          found["swap_used"] = ($3.to_f * scale[$4]).round
+        end
+      end
+      found.reject { |_, value| value.nil? || (value.respond_to?(:negative?) && value.negative?) }
+    end
+
     # The file system HOME is on.
     def self.disk
       line = said("df", "-Pk", Dir.home).to_s.lines[1]
@@ -4211,8 +4245,9 @@ module Gembani
       # What the server asks of this machine: { "commands", "repositories", "budget_drivers" }.
       # `looked`: when each of its clones was last in step with origin. `disk`: how much room
       # it has ({ "free", "size" } in bytes), when it knows.
-      def claim(looked: {}, disk: nil)
-        post("/machine/commands", JSON.generate({ "looked" => looked, "disk" => disk }.reject { |_, value| value.nil? }), "application/json")
+      # `host`: its CPUs, load, memory and swap (Host.load_report), only the keys it could read.
+      def claim(looked: {}, disk: nil, host: nil)
+        post("/machine/commands", JSON.generate({ "looked" => looked, "disk" => disk, "host" => (host unless host.nil? || host.empty?) }.reject { |_, value| value.nil? }), "application/json")
       end
 
       # Returns the event numbers the server now holds.
@@ -4623,6 +4658,8 @@ module Gembani
         found["edit_pr"] = true
         # close_pr: a PR of a run's own branch closed with a comment, with this machine's own `gh` login (PullRequests#close_pr).
         found["close_pr"] = true
+        # The machine's CPUs, load, memory and swap are told with each call in (Host.load_report).
+        found["host_load"] = true
         found
       end
 
@@ -6407,6 +6444,7 @@ module Gembani
       BATCH = 50
       CAPABILITIES_EVERY = 300
       DISK_EVERY = 60
+      HOST_EVERY = 10
       BUDGET_EVERY = 60
       TRIALS_EVERY = 3600
       NEWER_EVERY = 60
@@ -6418,11 +6456,12 @@ module Gembani
       # `movement`: when `work` runs this agent (Movement; nil: it does not move). Once it finds a
       # newer gembani it takes no more work, and `run` returns :move as soon as nothing it started runs.
       def initialize(server:, state:, worker: Worker.new, repositories: nil, checks: nil, capabilities: -> { Capabilities.discover },
-                     disk: -> { nil }, log: ->(line) { puts line }, trials: nil, movement: nil, operator: nil)
+                     disk: -> { nil }, host: -> { {} }, log: ->(line) { puts line }, trials: nil, movement: nil, operator: nil)
         @operator = operator
         @operator.emit = method(:emit) if @operator
         @movement = movement
         @disk = disk
+        @host = host
         @repositories = repositories
         @checks = checks
         @capabilities = capabilities
@@ -6457,7 +6496,7 @@ module Gembani
         flush
         @operator&.collect # before the commands: an answer may be handed out for a request just made
         unless @moving # once it will move, it takes nothing new: what is queued waits for the new version
-          asked = @server.claim(looked: (@repositories && @repositories.looked) || {}, disk: disk)
+          asked = @server.claim(looked: (@repositories && @repositories.looked) || {}, disk: disk, host: host)
           take_commands(asked.fetch("commands"))
           flush if started_check?(asked.fetch("commands"))
           report_budget(asked["budget_drivers"])
@@ -6508,6 +6547,14 @@ module Gembani
 
         say("nothing runs: moving to gembani #{@moving}")
         @move_ready = true
+      end
+
+      # Read at most every HOST_EVERY seconds (macOS runs commands to read it).
+      def host
+        return @host_seen if @host_at && @host_at > Time.now - HOST_EVERY
+
+        @host_at = Time.now
+        @host_seen = @host.call
       end
 
       # Looked at once a minute; said here when it becomes low and when it is not any more.
@@ -6781,7 +6828,7 @@ module Gembani
                           bundled: !bundled.nil?, before: before, trials: trials, server: server, operator: operator)
       Agent.new(server: server, state: state, worker: worker, repositories: repositories, checks: checks,
                 capabilities: -> { Capabilities.discover(paneyard: Paneyard.new(url: paneyard_url, timeout: 5), bundled: bundled) },
-                disk: -> { Disk.measure(state_file) }, log: ->(line) { out.puts line }, trials: trials, movement: movement, operator: operator).run
+                disk: -> { Disk.measure(state_file) }, host: -> { Host.load_report }, log: ->(line) { out.puts line }, trials: trials, movement: movement, operator: operator).run
     end
   end
 

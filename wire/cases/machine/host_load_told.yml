@@ -1,0 +1,31 @@
+says: the machine's CPUs, load averages, memory and swap are told with each call in, in bytes, beside the disk
+since: "2.27"
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  host:
+    cpus: 12
+    load1: 13.9
+    load5: 11.2
+    load15: 8.5
+    memory_total: 16106127360
+    memory_available: 4294967296
+    swap_total: 8589934592
+    swap_used: 6442450944
+then:
+- claim:
+    host:
+      cpus: 12
+      load1: 13.9
+      load5: 11.2
+      load15: 8.5
+      memory_total: 16106127360
+      memory_available: 4294967296
+      swap_total: 8589934592
+      swap_used: 6442450944
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

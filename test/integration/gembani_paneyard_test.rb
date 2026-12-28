@@ -347,6 +347,6 @@ class GembaniPaneyardTest < ClientTest
 
   test "the pinned Paneyard is one that takes PANEYARD_EXTRA_MCP_SERVERS (run 713), not an older one" do
     pinned = File.read(PROGRAM)[/^\s*PANEYARD_COMMIT = "([^"]+)"/, 1]
-    assert_equal "b65eb7dbb8507bb77d63974e7491fee105379681", pinned, "the commit of Paneyard's main that holds the change; an older pin would ignore the variable, so the tool would not reach claude jobs"
+    assert_equal "b65eb7dbb8507bb77d63974e7491fee105379681", pinned, "a commit of Paneyard's main that holds the change (2661532, PR 102, or after); an older pin would ignore the variable, so the tool would not reach claude jobs"
   end
 end
