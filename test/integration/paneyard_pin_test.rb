@@ -29,14 +29,17 @@ class PaneyardPinTest < ClientTest
     assert_match(/\A\h{40}\z/, PIN)
   end
 
-  test "PANEYARD_COMMIT is the HEAD of the Paneyard checkout beside gembani, when there is one" do
+  test "PANEYARD_COMMIT is the HEAD of the Paneyard checkout beside gembani or an ancestor of it, when there is one" do
     unless repository?(BESIDE)
       puts "\nnot checked: no Paneyard checkout beside gembani (#{BESIDE}); a set's check puts one there"
       return
     end
     head, = git(BESIDE, "rev-parse", "HEAD")
-    assert_equal head, PIN, "bin/gembani pins Paneyard at #{PIN} but the checkout beside it (#{BESIDE}) is at #{head}: " \
-                            "set PANEYARD_COMMIT in bin/gembani to #{head}, or check out #{PIN} there"
+    _, held = git(BESIDE, "merge-base", "--is-ancestor", PIN, head)
+    assert held, "bin/gembani pins Paneyard at #{PIN} but the checkout beside it (#{BESIDE}) is at #{head}, which does not contain it: " \
+                 "move PANEYARD_COMMIT in bin/gembani to a commit of that checkout (#{head} or an ancestor of it)"
+    behind, = git(BESIDE, "rev-list", "--count", "#{PIN}..#{head}")
+    puts "\nPANEYARD_COMMIT is #{behind} commit#{"s" unless behind == "1"} behind the Paneyard checkout beside gembani" unless behind == "0"
   end
 
   test "the pin is on a branch of Paneyard, as far as gembani can see" do

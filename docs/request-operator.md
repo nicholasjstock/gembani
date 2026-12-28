@@ -127,7 +127,7 @@ each job's `mcp.json` (claude; `paneyard` wins a name clash) and added as `-c mc
 
 ## How a claude job gets the tool (gembani 2.22)
 
-gembani's own Paneyard (`OwnPaneyard`, pinned at 2661532) is started with `PANEYARD_EXTRA_MCP_SERVERS` set to
+gembani's own Paneyard (`OwnPaneyard`, pinned at b65eb7d) is started with `PANEYARD_EXTRA_MCP_SERVERS` set to
 `<state>/extra_mcp_servers.json` (default `~/.local/state/gembani/paneyard/`), which `gembani work` writes at each start:
 
 ```json

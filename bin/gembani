@@ -50,7 +50,7 @@ module Gembani
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
-  PANEYARD_COMMIT = "2661532c3d5e94ca18dd79ab95697992ad6ca7ec"
+  PANEYARD_COMMIT = "b65eb7dbb8507bb77d63974e7491fee105379681"
 
   USAGE = <<~TEXT
     #{PROGRAM} #{VERSION}: use Factory from this machine.
