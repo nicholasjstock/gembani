@@ -63,6 +63,12 @@ In a case's world: `origin` may name other repositories than `sim` (their change
 workspace's other repositories' own checkouts (non-bundled); `paneyard.queued_run` may say `candidates` and `branches: { repository: { branch: commit } }` (landed in each
 registered repository of the workspace).
 
+### A run's files commit (2.18, 2.27, capability `files_commit`)
+
+`queue_job`'s `files_commit` is made in the machine's clone (`<name>.git`) and must hash to `base_commit`. Since 2.27 the clone keeps it under `refs/factory/files/<hash>`
+(a ref of the clone's own, nothing is pushed to origin), so that gembani's own Paneyard (`bundled`) workspace fetch (`+refs/*`), for one repository or for each of a set,
+brings it into a checkout that is fresh or already there without it; before, no ref pointed at it and the job was refused as "not on origin, nor on a branch".
+
 ### Editing a PR's description (2.24, capability `edit_pr`)
 
 `edit_pr` `{repository, number, head, body}` rewrites the whole description of a PR beside `open_pr`, `ready_pr`, `retarget_pr` and `merge_pr`: `head` is the full

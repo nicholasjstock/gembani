@@ -46,7 +46,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.26"
+  VERSION = "2.27"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -5258,6 +5258,7 @@ module Gembani
     module FilesCommit
       class Error < StandardError; end
 
+      REF = "refs/factory/files/"
       DATE = /\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:Z|[+-]\d\d:\d\d)\z/.freeze
 
       # Returns the commit's hash. `clone` is a bare repository that has the parent.
@@ -5286,7 +5287,10 @@ module Gembani
             git(clone, env, "update-index", "--add", "--cacheinfo", "100644,#{blob},#{path}")
           end
           tree = git(clone, env, "write-tree").strip
-          git(clone, env, "commit-tree", tree, "-p", parent, "-m", spec["message"]).strip
+          made = git(clone, env, "commit-tree", tree, "-p", parent, "-m", spec["message"]).strip
+          # A ref of the clone's own, so the workspace's fetch of "+refs/*" brings the commit (none points at it otherwise).
+          git(clone, env, "update-ref", "#{REF}#{made}", made)
+          made
         end
       end
 
