@@ -2,6 +2,9 @@ require_relative "../test_helper"
 
 # gembani's pin of Paneyard (PANEYARD_COMMIT) held to what is beside it. In a set's check
 # (factory.yml `cross_checks`) the other repositories are at ../<name>; alone, these say so.
+# A set that does not change paneyard has paneyard's base beside it, as it stands: not the set's own commit, so it is
+# not read and the pin stands, wherever paneyard's base has moved to since. Only a Paneyard whose HEAD is on no base
+# (origin's HEAD, else origin/main) is the set's own, and the pin must be its HEAD.
 class PaneyardPinTest < ClientTest
   PIN = Gembani::PANEYARD_COMMIT
   BESIDE = File.expand_path("../paneyard", ROOT)
@@ -13,6 +16,14 @@ class PaneyardPinTest < ClientTest
 
   def repository?(directory)
     File.exist?(File.join(directory, ".git")) && git(directory, "rev-parse", "--git-dir").last
+  end
+
+  # Whether the checkout's HEAD is on its origin's base branch (the scratch clone's origin is the machine's own clone):
+  # paneyard as the set left it, unchanged. A checkout git cannot answer for is not on it, so it is still checked.
+  def on_base?(directory)
+    ok = ->(*args) { git(directory, *args).last }
+    base = %w[refs/remotes/origin/HEAD refs/remotes/origin/main].find { |ref| ok.("rev-parse", "--verify", "--quiet", "#{ref}^{commit}") }
+    !base.nil? && ok.("merge-base", "--is-ancestor", "HEAD", base)
   end
 
   # The branches (local and remote-tracking, not HEAD) holding `commit`, or nil when the
@@ -34,9 +45,33 @@ class PaneyardPinTest < ClientTest
       puts "\nnot checked: no Paneyard checkout beside gembani (#{BESIDE}); a set's check puts one there"
       return
     end
+    if on_base?(BESIDE)
+      puts "\nnot checked: the Paneyard beside gembani (#{BESIDE}) is on its base, which this change set did not change; the pin stands"
+      return
+    end
     head, = git(BESIDE, "rev-parse", "HEAD")
     assert_equal head, PIN, "bin/gembani pins Paneyard at #{PIN} but the checkout beside it (#{BESIDE}) is at #{head}: " \
                             "set PANEYARD_COMMIT in bin/gembani to #{head}, or check out #{PIN} there"
+  end
+
+  test "a Paneyard beside that is on its base is not read, one with a commit of its own on no base is" do
+    Dir.mktmpdir do |dir|
+      origin = File.join(dir, "origin")
+      commit = ->(message) { [ "git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", message ] }
+      system("git", "init", "-q", "-b", "main", origin, exception: true)
+      system(*commit.("first"), chdir: origin, exception: true)
+      beside = File.join(dir, "beside")
+      system("git", "clone", "-q", origin, beside, exception: true)
+      assert on_base?(beside), "a clone at its origin's main: the set did not change it"
+
+      system(*commit.("base moves"), chdir: origin, exception: true) # the base moves on; the checkout stays behind it
+      system("git", "-C", beside, "fetch", "-q", "origin", exception: true)
+      assert on_base?(beside), "behind its base: still on it"
+
+      system(*commit.("the set's own"), chdir: beside, exception: true)
+      refute on_base?(beside), "a commit of the set's own, on no base"
+      refute on_base?(File.join(dir, "nowhere")), "a checkout git cannot answer for is still checked"
+    end
   end
 
   test "the pin is on a branch of Paneyard, as far as gembani can see" do
