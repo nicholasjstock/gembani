@@ -53,7 +53,7 @@ leaves:
       defaultBaseBranch: main
   - call: register_workspace
     arguments:
-      path: "<sandbox>/workspaces/lib"
+      path: "<sandbox>/workspaces/.sets/proj/lib"
       name: lib
       defaultBaseBranch: main
       addTo: proj
@@ -72,7 +72,7 @@ leaves:
     lib: {}
   machine:
     files:
-      workspaces/lib/lib.rb:
+      workspaces/.sets/proj/lib/lib.rb:
         content: 'y
 
           '
@@ -81,7 +81,7 @@ leaves:
 
           '
     refs:
-      workspaces/lib:
+      workspaces/.sets/proj/lib:
         HEAD: detached
         refs/factory/machine/remotes/origin/main: libbase
         refs/heads/main: libbase
@@ -90,7 +90,7 @@ leaves:
         refs/factory/machine/remotes/origin/main: base
         refs/heads/main: base
     remotes:
-      workspaces/lib:
+      workspaces/.sets/proj/lib:
         origin: "<sandbox>/github/lib.git"
       workspaces/sim:
         origin: "<sandbox>/github/sim.git"

@@ -46,7 +46,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.25"
+  VERSION = "2.26"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -5063,6 +5063,16 @@ module Gembani
         File.join(@root, repository)
       end
 
+      # Where a repository that is not a set's primary is checked out for the set's workspace: a checkout of the
+      # set's own, never `path(repository)`, which the repository's own workspace (a project of one, before it
+      # joined the set) may still hold, and Paneyard gives one checkout to one workspace only. `.sets` cannot be
+      # a repository's name (Repositories::NAME starts with a letter or digit), as `.paneyard-worktrees` cannot.
+      def set_path(workspace, repository)
+        File.join(@root, SETS, workspace, repository)
+      end
+
+      SETS = ".sets"
+
       # Ready for queue_run in `paneyard`: the workspace named `workspace` is this
       # repository's checkout here, and `base_branch` is at `base_commit`. A commit the
       # checkout lacks is fetched as the job starts: from origin into the machine's clone,
@@ -5093,20 +5103,27 @@ module Gembani
       # checked before any branch is moved or anything registered, and a repository that cannot be
       # prepared is named. The checkouts this made are removed when it fails before registering.
       def prepare_set!(paneyard, repositories:, workspace:)
-        plan = repositories.map do |each|
+        raise Error, "#{workspace.inspect} is not a workspace name" unless workspace.to_s.match?(Repositories::NAME)
+
+        found = paneyard.call("list_workspaces").fetch("workspaces").find { |each| each["name"] == workspace }
+        plan = repositories.each_with_index.map do |each, index|
           each = each.to_h
           name = each["name"].to_s
           raise Error, "#{name.inspect} is not a repository name" unless name.match?(Repositories::NAME)
           raise Error, "#{name}: no base commit for #{each['base_branch']}" unless each["base_commit"].to_s.match?(Repositories::COMMIT)
 
-          { name: name, directory: path(name), branch: each["base_branch"].to_s, commit: each["base_commit"].to_s }
+          directory = index.zero? ? path(name) : member_directory(found, workspace, name)
+          { name: name, directory: directory, branch: each["base_branch"].to_s, commit: each["base_commit"].to_s }
         end
         raise Error, "a repository is named twice" unless plan.map { |each| each[:name] }.uniq.size == plan.size
 
         made = []
         begin
           plan.each do |each|
-            made << each[:directory] unless File.directory?(File.join(each[:directory], ".git"))
+            unless File.directory?(File.join(each[:directory], ".git"))
+              made << each[:directory]
+              FileUtils.mkdir_p(File.dirname(each[:directory]))
+            end
             prepare_checkout!(each)
           end
           plan.each { |each| check_branch!(each) }
@@ -5118,11 +5135,21 @@ module Gembani
           detach!(each[:directory], each[:commit])
           branch!(each[:directory], each[:branch], each[:commit])
         end
-        register_set!(paneyard, plan, workspace)
+        register_set!(paneyard, plan, workspace, found)
         plan.map { |each| each[:name] }
       end
 
       private
+
+      # A member the workspace already has stays where it is when that is a checkout of gembani's own (a set
+      # registered by a gembani before 2.26 has its members at `path(name)`); any other is the set's own.
+      def member_directory(found, workspace, name)
+        member = Array(found && found["repositories"]).find { |each| each.is_a?(Hash) && each["name"] == name }
+        registered = member && File.expand_path(member["repositoryPath"].to_s)
+        return registered if registered && [ path(name), set_path(workspace, name) ].map { |each| File.expand_path(each) }.include?(registered)
+
+        set_path(workspace, name)
+      end
 
       def prepare_checkout!(each)
         name, directory, commit = each.values_at(:name, :directory, :commit)
@@ -5147,9 +5174,8 @@ module Gembani
       end
 
       # The workspace with its primary, then each other repository added to it; one that is there already must be at the checkout.
-      def register_set!(paneyard, plan, workspace)
+      def register_set!(paneyard, plan, workspace, found)
         primary = plan.first
-        found = paneyard.call("list_workspaces").fetch("workspaces").find { |each| each["name"] == workspace }
         if found
           unless File.expand_path(found["repositoryPath"].to_s) == File.expand_path(primary[:directory])
             raise Error, "this machine's Paneyard has a workspace #{workspace} at #{found['repositoryPath']}, not gembani's own #{primary[:directory]}"
