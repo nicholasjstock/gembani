@@ -434,7 +434,7 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
   (`register_workspace`, then `addTo` for the others). All of them or nothing: one it cannot prepare is a refusal that names it, and no checkout, branch, workspace
   or run is left. The result adds `repositories: [names]`. The `job` event passes on Paneyard's `handoff.candidates: [{name, branch, commit}]`. `push_branch` and
   `add_to_branch` take any repository of the job's workspace as `repository` (the commit is brought from that repository's checkout; every branch rule holds per repository),
-  and `run_check` may name `beside: [{repository, commit}]`: a scratch clone of each at exactly that commit at `../<name>` from the code, gone when the check ends.
+  and `run_check` may name `beside: [{repository, commit}]`: a scratch clone of each at exactly that commit at `../<name>` from the code, gone when the check ends (2.27: they, and the code, keep origin's branches as `refs/remotes/origin/*`, so a check can tell whether a commit is on its base).
   A repository or commit the machine lacks is a refusal naming it. Capabilities say `repository_sets: true`; see `wire/README.md`.
 - **Pins held to what is beside** (2.23). gembani's `factory.yml` says `cross_checks: [ tests ]`, so `tests` also runs in a set's check with the other
   repositories at `../<name>`. There `test/integration/paneyard_pin_test.rb` holds `PANEYARD_COMMIT` to `../paneyard`'s HEAD when that is the set's own commit, on no base branch of its origin (failing with both commits and what to set)
