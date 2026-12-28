@@ -492,6 +492,8 @@ show what it is doing:
 - load, memory, disk, and the worktrees each repository has, with how many no live job is using
 - what finished lately: outcome, how long it took, what it cost
 
+The machine agent also tells Lab, with each check-in (2.27, capability `host_load`), its CPUs, its 1, 5 and 15 minute load averages, its memory (total, available) and its swap (total, used), in bytes: read from /proc on Linux, from sysctl and vm_stat on macOS. What it cannot read is left out, never guessed.
+
 `status` prints it once (`--lines N` of each terminal, 3 by default). `dashboard` serves the same as a page that
 updates itself, until ctrl-c. A running job's log there is read from Paneyard only while a page is open, a page gets
 only the lines it does not have yet, and it is dropped when the job leaves the Running list. It listens on 127.0.0.1 only, and its address carries a key made for that run: use

@@ -1,0 +1,13 @@
+says: a machine that can read nothing of its load, memory and swap sends no host at all
+since: "2.27"
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  host: {}
+then: []
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

@@ -1,0 +1,21 @@
+says: what the machine cannot read of itself is left out, never guessed; a machine that can read none tells nothing of it
+since: "2.27"
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  host:
+    cpus: 4
+    memory_total: 8589934592
+    memory_available: 1073741824
+then:
+- claim:
+    host:
+      cpus: 4
+      memory_total: 8589934592
+      memory_available: 1073741824
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
