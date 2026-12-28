@@ -185,7 +185,7 @@ leaves:
       defaultBaseBranch: main
   - call: register_workspace
     arguments:
-      path: "<sandbox>/workspaces/lib"
+      path: "<sandbox>/workspaces/.sets/proj/lib"
       name: lib
       defaultBaseBranch: main
       addTo: proj
@@ -206,7 +206,7 @@ leaves:
       lab/pr-second: libchange
   machine:
     files:
-      workspaces/lib/lib.rb:
+      workspaces/.sets/proj/lib/lib.rb:
         content: 'y
 
           '
@@ -230,7 +230,7 @@ leaves:
         refs/factory/workspace/paneyard/run-new-1: change
         refs/remotes/origin/lab/pr-greet: change
         refs/remotes/origin/lab/pr-second: change
-      workspaces/lib:
+      workspaces/.sets/proj/lib:
         HEAD: detached
         refs/factory/machine/remotes/origin/main: libbase
         refs/heads/main: libbase
@@ -241,7 +241,7 @@ leaves:
         refs/heads/main: base
         refs/heads/paneyard/run-new-1: change
     remotes:
-      workspaces/lib:
+      workspaces/.sets/proj/lib:
         origin: "<sandbox>/github/lib.git"
       workspaces/sim:
         origin: "<sandbox>/github/sim.git"

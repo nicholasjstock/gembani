@@ -204,7 +204,7 @@ class MachineClonesTest < ClientTest
     answer = machine.execute("queue_job", set_job("lab-1", { "sim" => @start, "lib" => first }))
     assert_equal [ [ "sim", "lib" ], "proj" ], answer.values_at("repositories", "workspace")
     sim_directory = File.join(@sandbox, "workspaces", "sim")
-    lib_directory = File.join(@sandbox, "workspaces", "lib")
+    lib_directory = File.join(@sandbox, "workspaces", ".sets", "proj", "lib")
     assert_equal [ @start, first ], [ git(sim_directory, "rev-parse", "refs/heads/main"), git(lib_directory, "rev-parse", "refs/heads/main") ]
     assert_equal [ lib[:origin], "HEAD" ], [ git(lib_directory, "remote", "get-url", "origin"), git(lib_directory, "rev-parse", "--abbrev-ref", "HEAD") ]
     listed = only(@paneyard.workspaces)
@@ -225,6 +225,30 @@ class MachineClonesTest < ClientTest
     assert_equal 2, @paneyard.queued.size, "and nothing was queued"
   end
 
+  test "a repository whose own workspace holds its checkout joins a set with a checkout of the set's own, and a set registered by an older gembani keeps its members where they are (wire/cases/queue_job/repositories_member_had_its_own_workspace.yml)" do
+    lib = second_repository
+    @paneyard.workspaces.clear
+    own = File.join(@sandbox, "workspaces", "lib")
+    @paneyard.workspaces << { "name" => "lib", "repositoryPath" => own, "defaultBaseBranch" => "main", "activeRuns" => 0 }
+    machine = bundled_worker
+    machine.execute("queue_job", set_job("lab-1", { "sim" => @start, "lib" => lib[:start] }))
+    set = File.join(@sandbox, "workspaces", ".sets", "proj", "lib")
+    listed = @paneyard.workspaces.find { |each| each["name"] == "proj" }
+    assert_equal [ File.join(@sandbox, "workspaces", "sim"), set ], listed["repositories"].map { |each| each["repositoryPath"] }
+    assert_equal lib[:start], git(set, "rev-parse", "refs/heads/main")
+    assert_equal own, @paneyard.workspaces.find { |each| each["name"] == "lib" }["repositoryPath"], "the old workspace is left as it was"
+
+    older = { "name" => "older", "repositoryPath" => File.join(@sandbox, "workspaces", "sim"), "defaultBaseBranch" => "main", "activeRuns" => 0,
+              "repositories" => [ { "name" => "sim", "primary" => true, "repositoryPath" => File.join(@sandbox, "workspaces", "sim") },
+                                  { "name" => "lib", "primary" => false, "repositoryPath" => own } ] }
+    @paneyard.workspaces.reject! { |each| each["name"] == "lib" }
+    @paneyard.workspaces << older
+    registered = @paneyard.names.count("register_workspace")
+    machine.execute("queue_job", set_job("lab-2", { "sim" => @start, "lib" => lib[:start] }).tap { |job| job["queue_arguments"]["workspace"] = "older" })
+    assert_equal registered, @paneyard.names.count("register_workspace"), "nothing registered again"
+    assert_equal lib[:start], git(own, "rev-parse", "refs/heads/main"), "its member kept at the checkout it was registered with"
+  end
+
   test "a job of several repositories is all of them or nothing: the one that cannot be prepared is named, and no checkout, branch, workspace or run is left" do
     lib = second_repository
     @paneyard.workspaces.clear
@@ -233,7 +257,7 @@ class MachineClonesTest < ClientTest
     error = assert_raises(Role::Worker::Refused) { machine.execute("queue_job", set_job("lab-1", { "sim" => @start, "lib" => nowhere })) }
     assert_match(/lib: #{nowhere[0, 12]} is not on origin/, error.message)
     assert_not File.exist?(File.join(@sandbox, "workspaces", "sim")), "the checkout made for the repository before it is removed"
-    assert_not File.exist?(File.join(@sandbox, "workspaces", "lib"))
+    assert_not File.exist?(File.join(@sandbox, "workspaces", ".sets", "proj", "lib"))
     assert_empty @paneyard.workspaces
     assert_empty @paneyard.queued
 

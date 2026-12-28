@@ -98,13 +98,13 @@ leaves:
       defaultBaseBranch: main
   - call: register_workspace
     arguments:
-      path: "<sandbox>/workspaces/lib"
+      path: "<sandbox>/workspaces/.sets/proj/lib"
       name: lib
       defaultBaseBranch: main
       addTo: proj
   - call: register_workspace
     arguments:
-      path: "<sandbox>/workspaces/tool"
+      path: "<sandbox>/workspaces/.sets/proj/tool"
       name: tool
       defaultBaseBranch: main
       addTo: proj
@@ -125,11 +125,11 @@ leaves:
     tool: {}
   machine:
     files:
-      workspaces/lib/lib.rb:
+      workspaces/.sets/proj/lib/lib.rb:
         content: 'y
 
           '
-      workspaces/tool/tool.rb:
+      workspaces/.sets/proj/tool/tool.rb:
         content: 't
 
           '
@@ -138,11 +138,11 @@ leaves:
 
           '
     refs:
-      workspaces/lib:
+      workspaces/.sets/proj/lib:
         HEAD: detached
         refs/factory/machine/remotes/origin/main: libbase
         refs/heads/main: libbase
-      workspaces/tool:
+      workspaces/.sets/proj/tool:
         HEAD: detached
         refs/factory/machine/remotes/origin/main: toolbase
         refs/heads/main: toolbase
@@ -151,9 +151,9 @@ leaves:
         refs/factory/machine/remotes/origin/main: base
         refs/heads/main: base
     remotes:
-      workspaces/lib:
+      workspaces/.sets/proj/lib:
         origin: "<sandbox>/github/lib.git"
-      workspaces/tool:
+      workspaces/.sets/proj/tool:
         origin: "<sandbox>/github/tool.git"
       workspaces/sim:
         origin: "<sandbox>/github/sim.git"

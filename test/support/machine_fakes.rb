@@ -332,6 +332,13 @@ class FakeMachinePaneyard
     when "list_workspaces"
       [ { "workspaces" => workspaces }, false ]
     when "register_workspace"
+      # As Paneyard's WorkspaceRegistration#conflicts: one checkout belongs to one workspace.
+      taken = workspaces.find do |each|
+        next if each["name"] == arguments["addTo"]
+
+        [ each["repositoryPath"], *Array(each["repositories"]).map { |member| member["repositoryPath"] } ].compact.any? { |path| File.expand_path(path) == File.expand_path(arguments["path"].to_s) }
+      end
+      return [ { "message" => "Workspace #{taken['name'].inspect} is already registered for #{arguments['path']}." }, true ] if taken
       if arguments["addTo"] # another repository of a workspace: its list, the primary first, as Paneyard's list_workspaces says it
         target = workspaces.find { |each| each["name"] == arguments["addTo"] } or return [ { "message" => "no workspace #{arguments['addTo']}" }, true ]
         list = (target["repositories"] ||= [ { "name" => File.basename(target["repositoryPath"].to_s).delete_suffix(".git"), "primary" => true, "repositoryPath" => target["repositoryPath"] } ])

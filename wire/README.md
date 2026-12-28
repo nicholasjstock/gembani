@@ -48,7 +48,9 @@ leaves: { origin: {}, github: [], paneyard: [], machine: {} }   # what differs i
 
 `queue_job` may carry `repositories` (every repository of the project, the primary first: `{ name, base_branch, base_commit }`; `repository` and `base_commit` stay
 the primary's, and `queue_arguments.baseBranch` is the map `{ name: branch }` Paneyard takes, passed on as given). With gembani's own Paneyard (`bundled`) the agent
-makes a checkout of each under `workspaces/`, puts each base branch at its base commit (forward only), and registers the workspace with all of them
+makes a checkout of each under `workspaces/` (the primary's at `workspaces/<name>`, each other's at `workspaces/.sets/<workspace>/<name>`, the set's own: since 2.26,
+so a repository whose own workspace still holds `workspaces/<name>` can join a set, Paneyard giving one checkout to one workspace; a member a set already has where
+an older gembani put it stays there), puts each base branch at its base commit (forward only), and registers the workspace with all of them
 (`register_workspace`, and `addTo` for each but the first). All or nothing: a repository it cannot prepare is a refusal naming it, with nothing made or queued.
 The answer adds `repositories: [names]`. Without `repositories` everything is as before; a machine on another Paneyard refuses it.
 
