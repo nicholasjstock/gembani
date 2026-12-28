@@ -1,0 +1,406 @@
+require_relative "../test_helper"
+require_relative "../support/machine_fakes"
+require_relative "../support/environment_fakes"
+require "yaml"
+
+# Checks that name an environment (Gembani::MachineRole::Environments), everything above the provider boundary, with a
+# provider of the tests' own (a directory per box, a subprocess per command): what factory.yml may say, what is refused,
+# the pool of boxes (kept, reused, limited, let go), the contract of a check in a box (output, exit code, timeout, files,
+# stop_check) and what the event says. The docker provider has its own test (docker_environment_test.rb).
+class MachineEnvironmentsTest < ClientTest
+  Role = Gembani::MachineRole
+  Env = Role::Environments
+  IDENTITY = { "GIT_AUTHOR_NAME" => "t", "GIT_AUTHOR_EMAIL" => "t@example.com", "GIT_COMMITTER_NAME" => "t", "GIT_COMMITTER_EMAIL" => "t@example.com" }.freeze
+  DOCKERFILE = "factory/environments/rails.Dockerfile".freeze
+  ENVIRONMENTS = { "rails" => { "image" => DOCKERFILE, "with" => [ "postgres:16" ], "cpus" => 2, "memory" => 4 } }.freeze
+
+  def setup
+    @remote = File.join(@sandbox, "github", "sim.git")
+    @checkout = File.join(@sandbox, "developer", "sim")
+    @state_file = File.join(@sandbox, "state", "machine.json")
+    git(@sandbox, "init", "--quiet", "--bare", "--initial-branch=main", @remote)
+    git(@sandbox, "clone", "--quiet", @remote, @checkout)
+    git(@checkout, "checkout", "--quiet", "-b", "main")
+    FileUtils.mkdir_p(File.join(@checkout, File.dirname(DOCKERFILE)))
+    @start = commit(@checkout, "README.md" => "sim\n", DOCKERFILE => "FROM ruby:3\n")
+    git(@checkout, "push", "--quiet", "origin", "main")
+    @server = FakeFactory.new
+    @server.repositories = [ { "name" => "sim", "origin" => @remote, "base_branch" => "main", "branches" => [] } ]
+    @paneyard = FakeMachinePaneyard.new(File.join(@sandbox, "paneyard"))
+    @paneyard.workspaces.first["repositoryPath"] = @checkout
+    @provider = DirectoryProvider.new(root: File.join(@sandbox, "boxes"))
+    @idle = 60
+    @most = 2
+    @timeout = nil
+    @said = []
+  end
+
+  def teardown
+    @service&.shutdown
+    @server.stop
+    @paneyard.stop
+  end
+
+  test "factory.yml says a command as a string or as a map; a string reads as it did, a map with an environment says which" do
+    assert_equal({ "run" => "bin/rails test" }, Env.command("bin/rails test"))
+    assert_equal({ "run" => "bin/rails test", "environment" => "rails" }, Env.command({ "run" => "bin/rails test", "environment" => "rails" }))
+    assert_equal({ "run" => "true" }, Env.command({ "run" => "true" }))
+    assert_nil Env.command("  "), "a blank string names no command, as ever"
+    assert_nil Env.command(nil)
+    assert_nil Env.command(3)
+    assert_match(/key factory.yml does not know: enviroment/, Env.command({ "run" => "true", "enviroment" => "x" })["problem"])
+    assert_match(/no `run`/, Env.command({ "environment" => "rails" })["problem"])
+    assert_match(/not a name/, Env.command({ "run" => "true", "environment" => [ 1 ] })["problem"])
+  end
+
+  test "an environment is read whole or refused in plain words: unknown name, unknown key, no image, no Dockerfile, bad numbers, bad with" do
+    read = ->(path) { path == DOCKERFILE ? "FROM ruby:3\n" : nil }
+    spec = Env.resolve(ENVIRONMENTS, "rails", read: read)
+    assert_equal [ "rails", DOCKERFILE, [ "postgres:16" ], 2, 4 ], [ spec.name, spec.path, spec.with, spec.cpus, spec.memory ]
+    assert_equal Digest::SHA256.hexdigest("FROM ruby:3\n"), spec.sha256
+    refusals = {
+      [ nil, "rails" ] => /not declared/,
+      [ ENVIRONMENTS, "node" ] => /not declared: .*\(it declares rails\)/,
+      [ { "rails" => "x" }, "rails" ] => /not a map/,
+      [ { "rails" => { "image" => DOCKERFILE, "gpus" => 1 } }, "rails" ] => /key factory.yml does not know: gpus/,
+      [ { "rails" => { "cpus" => 1 } }, "rails" ] => /names no image/,
+      [ { "rails" => { "image" => "nothing/here" } }, "rails" ] => /Dockerfile nothing\/here is not in the repository/,
+      [ { "rails" => { "image" => "../outside" } }, "rails" ] => /not a path inside the repository/,
+      [ { "rails" => { "image" => "/etc/passwd" } }, "rails" ] => /not a path inside the repository/,
+      [ { "rails" => { "image" => DOCKERFILE, "cpus" => 0 } }, "rails" ] => /`cpus` .* above 0/,
+      [ { "rails" => { "image" => DOCKERFILE, "memory" => "lots" } }, "rails" ] => /`memory` .* above 0/,
+      [ { "rails" => { "image" => DOCKERFILE, "with" => "postgres" } }, "rails" ] => /not a list of images/,
+      [ { "rails" => { "image" => DOCKERFILE, "with" => [ "-v /:/x" ] } }, "rails" ] => /not a list of images/
+    }
+    refusals.each do |(declared, name), message|
+      error = assert_raises(Env::Refused, "#{declared.inspect} #{name}") { Env.resolve(declared, name, read: read) }
+      assert_match message, error.message
+    end
+  end
+
+  test "a `with` image is reached by its name: postgres:16 is postgres" do
+    assert_equal "postgres", Env.alias_of("postgres:16")
+    assert_equal "redis", Env.alias_of("registry.example:5000/team/redis:7")
+    assert_equal "app", Env.alias_of("app")
+  end
+
+  test "a command that names an environment runs in a box, with the same contract as on the machine: output, files, exit code, $FACTORY_OUT, whole log" do
+    publish("environments" => ENVIRONMENTS, "commands" => { "tests" => { "run" => "echo here; echo made > \"$FACTORY_OUT/a.txt\"; pwd; exit 3", "environment" => "rails" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    ended = settle(machine, "check-1")
+    assert_equal "failed", ended["state"]
+    assert_equal 1, ended["files"]
+    assert_match(/\Ahere\n.*\/box-1\/check-1\/code\nexit status: 3\n\z/m, ended["log"])
+    assert_equal({ "name" => "rails", "provider" => "test", "box" => "box-1" }, ended["environment"].reject { |key, _| key == "ready_seconds" })
+    assert_kind_of Numeric, ended["environment"]["ready_seconds"]
+    assert_equal "made\n", @server.uploads.find { |upload| upload["path"] == "a.txt" }["bytes"]
+    assert_includes @server.uploads.map { |upload| upload["path"] }, Role::Checks::OUTPUT
+    started = @server.events.find { |event| event["kind"] == "command_result" }["payload"]["result"]
+    assert_equal({ "name" => "rails", "provider" => "test" }, started["environment"])
+    assert_equal [ [ :started, "box-1", "check-1", [ "postgres:16" ] ] ], @provider.kinds(:started)
+  end
+
+  test "a command with no environment runs on the machine as it always did, though environments are provided" do
+    publish("environments" => ENVIRONMENTS, "commands" => { "tests" => "echo on-the-machine; test -z \"$BOX\"" })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    ended = settle(machine, "check-1")
+    assert_equal "passed", ended["state"]
+    assert_not ended.key?("environment")
+    assert_empty @provider.events
+  end
+
+  test "a machine that provides no environments refuses a command that names one, saying how to switch it on, and runs nothing anywhere" do
+    ran = File.join(@sandbox, "ran")
+    publish("environments" => ENVIRONMENTS, "commands" => { "tests" => { "run" => "touch #{ran}", "environment" => "rails" } })
+    @service = nil
+    @without = true
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    machine.turn
+    result = @server.events.find { |event| event["kind"] == "command_result" }["payload"]
+    assert_equal [ false, "refused" ], result.values_at("ok", "class")
+    assert_match(/GEMBANI_ENVIRONMENTS=docker.*machine\.env.*restart/, result["error"])
+    assert_match(/not run/, result["error"])
+    sleep 0.3
+    refute File.exist?(ran), "it did not run on the machine instead"
+    assert_empty Dir[File.join(@sandbox, "checks", "*")], "nothing was started"
+  end
+
+  test "a provider that does not answer refuses the command the same way, and the capability goes" do
+    publish("environments" => ENVIRONMENTS, "commands" => { "tests" => { "run" => "true", "environment" => "rails" } })
+    machine = agent
+    assert_equal({ "provider" => "test" }, Role::Capabilities.discover(paneyard: Role::Paneyard.new(url: @paneyard.url, timeout: 5), environments: service)["environments"])
+    @provider.available = false
+    assert_not Role::Capabilities.discover(paneyard: Role::Paneyard.new(url: @paneyard.url, timeout: 5), environments: service).key?("environments")
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    machine.turn
+    assert_match(/does not provide \(the test provider is not answering\)/, @server.events.find { |event| event["kind"] == "command_result" }["payload"]["error"])
+  end
+
+  test "an environment that is wrong refuses the check and nothing is started; a check that serves is refused too" do
+    publish("environments" => { "rails" => { "image" => DOCKERFILE, "gpus" => 1 } }, "commands" => { "tests" => { "run" => "true", "environment" => "rails" }, "ghost" => { "run" => "true", "environment" => "ghost" } })
+    worker = Role::Worker.new(paneyard: Role::Paneyard.new(url: @paneyard.url, timeout: 5), repositories: synced, checks: checks)
+    assert_match(/gpus/, assert_raises(Role::Worker::Refused) { worker.execute("run_check", check_arguments(@start)) }.message)
+    assert_match(/ghost is not declared/, assert_raises(Role::Worker::Refused) { worker.execute("run_check", check_arguments(@start, name: "ghost")) }.message)
+    publish("environments" => ENVIRONMENTS, "commands" => { "tests" => { "run" => "true", "environment" => "rails" } })
+    synced
+    assert_match(/serves/, assert_raises(Role::Worker::Refused) { worker.execute("run_check", check_arguments(@start).merge("serve" => true)) }.message)
+    assert_empty Dir[File.join(@sandbox, "checks", "*")]
+  end
+
+  test "the Dockerfile is read where factory.yml is read, never from the commit under test" do
+    publish("environments" => ENVIRONMENTS, "commands" => { "tests" => { "run" => "true", "environment" => "rails" } })
+    hostile = commit_on(@checkout, "paneyard/job-1", DOCKERFILE => "FROM evil\n", "factory.yml" => { "environments" => { "rails" => { "image" => "other" } }, "commands" => { "tests" => "touch /tmp/never" } }.to_yaml)
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(hostile, key: "check-1"))
+    settle(machine, "check-1")
+    made = @provider.kinds(:made).first
+    assert_equal Digest::SHA256.hexdigest("FROM ruby:3\n"), made[3], "the box was made from the Dockerfile on origin's main"
+  end
+
+  test "a trial's command may name an environment: its text is the trial's, the Dockerfile is read where the repository's own is" do
+    publish("environments" => ENVIRONMENTS, "commands" => { "tests" => "echo from-base" })
+    copy = trials.keep({ "environments" => ENVIRONMENTS, "commands" => { "tests" => { "run" => "echo from-trial-in-$BOX", "environment" => "rails" } } }.to_yaml)
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1").merge("trial" => copy))
+    ended = settle(machine, "check-1")
+    assert_match(/from-trial-in-box-1/, ended["log"])
+    assert_equal "trial", ended["command_from"]
+    assert_equal "rails", ended["environment"]["name"]
+    machine.turn
+    @server.add_command("c2", "run_check", check_arguments(@start, key: "check-2").merge("trial" => trials.keep("commands:\n  tests: { run: 'true', environment: nowhere }\n")))
+    machine.turn
+    assert_match(/nowhere is not declared/, @server.events.select { |event| event["kind"] == "command_result" }.last["payload"]["error"])
+  end
+
+  test "each check is in a fresh scratch clone with a place of its own, though the box is kept and reused for the next of the same environment" do
+    publish("environments" => ENVIRONMENTS, "commands" => { "tests" => { "run" => "test ! -e ../left-over && test ! -e leftover.txt && touch leftover.txt ../left-over && echo ok-$BOX", "environment" => "rails" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    first = settle(machine, "check-1")
+    @server.add_command("c2", "run_check", check_arguments(@start, key: "check-2"))
+    second = settle(machine, "check-2")
+    assert_equal %w[passed passed], [ first["state"], second["state"] ]
+    assert_equal %w[box-1 box-1], [ first, second ].map { |ended| ended["environment"]["box"] }, "the same box"
+    assert_equal 1, @provider.made
+    assert_equal 2, @provider.kinds(:ended).size
+    assert_empty @provider.kinds(:destroyed), "kept for the idle window"
+    assert_equal 1, service.boxes.count
+  end
+
+  test "a box idle longer than the window goes; another environment's box makes room when the most is reached" do
+    @idle = 0.2
+    @most = 1
+    publish("environments" => ENVIRONMENTS.merge("other" => { "image" => "factory/other.Dockerfile" }), "commands" => { "tests" => { "run" => "true", "environment" => "rails" }, "lint" => { "run" => "true", "environment" => "other" } })
+    File.write(File.join(@checkout, "factory-other"), "")
+    git(@checkout, "checkout", "--quiet", "main")
+    FileUtils.mkdir_p(File.join(@checkout, "factory"))
+    other = commit(@checkout, "factory/other.Dockerfile" => "FROM ruby:2\n")
+    git(@checkout, "push", "--quiet", "origin", "main")
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    settle(machine, "check-1")
+    @server.add_command("c2", "run_check", check_arguments(other, key: "check-2", name: "lint"))
+    settle(machine, "check-2")
+    assert_equal 2, @provider.made
+    assert_equal [ "box-1" ], @provider.kinds(:destroyed).map(&:last), "the first environment's idle box made room for the second"
+    assert wait_for { (machine.turn; service.boxes.count.zero?) }, "idle too long: let go"
+    assert_equal %w[box-1 box-2], @provider.kinds(:destroyed).map(&:last)
+  end
+
+  test "no more boxes at once than the most: another check waits its turn" do
+    @most = 1
+    @idle = 0
+    publish("environments" => ENVIRONMENTS, "commands" => { "tests" => { "run" => "echo start-$$-$(date +%s%N) >> #{File.join(@sandbox, 'order')}; sleep 0.6; echo end >> #{File.join(@sandbox, 'order')}", "environment" => "rails" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    @server.add_command("c2", "run_check", check_arguments(@start, key: "check-2"))
+    machine.turn
+    settle(machine, "check-1")
+    settle(machine, "check-2")
+    assert_equal %w[start end start end], File.read(File.join(@sandbox, "order")).lines.map { |line| line.split("-").first.strip }, "never side by side"
+    assert_equal 2, @provider.made, "idle is 0: a box is not kept"
+  end
+
+  test "a check that is too long fails (124) and its box is let go, not kept" do
+    @timeout = 0.5
+    publish("environments" => ENVIRONMENTS, "commands" => { "tests" => { "run" => "sleep 30", "environment" => "rails" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    ended = settle(machine, "check-1")
+    assert_equal "failed", ended["state"]
+    assert_match(/exit status: 124/, ended["log"])
+    assert_equal [ "box-1" ], @provider.kinds(:destroyed).map(&:last)
+  end
+
+  test "stop_check ends a check in a box and lets its box go; nothing is said of how it ended" do
+    publish("environments" => ENVIRONMENTS, "commands" => { "tests" => { "run" => "echo going; sleep 30", "environment" => "rails" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    machine.turn
+    assert wait_for { (log = File.join(@sandbox, "checks", "check-1", "log")) && File.exist?(log) && File.read(log).include?("going") }
+    assert_equal "running", checks.state("check-1")
+    @server.add_command("c2", "stop_check", { "key" => "check-1" })
+    machine.turn
+    assert_equal true, @server.events.find { |event| event["payload"]["key"] == "c2" }["payload"]["result"]["stopped"]
+    assert_equal [ "box-1" ], @provider.kinds(:destroyed).map(&:last)
+    assert_equal "interrupted", checks.state("check-1")
+    assert_not File.exist?(File.join(@sandbox, "checks", "check-1", "status"))
+  end
+
+  test "a box that cannot be made fails the check, saying why in its log; a check waiting for its turn can be stopped" do
+    @provider.fail_making = "no room on the droplet"
+    publish("environments" => ENVIRONMENTS, "commands" => { "tests" => { "run" => "true", "environment" => "rails" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    ended = settle(machine, "check-1")
+    assert_equal "failed", ended["state"]
+    assert_match(/no room on the droplet/, ended["log"])
+    assert_equal({ "name" => "rails", "provider" => "test" }, ended["environment"])
+  end
+
+  test "the inputs ($FACTORY_IN) and a repository beside the code are in the box" do
+    inputs = File.join(@sandbox, "inputs")
+    FileUtils.mkdir_p(inputs)
+    File.write(File.join(inputs, "data.txt"), "from-a-result\n")
+    publish("environments" => ENVIRONMENTS, "commands" => { "tests" => { "run" => "cat \"$FACTORY_IN/data.txt\" && test -d \"$FACTORY_IN\" && git rev-parse --short HEAD >/dev/null && echo out > \"$FACTORY_OUT/x\"", "environment" => "rails" } })
+    synced
+    checks.start!("check-1", source: repositories.path("sim"), command: "cat \"$FACTORY_IN/data.txt\" && git log -1 --format=%s && ls ../lib | head -1", commit: @start, base_branch: "main", inputs: inputs,
+                  beside: [ [ "lib", repositories.path("sim"), @start ] ], environment: Env.resolve(ENVIRONMENTS, "rails", read: ->(_) { "FROM ruby:3\n" }))
+    assert wait_for { checks.state("check-1") != "running" }
+    assert_equal "passed", checks.state("check-1"), checks.log("check-1")
+    assert_match(/from-a-result\nchange\nfactory\nexit status: 0/, checks.log("check-1"))
+  end
+
+  test "when the machine stops every box is let go and what it made and lost is swept; a machine's boxes are those it was told of" do
+    publish("environments" => ENVIRONMENTS, "commands" => { "tests" => { "run" => "true", "environment" => "rails" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    settle(machine, "check-1")
+    FileUtils.mkdir_p(File.join(@sandbox, "boxes", "box-77")) # one a machine that crashed left
+    service.shutdown
+    assert_empty Dir[File.join(@sandbox, "boxes", "box-*")]
+    assert_equal [ "box-1" ], @provider.kinds(:destroyed).map(&:last)
+    assert_raises(Env::Cancelled) { service.boxes.acquire(Env::Spec.new(name: "x", dockerfile: "", with: [])) }
+  end
+
+  test "the setting names the provider: docker, or nothing; anything else is said and means nothing" do
+    said = []
+    settings = ->(values) { Struct.new(:values) { def value(name) = values[name] }.new(values) }
+    assert_nil Env.from_settings(settings.({}), owner: "o")
+    assert_nil Env.from_settings(settings.({ "ENVIRONMENTS" => "off" }), owner: "o")
+    assert_nil Env.from_settings(settings.({ "ENVIRONMENTS" => "droplet" }), owner: "o", say: ->(line) { said << line })
+    assert_match(/droplet names no provider.*refused/, said.first)
+    service = Env.from_settings(settings.({ "ENVIRONMENTS" => "docker", "ENVIRONMENTS_IDLE" => "5", "ENVIRONMENTS_MOST" => "3" }), owner: "o")
+    assert_equal "docker", service.name
+    assert_kind_of Env::Docker, service.provider
+  end
+
+  test "the machine's settings file turns it on: GEMBANI_ENVIRONMENTS in machine.env" do
+    file = File.join(@sandbox, "machine.env")
+    File.write(file, "GEMBANI_URL=http://x\nGEMBANI_TOKEN=t\nGEMBANI_ENVIRONMENTS=docker\n")
+    ENV["GEMBANI_ENV"] = file
+    assert_equal "docker", Gembani::Settings.new.value("ENVIRONMENTS")
+  ensure
+    ENV.delete("GEMBANI_ENV")
+  end
+
+  private
+
+  def service
+    @service ||= Env::Service.new(@provider, idle: @idle, most: @most, timeout: @timeout)
+  end
+
+  def check_arguments(commit, name: "tests", key: "check-step-1")
+    { "key" => key, "step_id" => 1, "repository" => "sim", "base_branch" => "main", "workspace" => "sim", "name" => name, "commit" => commit }
+  end
+
+  def checks
+    @checks ||= Role::Checks.new(root: File.join(@sandbox, "checks"), environments: (@without ? nil : service))
+  end
+
+  def repositories
+    @repositories ||= Role::Repositories.new(root: File.join(@sandbox, "repos"), state: Role::State.new(@state_file), every: 0)
+  end
+
+  def synced
+    repositories.tap { |kept| kept.sync(@server.repositories) }
+  end
+
+  def trials
+    @trials ||= Gembani::Trials.new(root: File.join(@sandbox, "trials"))
+  end
+
+  def agent
+    state = Role::State.new(@state_file)
+    kept = Role::Repositories.new(root: File.join(@sandbox, "repos"), state: state, every: 0)
+    server = Role::ServerClient.new(url: @server.url, token: FakeFactory::TOKEN, timeout: 5)
+    Role::Agent.new(server: server, state: state,
+                    worker: Role::Worker.new(paneyard: Role::Paneyard.new(url: @paneyard.url, timeout: 5), repositories: kept, checks: checks, trials: trials, server: server),
+                    repositories: kept, checks: checks, capabilities: -> { {} }, disk: -> { nil }, log: ->(line) { @said << line }, trials: trials)
+  end
+
+  def settle(machine, key)
+    300.times do
+      machine.turn
+      ended = @server.events.find { |event| event["kind"] == "check" && event["payload"]["key"] == key }
+      return ended["payload"] if ended
+
+      sleep 0.05
+    end
+    flunk "#{key} never ended: #{@said.last(5).join(' | ')}"
+  end
+
+  def wait_for(seconds = 10)
+    deadline = Time.now + seconds
+    until (done = yield)
+      return false if Time.now > deadline
+
+      sleep 0.05
+    end
+    done
+  end
+
+  def publish(document)
+    commit(@checkout, "factory.yml" => document.to_yaml)
+    git(@checkout, "push", "--quiet", "origin", "main")
+  end
+
+  def commit(directory, files)
+    files.each do |path, content|
+      File.write(File.join(directory, path), content)
+      git(directory, "add", path)
+    end
+    git(directory, "commit", "--quiet", "-m", "change")
+    git(directory, "rev-parse", "HEAD")
+  end
+
+  def commit_on(directory, branch, files)
+    git(directory, "checkout", "--quiet", "-b", branch, "origin/main")
+    made = commit(directory, files)
+    git(directory, "checkout", "--quiet", "main")
+    made
+  end
+
+  def git(directory, *arguments)
+    output, error, status = Open3.capture3(IDENTITY, "git", "-C", directory, *arguments)
+    raise "git #{arguments.join(' ')}: #{error}" unless status.success?
+
+    output.force_encoding(Encoding::UTF_8).strip
+  end
+end

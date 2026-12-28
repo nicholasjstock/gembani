@@ -1,0 +1,30 @@
+says: an environment that names no image refuses the check, and nothing is started
+since: "2.28"
+needs: [environments]
+world:
+  environments: test
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+  workspace: { paneyard/job-1: change }
+  origin:
+    sim:
+      main: base
+      factory.yml:
+        environments: { rails: { cpus: 2 } }
+        commands: { tests: { run: 'true', environment: rails } }
+command:
+  op: run_check
+  arguments: { key: $key, step_id: 1, repository: sim, base_branch: main, workspace: sim, name: tests, commit: change }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: 'command tests: the environment rails names no image: `image:` is the path of a Dockerfile in the repository; the check was not run'
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

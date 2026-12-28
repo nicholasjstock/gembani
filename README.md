@@ -464,6 +464,35 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
   and state. What GitHub refuses is the `error`, in its words after the command: `gh pr merge: <what gh said>`. Capabilities say `pull_requests: true` and
   `gh.login` (`gh api user --jq .login`, read each time capabilities are; null when `gh` is not signed in or GitHub does not say). Whether that login is the
   person's own is the server's check: the agent only reports it.
+- **A check in a box** (2.28, not yet generally available). A command in `factory.yml` may name an environment, and its check then runs in a box a provider makes for it
+  instead of on the machine, next to others that do not share it:
+
+  ```yaml
+  environments:
+    rails:
+      image: factory/environments/rails.Dockerfile   # a Dockerfile of the repository, read where factory.yml is read (origin's base branch, or a trial's source)
+      with: [ postgres:16 ]                          # images that run beside it, reached from it by their names (postgres)
+      cpus: 8
+      memory: 16                                     # GB
+  commands:
+    tests: { run: bin/rails test, environment: rails }
+    deploy: bin/deploy                               # a string, as ever: no environment, runs on the machine
+  ```
+
+  A command is a string or a map with `run` and `environment`. An environment the file does not declare, a key it does not know or a missing Dockerfile refuses that check in plain
+  words, and nothing is started. The file names no provider, price, token or host: the machine does. It is only for a machine that switches it on, `GEMBANI_ENVIRONMENTS=docker` in
+  `machine.env` (off by default; `GEMBANI_ENVIRONMENTS_IDLE` seconds a box is kept for the next check of the same environment, 300; `GEMBANI_ENVIRONMENTS_MOST` boxes at once, 2: more
+  checks wait their turn). Then, and while Docker answers, the machine reports the capability `environments` (`{provider: "docker"}`); on any other machine a `run_check` for such a
+  command is refused, saying how to switch it on, and never runs on the machine itself. A command with no environment runs as before everywhere.
+
+  The boundary is `MachineRole::Environments::Provider` and `Box`: make a box for an environment (the image built or reused, keyed by the Dockerfile's SHA-256; started, answering),
+  `start_check` (its `with` images beside it, one network of the check's own), `put` the scratch clones and `$FACTORY_IN` in, `run` the command (`$FACTORY_OUT`, the exit code and the
+  timeout as on the machine), `fetch` `$FACTORY_OUT` back, `end_check`, `destroy`. Everything above it is the same for every provider; a droplet over ssh is one more class. The
+  `docker` provider runs a container per box (cpus and memory as limits), publishes nothing, shares no host PID namespace, docker socket or directory, and builds an image from the
+  Dockerfile alone (no build context). Its containers and networks are named `gembani-box-`, `gembani-with-`, `gembani-net-`, `gembani-idle-` and labelled
+  `io.gembani.machine=<owner>`; they are removed when let go, when `gembani work` stops and when it starts and finds some of its own, and nothing else (no other container, network or
+  image) is touched. A `with` image gets `POSTGRES_HOST_AUTH_METHOD=trust` (its network is the check's own and nothing is published). The `check` event, and what `started` answers,
+  say `environment: {name, provider}`, and the event also `box` and `ready_seconds` (the box made or found kept, and the check's own place up); see `wire/README.md`.
 - **The skill** (2.5). The server serves a skill at `/client/skills/gembani`: how an agent works with Factory.
   `setup` and `skill` install it for Claude Code, and for Codex where Codex is; `update` refreshes it. A copy
   you changed or made is left as it is. The skill's text is in the Factory server's repository (Lab), not in this one.
@@ -722,7 +751,7 @@ this way.
 
 `GEMBANI_URL` and `GEMBANI_TOKEN` override the machine's file; `GEMBANI_ENV`, `GEMBANI_SOURCE`,
 `GEMBANI_PREVIEWS` and `GEMBANI_CHECKOUTS` name other places for the file, the source copies, the previews and the
-checkouts.
+checkouts. `GEMBANI_ENVIRONMENTS` (`docker`), `GEMBANI_ENVIRONMENTS_IDLE` and `GEMBANI_ENVIRONMENTS_MOST` (2.28) are read from the environment or `machine.env`.
 
 ## The old name
 

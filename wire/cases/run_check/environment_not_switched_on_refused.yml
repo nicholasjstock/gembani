@@ -1,0 +1,31 @@
+says: a command that names an environment is refused on a machine that provides none, and is not run on the machine itself
+since: "2.28"
+world:
+  commits:
+    base:
+      files:
+        "README.md": "x\n"
+        "factory/environments/rails.Dockerfile": "FROM ruby:3\n"
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+  workspace: { paneyard/job-1: change }
+  origin:
+    sim:
+      main: base
+      factory.yml:
+        environments: { rails: { image: factory/environments/rails.Dockerfile } }
+        commands: { tests: { run: 'touch ../ran-on-the-machine', environment: rails } }
+command:
+  op: run_check
+  arguments: { key: $key, step_id: 1, repository: sim, base_branch: main, workspace: sim, name: tests, commit: change }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: command tests names the environment rails, which this machine does not provide (it is not switched on); the check was not run. To provide environments, set GEMBANI_ENVIRONMENTS=docker in this machine's machine.env (Docker must answer) and restart `gembani work`.
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

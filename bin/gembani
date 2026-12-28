@@ -46,7 +46,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.27"
+  VERSION = "2.28"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -1394,11 +1394,24 @@ module Gembani
     # What the copy's `commands:` say `name` runs, or nil when it names none. Nothing else of
     # the copy is read: no fall back to origin's base branch, nor to this machine's own file.
     def self.command_in(text, name)
+      entry_in(text, name)&.[]("run")
+    end
+
+    # The same command as the machine reads them (MachineRole::Environments.command): { "run", "environment"? }, or a "problem".
+    def self.entry_in(text, name)
       require "yaml"
       document = YAML.safe_load(text)
       commands = document.is_a?(Hash) ? document["commands"] : nil
-      found = commands.is_a?(Hash) ? commands[name] : nil
-      found.is_a?(String) && !found.strip.empty? ? found : nil
+      commands.is_a?(Hash) ? MachineRole::Environments.command(commands[name]) : nil
+    rescue StandardError
+      nil
+    end
+
+    # The `environments:` of a copy, as it says them.
+    def self.environments_in(text)
+      require "yaml"
+      document = YAML.safe_load(text)
+      document.is_a?(Hash) ? document["environments"] : nil
     rescue StandardError
       nil
     end
@@ -4593,7 +4606,7 @@ module Gembani
       # `bundled`: the commit of gembani's own Paneyard when that is the one `paneyard`
       # reaches (`gembani work`, GEMBANI_PANEYARD_BUNDLED), else nil: the server then knows
       # its jobs go to that Paneyard, process backend only.
-      def discover(paneyard: Paneyard.new(timeout: 5), bundled: MachineRole.presence(ENV["GEMBANI_PANEYARD_BUNDLED"]))
+      def discover(paneyard: Paneyard.new(timeout: 5), bundled: MachineRole.presence(ENV["GEMBANI_PANEYARD_BUNDLED"]), environments: nil)
         found = TOOLS.map { |name, command| [ name, { "version" => first_line(*command) } ] }.to_h
         found["gh"]["signed_in"] = succeeds?("gh", "auth", "status") if found["gh"]["version"]
         # The GitHub login `gh` is signed in as here (nil: none). The server sends a person's PR operations only to a machine whose login is theirs.
@@ -4623,6 +4636,9 @@ module Gembani
         found["edit_pr"] = true
         # close_pr: a PR of a run's own branch closed with a comment, with this machine's own `gh` login (PullRequests#close_pr).
         found["close_pr"] = true
+        # environments: commands that name an environment run in a box this provider makes (Environments); reported only when
+        # this machine switched them on (GEMBANI_ENVIRONMENTS) and the provider answers now.
+        found["environments"] = { "provider" => environments.name } if environments && environments.unavailable.nil?
         found
       end
 
@@ -4741,9 +4757,25 @@ module Gembani
       # What a repository's named commands run, and who says so: from factory.yml on origin's
       # base branch (so only what went through the repository's own review), else this
       # machine's own file. Never from the server. { name => { "run" =>, "from" => "repository" | "machine" } }
+      # A command that names an environment says so (`environment`); one that is wrong says what (`problem`).
       def commands(name, base_branch)
-        local = local_commands_for(name).map { |command, text| [ command, { "run" => text, "from" => "machine" } ] }.to_h
-        local.merge(repository_commands(name, base_branch).map { |command, text| [ command, { "run" => text, "from" => "repository" } ] }.to_h)
+        local = local_commands_for(name).map { |command, entry| [ command, entry.merge("from" => "machine") ] }.to_h
+        local.merge(repository_commands(name, base_branch).map { |command, entry| [ command, entry.merge("from" => "repository") ] }.to_h)
+      end
+
+      # The `environments:` of factory.yml on origin's base branch, as it says them (Environments.resolve reads them).
+      def environments(name, base_branch)
+        document = commands_document(name, base_branch)
+        document.is_a?(Hash) ? document["environments"] : nil
+      rescue Error, Psych::Exception
+        nil
+      end
+
+      # A file of the repository (a Dockerfile) as origin's base branch has it, the commit factory.yml is read at; nil when absent.
+      def file_at_base(name, base_branch, file)
+        git(path(name), "cat-file", "blob", "refs/remotes/origin/#{base_branch}:#{file}")
+      rescue Error
+        nil
       end
 
       # What a repository's services are, from factory.yml on origin's base branch only (the
@@ -4987,7 +5019,7 @@ module Gembani
         commands = document.is_a?(Hash) ? document["commands"] : nil
         return {} unless commands.is_a?(Hash)
 
-        commands.select { |command, text| command.to_s.match?(COMMAND_NAME) && text.is_a?(String) && !MachineRole.blank?(text) }.map { |command, text| [ command.to_s, text ] }.to_h
+        commands.map { |command, value| [ command.to_s, command.to_s.match?(COMMAND_NAME) ? Environments.command(value) : nil ] }.reject { |_, entry| entry.nil? }.to_h
       end
 
       # Origin's branches now, fetched into the clone if any moved; those asked about.
@@ -5455,6 +5487,780 @@ module Gembani
       end
     end
 
+    # Environments: a command that names one runs in a box a provider makes for it, not on this machine.
+    # factory.yml says what the command needs, and nothing of where it runs:
+    #
+    #   environments:
+    #     rails: { image: factory/environments/rails.Dockerfile, with: [ postgres:16 ], cpus: 8, memory: 16 }
+    #   commands:
+    #     tests: { run: bin/rails test, environment: rails }
+    #
+    # Everything above a Provider is the same for every provider (Service, Boxes, Check); a provider is one class
+    # that implements Provider and Box. `Docker` is the first (containers on this machine). A provider that reaches
+    # a droplet over ssh implements the same methods: make (build or reuse the image there, start it, wait until it
+    # answers), start_check, put (copy in), run (over ssh), fetch (copy back), end_check, destroy.
+    module Environments
+      class Error < StandardError; end
+      # A check's environment cannot be used: said in plain words, nothing started.
+      class Refused < Error; end
+      # Something went wrong while a check was in a box: it fails, with this in its log.
+      class Failed < Error; end
+      class Cancelled < Error; end
+
+      COMMAND_KEYS = %w[run environment].freeze
+      KEYS = %w[image with cpus memory].freeze
+      IMAGE_REFERENCE = %r{\A[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,200}\z}.freeze
+      DOCKERFILE_BYTES = 1024 * 1024
+
+      # What a command is, from what factory.yml says it is: a string runs on the machine; a map has `run` and
+      # perhaps `environment`. nil for what is no command at all (as it always was); a "problem" for a map that is
+      # wrong, which refuses the check when it is asked for.
+      def self.command(value)
+        return (MachineRole.blank?(value) ? nil : { "run" => value }) if value.is_a?(String)
+        return nil unless value.is_a?(Hash)
+
+        unknown = value.keys.map(&:to_s) - COMMAND_KEYS
+        return { "problem" => "it has a key factory.yml does not know: #{unknown.join(', ')} (a command takes #{COMMAND_KEYS.join(' and ')})" } unless unknown.empty?
+        return { "problem" => "it has no `run`: the command line to run" } unless value["run"].is_a?(String) && !MachineRole.blank?(value["run"])
+
+        wanted = value["environment"]
+        return { "run" => value["run"] } if wanted.nil?
+        return { "problem" => "its `environment` is not a name (the name of an entry of `environments:`)" } unless wanted.is_a?(String) && !MachineRole.blank?(wanted)
+
+        { "run" => value["run"], "environment" => wanted }
+      end
+
+      # What a box is made from.
+      Spec = Struct.new(:name, :dockerfile, :path, :with, :cpus, :memory, keyword_init: true) do
+        def sha256
+          Digest::SHA256.hexdigest(dockerfile)
+        end
+
+        # Boxes with the same signature are interchangeable.
+        def signature
+          [ sha256, cpus, memory ]
+        end
+      end
+
+      # The environment `name` of a factory.yml's `environments:` (`declared`, as read), as a Spec. `read` gives the
+      # text of a file of the repository, at the same commit as factory.yml was read from (nil: there is none).
+      def self.resolve(declared, name, read:)
+        declared = {} unless declared.is_a?(Hash)
+        entry = declared[name]
+        if entry.nil?
+          known = declared.keys.map(&:to_s)
+          raise Refused, "the environment #{name} is not declared: factory.yml has no `environments:` entry of that name#{" (it declares #{known.join(', ')})" unless known.empty?}"
+        end
+        raise Refused, "the environment #{name} is not a map of #{KEYS.join(', ')}" unless entry.is_a?(Hash)
+
+        unknown = entry.keys.map(&:to_s) - KEYS
+        raise Refused, "the environment #{name} has a key factory.yml does not know: #{unknown.join(', ')} (it takes #{KEYS.join(', ')})" unless unknown.empty?
+
+        path = entry["image"]
+        raise Refused, "the environment #{name} names no image: `image:` is the path of a Dockerfile in the repository" unless path.is_a?(String) && !MachineRole.blank?(path)
+        if path.start_with?("/") || path.split("/").any? { |part| part == ".." || part.empty? } || path.match?(/[\0\n]/)
+          raise Refused, "the image of the environment #{name} (#{path.inspect}) is not a path inside the repository"
+        end
+
+        text = read.call(path)
+        raise Refused, "the environment #{name}: the Dockerfile #{path} is not in the repository where factory.yml was read" if text.nil?
+        raise Refused, "the environment #{name}: the Dockerfile #{path} is over #{DOCKERFILE_BYTES} bytes" if text.bytesize > DOCKERFILE_BYTES
+
+        with = entry["with"].nil? ? [] : entry["with"]
+        unless with.is_a?(Array) && with.all? { |image| image.is_a?(String) && image.match?(IMAGE_REFERENCE) }
+          raise Refused, "the `with` of the environment #{name} is not a list of images (postgres:16, say)"
+        end
+        { "cpus" => 256, "memory" => 4096 }.each do |key, most|
+          value = entry[key]
+          next if value.nil? || (value.is_a?(Numeric) && value.positive? && value <= most)
+
+          raise Refused, "`#{key}` of the environment #{name} must be a number above 0 and at most #{most}#{' (GB)' if key == 'memory'}"
+        end
+        Spec.new(name: name, dockerfile: text, path: path, with: with, cpus: entry["cpus"], memory: entry["memory"])
+      end
+
+      # The name a `with` image is reached by from the box: postgres:16 is `postgres`.
+      def self.alias_of(image)
+        image.split("@").first.split("/").last.split(":").first
+      end
+
+      # Runs a command and says [ its output, whether it succeeded ]; ended after `timeout` seconds.
+      def self.capture(argv, input: nil, timeout: 60)
+        Open3.popen2e(*argv) do |stdin, out, waiter|
+          Thread.new do
+            begin
+              stdin.write(input) if input
+              stdin.close
+            rescue SystemCallError, IOError
+              nil
+            end
+          end
+          reader = Thread.new do
+            begin
+              out.read
+            rescue IOError
+              ""
+            end
+          end
+          unless waiter.join(timeout)
+            begin
+              Process.kill("KILL", waiter.pid)
+            rescue SystemCallError
+              nil
+            end
+            waiter.join
+            return [ "#{argv.first(2).join(' ')} did not end in #{timeout} seconds", false ]
+          end
+          [ MachineRole.utf8(reader.value), waiter.value.success? ]
+        end
+      rescue SystemCallError => error
+        [ "#{argv.first}: #{error.message}", false ]
+      end
+
+      # What a provider is. It makes boxes, and finds and removes the ones this machine made before.
+      class Provider
+        # "docker", "ssh", ...: said as the provider of the `environments` capability, and on each check's event.
+        def name
+          raise NotImplementedError
+        end
+
+        # nil when it can make a box now, else why it cannot, in plain words.
+        def unavailable
+          raise NotImplementedError
+        end
+
+        # A box for the environment (a Spec): the image built or reused (keyed by the Dockerfile's SHA-256), started
+        # with the cpus and memory it asks for, and answering: ready to take a check. A Box.
+        def make(_spec)
+          raise NotImplementedError
+        end
+
+        # Removes the boxes and networks this machine made and has lost track of; how many.
+        def sweep
+          0
+        end
+      end
+
+      # A box, one check at a time (the Boxes keep it for the next one when it is clean).
+      class Box
+        # What makes boxes interchangeable (Spec#signature): set by the provider that made it.
+        attr_accessor :signature
+
+        # What the check's event names the box by.
+        def id
+          raise NotImplementedError
+        end
+
+        # A place for one check, with the `with` images (their names) running beside the box and reachable from it by
+        # name, each check with databases of its own. The check's directory in the box, as the command sees it.
+        def start_check(_key, with:)
+          raise NotImplementedError
+        end
+
+        # Copies a file or directory of this machine into the check's directory, as `name`.
+        def put(_local, _name)
+          raise NotImplementedError
+        end
+
+        # Runs the shell text in the check's directory `chdir` (a name there), its output appended to the file `log`;
+        # waits; the exit code (an Integer). Another thread may call interrupt.
+        def run(_text, env:, chdir:, log:)
+          raise NotImplementedError
+        end
+
+        # Ends what run is running, at once. The box is not used again.
+        def interrupt; end
+
+        # Copies what is at `name` in the check's directory into the directory `local`.
+        def fetch(_name, _local)
+          raise NotImplementedError
+        end
+
+        # Ends the check's place: its `with` images, its network, its files.
+        def end_check; end
+
+        # Whether it can take another check as it is now.
+        def reusable?
+          false
+        end
+
+        def destroy; end
+      end
+
+      # The boxes of one provider: at most `most` at once (checks wait their turn), kept `idle` seconds after a check
+      # for the next one of the same environment.
+      class Boxes
+        Entry = Struct.new(:box, :signature, :since)
+
+        def initialize(provider, idle:, most:, clock: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) })
+          @provider = provider
+          @idle = idle
+          @most = [ most, 1 ].max
+          @clock = clock
+          @lock = Mutex.new
+          @wake = ConditionVariable.new
+          @free = []
+          @busy = []
+          @making = 0
+          @closed = false
+        end
+
+        def count
+          @lock.synchronize { @free.size + @busy.size + @making }
+        end
+
+        # A box for the spec: one kept for it, a new one while there is room, else it waits (and raises Cancelled when
+        # `cancelled` says so). [ box, seconds it took to make it (0 for one kept) ].
+        def acquire(spec, cancelled: -> { false })
+          loop do
+            gone = []
+            made = false
+            found = @lock.synchronize do
+              raise Cancelled, "the machine is stopping" if @closed
+              raise Cancelled, "the check was stopped" if cancelled.call
+
+              gone.concat(expired)
+              entry = @free.find { |each| each.signature == spec.signature }
+              if entry
+                @free.delete(entry)
+                @busy << entry.box
+                entry.box
+              elsif @free.size + @busy.size + @making < @most
+                @making += 1
+                made = true
+                nil
+              elsif (other = @free.shift)
+                gone << other.box
+                nil
+              else
+                @wake.wait(@lock, 0.5)
+                nil
+              end
+            end
+            gone.each { |box| let_go(box) }
+            return [ found, 0.0 ] if found
+            next unless made
+
+            began = @clock.call
+            begin
+              box = @provider.make(spec)
+            rescue StandardError
+              @lock.synchronize { @making -= 1; @wake.broadcast }
+              raise
+            end
+            @lock.synchronize do
+              @making -= 1
+              @busy << box
+            end
+            return [ box, @clock.call - began ]
+          end
+        end
+
+        # The check is over with the box: kept for the next one (`keep`, and only for the idle window), or let go.
+        def release(box, keep:)
+          kept = keep && @idle.positive? && !@closed
+          @lock.synchronize do
+            @busy.delete(box)
+            @free << Entry.new(box, box.signature, @clock.call) if kept
+            @wake.broadcast
+          end
+          let_go(box) unless kept
+        end
+
+        # Lets go of the boxes kept longer than the idle window.
+        def tidy
+          gone = @lock.synchronize { expired }
+          gone.each { |box| let_go(box) }
+          @lock.synchronize { @wake.broadcast } unless gone.empty?
+        end
+
+        # Every box, kept or at work, is let go; nothing is made after.
+        def close
+          all = @lock.synchronize do
+            @closed = true
+            list = @free.map(&:box) + @busy
+            @free.clear
+            @busy.clear
+            @wake.broadcast
+            list
+          end
+          all.each { |box| let_go(box) }
+        end
+
+        private
+
+        # Called with the lock held: takes out of @free what has waited too long.
+        def expired
+          now = @clock.call
+          late = @free.select { |entry| now - entry.since >= @idle }
+          @free -= late
+          late.map(&:box)
+        end
+
+        def let_go(box)
+          box.interrupt
+          box.destroy
+        rescue StandardError
+          nil
+        end
+      end
+
+      # What the machine holds of environments: the provider, its boxes, and the checks running in them.
+      class Service
+        attr_reader :provider, :timeout
+
+        def initialize(provider, idle: 300, most: 2, timeout: nil)
+          @provider = provider
+          @boxes = Boxes.new(provider, idle: idle, most: most)
+          @timeout = timeout
+          @running = {}
+          @lock = Mutex.new
+        end
+
+        attr_reader :boxes
+
+        def name
+          provider.name
+        end
+
+        def unavailable
+          provider.unavailable
+        end
+
+        def sweep
+          provider.sweep
+        end
+
+        def tidy
+          @boxes.tidy
+        end
+
+        def running?(key)
+          @lock.synchronize { @running[key]&.alive? } || false
+        end
+
+        def start(key, check)
+          @lock.synchronize { @running[key] = check }
+          check.start
+        end
+
+        def forget(key)
+          @lock.synchronize { @running.delete(key) }
+        end
+
+        # Ends the check; true when it was running.
+        def cancel(key)
+          check = @lock.synchronize { @running[key] }
+          check ? check.cancel : false
+        end
+
+        # The machine stops: every check in a box ends, every box goes, and what this machine made and lost goes too.
+        def shutdown
+          @lock.synchronize { @running.values }.each(&:cancel)
+          @boxes.close
+          sweep
+        end
+      end
+
+      # The first provider: Docker on this machine. One container per box from an image built from the Dockerfile
+      # (tagged by its SHA-256, so it is built once per change), the cpus and memory as limits; the `with` images of a
+      # check run on a network of that check's own, with nothing published to the host. No host PID namespace, no
+      # docker socket and no host directory is given to a box. What it makes is named gembani-<kind>-<owner>-... and
+      # labelled io.gembani.machine=<owner>; it removes only what carries its owner's label, and never an image.
+      class Docker < Provider
+        LABEL = "io.gembani.machine"
+        IMAGE = "gembani-environment"
+        READY = 60
+        SERVICE_READY = 120
+
+        attr_reader :owner
+
+        def initialize(owner:, docker: "docker")
+          @owner = owner
+          @docker = docker
+          @building = Mutex.new
+          @networks = Mutex.new
+          @checked = nil
+        end
+
+        def name
+          "docker"
+        end
+
+        def unavailable
+          now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          return @why if @checked && now - @checked < 5
+
+          @checked = now
+          out, ok = call("info", "--format", "{{.ServerVersion}}", timeout: 8)
+          @why = ok ? nil : "Docker does not answer (#{MachineRole.cut(out.to_s.strip.lines.first.to_s.strip, 160)})"
+        end
+
+        def make(spec)
+          tag = image_for(spec)
+          idle = idle_network
+          name = "gembani-box-#{@owner}-#{SecureRandom.hex(4)}"
+          arguments = [ "run", "-d", "--init", "--name", name, "--label", "#{LABEL}=#{@owner}", "--label", "io.gembani.kind=box", "--network", idle, "--entrypoint", "tail" ]
+          arguments += [ "--cpus", spec.cpus.to_s ] if spec.cpus
+          arguments += [ "--memory", "#{(spec.memory * 1024).to_i}m", "--memory-swap", "#{(spec.memory * 1024).to_i}m" ] if spec.memory
+          out, ok = call(*arguments, tag, "-f", "/dev/null")
+          raise Failed, "docker could not start a box for #{spec.name}: #{MachineRole.cut(out.strip, 400)}" unless ok
+
+          box = DockerBox.new(self, name, idle)
+          box.signature = spec.signature
+          box.wait_ready
+          box
+        rescue Failed
+          call("rm", "-f", "-v", name) if name
+          raise
+        end
+
+        def sweep
+          found = 0
+          ids, ok = call("ps", "-aq", "--filter", "label=#{LABEL}=#{@owner}")
+          if ok && !ids.split.empty?
+            call("rm", "-f", "-v", *ids.split)
+            found += ids.split.size
+          end
+          nets, ok = call("network", "ls", "-q", "--filter", "label=#{LABEL}=#{@owner}")
+          if ok && !nets.split.empty?
+            call("network", "rm", *nets.split)
+            found += nets.split.size
+          end
+          found
+        end
+
+        def call(*arguments, input: nil, timeout: 120)
+          Environments.capture([ @docker, *arguments ], input: input, timeout: timeout)
+        end
+
+        # Where a box rests between checks: no way out and no neighbours.
+        def idle_network
+          name = "gembani-idle-#{@owner}"
+          @networks.synchronize do
+            _, there = call("network", "inspect", name)
+            unless there
+              out, ok = call("network", "create", "--internal", "--label", "#{LABEL}=#{@owner}", "--label", "io.gembani.kind=network", name)
+              raise Failed, "docker could not make a network: #{MachineRole.cut(out.strip, 300)}" unless ok
+            end
+          end
+          name
+        end
+
+        private
+
+        # The image of the Dockerfile, built when this machine has not built that one (no build context: the
+        # Dockerfile alone).
+        def image_for(spec)
+          tag = "#{IMAGE}:#{spec.sha256}"
+          @building.synchronize do
+            _, there = call("image", "inspect", tag)
+            unless there
+              out, ok = call("build", "--tag", tag, "--label", "#{LABEL}=#{@owner}", "-", input: spec.dockerfile, timeout: 3600)
+              raise Failed, "docker could not build #{spec.path}: #{MachineRole.cut(out.lines.last(12).join.strip, 1200)}" unless ok
+            end
+          end
+          tag
+        end
+      end
+
+      class DockerBox < Box
+        def initialize(provider, name, idle)
+          @provider = provider
+          @name = name
+          @idle = idle
+          @dead = false
+          @withs = []
+        end
+
+        def id
+          @name
+        end
+
+        # Until it answers; then what it starts with is what a clean box has.
+        def wait_ready
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + Docker::READY
+          until docker("exec", @name, "true", timeout: 10).last
+            raise Failed, "the box #{@name} did not answer in #{Docker::READY} seconds" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+
+            sleep 0.2
+          end
+          @user = docker("exec", @name, "sh", "-c", "echo $(id -u):$(id -g)").first.strip
+          @baseline = processes
+        end
+
+        def start_check(key, with:)
+          @dir = "/factory/#{key}"
+          @net = "gembani-net-#{@provider.owner}-#{SecureRandom.hex(4)}"
+          must("docker could not make the check's network", "network", "create", "--label", "#{Docker::LABEL}=#{@provider.owner}", "--label", "io.gembani.kind=network", @net)
+          must("docker could not connect the box", "network", "connect", @net, @name)
+          docker("network", "disconnect", @idle, @name)
+          with.each_with_index do |image, at|
+            name = "gembani-with-#{@provider.owner}-#{SecureRandom.hex(4)}"
+            @withs << name
+            must("docker could not start #{image} beside the box", "run", "-d", "--name", name, "--network", @net, "--network-alias", Environments.alias_of(image),
+                 "--label", "#{Docker::LABEL}=#{@provider.owner}", "--label", "io.gembani.kind=with", "-e", "POSTGRES_HOST_AUTH_METHOD=trust", image)
+          end
+          @withs.zip(with).each { |name, image| wait_service(name, image) }
+          must("docker could not make the check's directory", "exec", "-u", "0", @name, "sh", "-c", "mkdir -p #{@dir} && chown #{@user} #{@dir}")
+          @dir
+        end
+
+        def put(local, name)
+          must("docker could not copy #{name} into the box", "cp", local, "#{@name}:#{@dir}/#{name}")
+          must("docker could not give #{name} to the box's user", "exec", "-u", "0", @name, "chown", "-R", @user, "#{@dir}/#{name}")
+        end
+
+        def run(text, env:, chdir:, log:)
+          argv = [ "docker", "exec", "-w", "#{@dir}/#{chdir}" ]
+          env.each { |key, value| argv += [ "-e", "#{key}=#{value}" ] unless value.nil? }
+          @pid = Process.spawn(*argv, @name, "sh", "-c", text, in: File::NULL, out: [ log, "a" ], err: [ :child, :out ], pgroup: true)
+          _, status = Process.wait2(@pid)
+          status.exitstatus || 128 + status.termsig.to_i
+        end
+
+        # The container is killed, and with it whatever the check started.
+        def interrupt
+          @dead = true
+          docker("kill", @name) if @pid
+        end
+
+        def fetch(name, local)
+          must("docker could not bring #{name} back", "cp", "#{@name}:#{@dir}/#{name}/.", local)
+        end
+
+        def end_check
+          docker("rm", "-f", "-v", *@withs) unless @withs.empty?
+          @withs = []
+          if @net
+            @dead = true unless docker("network", "connect", @idle, @name).last
+            docker("network", "disconnect", @net, @name)
+            docker("network", "rm", @net)
+            @net = nil
+          end
+          @dead = true unless docker("exec", "-u", "0", @name, "rm", "-rf", @dir).last if @dir
+        end
+
+        # Nothing but what it started with is running in it (given a moment for what has just ended to be gone).
+        def reusable?
+          return false if @dead
+
+          10.times do
+            return true if processes == @baseline
+
+            sleep 0.2
+          end
+          false
+        end
+
+        def destroy
+          docker("rm", "-f", "-v", *@withs) unless @withs.empty?
+          docker("rm", "-f", "-v", @name)
+          docker("network", "rm", @net) if @net
+        end
+
+        private
+
+        def docker(*arguments, timeout: 120)
+          @provider.call(*arguments, timeout: timeout)
+        end
+
+        def must(said, *arguments)
+          out, ok = docker(*arguments)
+          raise Failed, "#{said}: #{MachineRole.cut(out.strip, 400)}" unless ok
+
+          out
+        end
+
+        def processes
+          out, ok = docker("top", @name, "-eo", "pid")
+          ok ? out.lines.size : -1
+        end
+
+        # Running, and healthy when its image says how that is told.
+        def wait_service(name, image)
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + Docker::SERVICE_READY
+          loop do
+            out, ok = docker("inspect", "--format", "{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}", name)
+            state, health = out.split
+            raise Failed, "#{image} beside the box could not be inspected: #{MachineRole.cut(out.strip, 200)}" unless ok
+            return if state == "running" && (health.nil? || health == "healthy")
+
+            if %w[exited dead].include?(state) || health == "unhealthy"
+              raise Failed, "#{image} beside the box stopped: #{MachineRole.cut(docker('logs', '--tail', '10', name).first.strip, 400)}"
+            end
+            raise Failed, "#{image} beside the box was not ready in #{Docker::SERVICE_READY} seconds" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+
+            sleep 0.3
+          end
+        end
+      end
+
+      # One check in a box: its scratch clone (and the beside clones) made here, put into a box, run there with the
+      # contract a check has on the machine (the same timeout, $FACTORY_OUT, $FACTORY_IN, the exit code), the log and
+      # $FACTORY_OUT brought back, the box let go. It runs in a thread of the agent; `cancel` ends it.
+      class Check
+        def initialize(service:, directory:, spec:, source:, commit:, base_branch:, inputs:, beside:)
+          @service = service
+          @directory = directory
+          @spec = spec
+          @source = source
+          @commit = commit
+          @base = base_branch
+          @inputs = inputs
+          @beside = beside
+          @cancelled = false
+          @timed_out = false
+        end
+
+        def start
+          @thread = Thread.new { perform }
+          @thread.report_on_exception = false
+        end
+
+        def alive?
+          @thread&.alive?
+        end
+
+        # Stops it, and waits until the box is let go; true when it was running.
+        def cancel
+          return false unless alive?
+
+          @cancelled = true
+          @box&.interrupt
+          @thread.join(30)
+          true
+        end
+
+        private
+
+        def key
+          File.basename(@directory)
+        end
+
+        def file(name)
+          File.join(@directory, name)
+        end
+
+        def perform
+          code = nil
+          begin
+            stage
+            @box, made = @service.boxes.acquire(@spec, cancelled: -> { @cancelled })
+            began = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            @in_box = @box.start_check(key, with: @spec.with)
+            # How long the box took to be ready: made (or found kept), and the check's own place and its `with` images up.
+            record("box" => @box.id, "ready_seconds" => (made + Process.clock_gettime(Process::CLOCK_MONOTONIC) - began).round(3))
+            code = execute
+          rescue Cancelled
+            @cancelled = true
+          rescue StandardError => error
+            note(error.is_a?(Failed) || error.is_a?(Error) ? error.message : "#{error.class}: #{error.message}")
+            code = 2
+          ensure
+            leave
+          end
+          return if @cancelled
+
+          note("exit status: #{code}")
+          Gembani.write_file(file("status"), "#{code}\n")
+        ensure
+          @service.forget(key)
+        end
+
+        def execute
+          halt!
+          @box.put(file("stage/code"), "code")
+          @beside.each { |name, _, _| @box.put(file("stage/#{name}"), name) }
+          @box.put(@inputs, "in") if @inputs
+          @box.put(file("command.sh"), "command.sh")
+          FileUtils.mkdir_p(file("out"))
+          @box.put(file("out"), "out")
+          halt!
+          env = { "BASE" => @base, "COMMIT" => @commit, "CODE_DIR" => "#{@in_box}/code", "FACTORY_OUT" => "#{@in_box}/out",
+                  "FACTORY_IN" => (@inputs ? "#{@in_box}/in" : nil), "GIT_TERMINAL_PROMPT" => "0" }
+          watchdog = Thread.new do
+            sleep @service.timeout || Checks::TIMEOUT
+            @timed_out = true
+            @box.interrupt
+          end
+          code = begin
+            @box.run("sh ../command.sh", env: env, chdir: "code", log: file("log"))
+          ensure
+            watchdog.kill
+          end
+          halt!
+          code = 124 if @timed_out
+          FileUtils.rm_rf(file("out"))
+          FileUtils.mkdir_p(file("out"))
+          @box.fetch("out", file("out"))
+          code
+        end
+
+        def halt!
+          raise Cancelled, "the check was stopped" if @cancelled
+        end
+
+        # The box goes back: kept for the next check when it is clean, else let go. The scratch clones go.
+        def leave
+          FileUtils.rm_rf(file("stage"))
+          return unless @box
+
+          begin
+            @box.end_check
+          rescue StandardError
+            @broken = true
+          end
+          @service.boxes.release(@box, keep: !@cancelled && !@timed_out && !@broken && @box.reusable?)
+        end
+
+        def note(text)
+          File.open(file("log"), "a") { |out| out.puts(text) }
+        end
+
+        def record(more)
+          marker = JSON.parse(File.read(file("environment")))
+          Gembani.write_file(file("environment"), JSON.generate(marker.merge(more)))
+        end
+
+        # The scratch clones as a check on the machine makes them (a local clone, checked out at the commit, keeping
+        # origin's branches as remote-tracking refs), here, to be put into the box.
+        def stage
+          FileUtils.rm_rf(file("stage"))
+          FileUtils.mkdir_p(file("stage"))
+          clone(@source, file("stage/code"), @commit, "could not check out #{@commit}")
+          @beside.each { |name, from, at| clone(from, file("stage/#{name}"), at, "could not check out #{at} of #{name} beside the code") }
+          halt!
+        end
+
+        def clone(from, where, at, said)
+          _, ok = Environments.capture([ "git", "clone", "--quiet", "--no-checkout", from, where ])
+          _, ok = Environments.capture([ "git", "-C", where, "checkout", "--quiet", "--detach", at ]) if ok
+          raise Failed, said unless ok
+
+          Environments.capture([ "git", "-C", where, "fetch", "--quiet", "origin", "+refs/remotes/origin/*:refs/remotes/origin/*" ])
+          Environments.capture([ "git", "-C", where, "update-ref", "-d", "refs/remotes/origin/HEAD" ])
+          head, ok = Environments.capture([ "git", "--git-dir=#{from}", "symbolic-ref", "-q", "refs/remotes/origin/HEAD" ])
+          return unless ok && Environments.capture([ "git", "-C", where, "rev-parse", "--verify", "--quiet", head.strip ]).last
+
+          Environments.capture([ "git", "-C", where, "symbolic-ref", "refs/remotes/origin/HEAD", head.strip ])
+        end
+      end
+
+      # The provider the machine's settings name (GEMBANI_ENVIRONMENTS), as a Service; nil when none is switched on.
+      # `say` is told of a name this version has no provider for.
+      def self.from_settings(settings, owner:, say: ->(_) {})
+        wanted = settings.value("ENVIRONMENTS").to_s.strip.downcase
+        return nil if wanted.empty? || %w[off none false no 0].include?(wanted)
+        unless wanted == "docker"
+          say.call("GEMBANI_ENVIRONMENTS=#{wanted} names no provider this version has (docker is the one): checks that name an environment are refused")
+          return nil
+        end
+        whole = ->(name, default) { Integer(settings.value(name).to_s, exception: false) || default }
+        Service.new(Docker.new(owner: owner), idle: [ whole.call("ENVIRONMENTS_IDLE", 300), 0 ].max, most: [ whole.call("ENVIRONMENTS_MOST", 2), 1 ].max)
+      end
+    end
+
     # A repository's named command run on a commit, on this machine (Lab's MachineRole::Checks
     # and what it used of CheckCommand): in a scratch clone of the machine's own clone (`git
     # clone --shared`, which only reads it), checked out at that commit, in a process group of
@@ -5514,21 +6320,40 @@ module Gembani
         text.to_i.zero? ? "passed" : "failed"
       end
 
-      def initialize(root:)
+      # `environments`: the Environments::Service that runs checks which name an environment, when this machine
+      # provides them (nil: it provides none, and runs no such check).
+      def initialize(root:, environments: nil)
         require "shellwords"
         @root = root
+        @environments = environments
       end
 
+      attr_reader :environments
+
       def started?(key)
-        File.exist?(file(key, "pid")) || File.exist?(file(key, "status"))
+        File.exist?(file(key, "pid")) || File.exist?(file(key, "status")) || File.exist?(file(key, "environment"))
+      end
+
+      # Lets go of boxes kept idle too long.
+      def tidy
+        @environments&.tidy
+      end
+
+      # Where a check that ran in a box ran: { "name", "provider", "box", "ready_seconds" } (the last two once it had one), or nil.
+      def environment(key)
+        JSON.parse(File.read(file(key, "environment")))
+      rescue SystemCallError, JSON::ParserError
+        nil
       end
 
       # `source`: the machine's clone holding `commit`. `inputs`: the directory of the files it
       # takes ($FACTORY_IN), when it takes any.
-      def start!(key, source:, command:, commit:, base_branch:, serve: false, inputs: nil, beside: [])
+      def start!(key, source:, command:, commit:, base_branch:, serve: false, inputs: nil, beside: [], environment: nil)
         directory = directory(key)
         FileUtils.mkdir_p(directory)
-        FileUtils.rm_f([ file(key, "status"), file(key, "status.tmp"), file(key, "command.pid.tmp"), file(key, "log"), file(key, "pid"), file(key, "port"), file(key, "command.pid") ])
+        FileUtils.rm_f([ file(key, "status"), file(key, "status.tmp"), file(key, "command.pid.tmp"), file(key, "log"), file(key, "pid"), file(key, "port"), file(key, "command.pid"), file(key, "environment") ])
+        return start_in_box!(key, source: source, command: command, commit: commit, base_branch: base_branch, inputs: inputs, beside: beside, environment: environment) if environment
+
         Gembani.write_file(file(key, "port"), self.class.free_port.to_s) if serve
         File.write(file(key, "command.sh"), "#{command}\n")
         FileUtils.rm_rf(Array(File.read(file(key, "beside")).split("\n")).map { |name| file(key, name) }) if File.file?(file(key, "beside"))
@@ -5576,8 +6401,24 @@ module Gembani
         raise Error, error.message
       end
 
+      # A check in a box (Environments::Check) runs in a thread of this agent: its marker is the file `environment`.
+      def start_in_box!(key, source:, command:, commit:, base_branch:, inputs:, beside:, environment:)
+        raise Error, "this machine provides no environments" unless @environments
+
+        File.write(file(key, "command.sh"), "#{command}\n")
+        FileUtils.rm_rf(file(key, "out"))
+        Gembani.write_file(file(key, "environment"), JSON.generate("name" => environment.name, "provider" => @environments.name))
+        check = Environments::Check.new(service: @environments, directory: directory(key), spec: environment, source: source, commit: commit,
+                                        base_branch: base_branch, inputs: inputs, beside: beside)
+        @environments.start(key, check)
+      rescue SystemCallError => error
+        raise Error, error.message
+      end
+
       # "running", "passed", "failed" or "interrupted" (it stopped without saying).
       def state(key)
+        return ended(key) || (@environments&.running?(key) ? "running" : "interrupted") if File.exist?(file(key, "environment"))
+
         ended(key) || begin
           return "interrupted" unless File.exist?(file(key, "pid"))
 
@@ -5625,9 +6466,18 @@ module Gembani
       # something.
       def stop!(key)
         directory(key)
+        return stop_in_box!(key) if File.exist?(file(key, "environment"))
+
         stopped = File.exist?(file(key, "status")) ? false : [ file(key, "command.pid"), file(key, "pid") ].map { |pid_file| end_group(pid_file) }.any?
         FileUtils.rm_rf(file(key, "code"))
         FileUtils.rm_rf(File.read(file(key, "beside")).split("\n").map { |name| file(key, name) }) if File.file?(file(key, "beside"))
+        stopped
+      end
+
+      # A check in a box: cancelled, so its box is let go; true when it was running.
+      def stop_in_box!(key)
+        stopped = !ended(key) && @environments ? @environments.cancel(key) : false
+        FileUtils.rm_rf(file(key, "stage"))
         stopped
       end
 
@@ -6281,15 +7131,41 @@ module Gembani
         else
           trial_command(arguments["trial"], name)
         end
+        environment = environment_of(arguments, repository, base, name, command)
         beside = beside_clones(arguments)
         if (inputs = arguments["inputs"]) # the files of the results it takes (no checkouts): all of them, or it is not started
           taken = inputs_directory(inputs.to_h)
           input_files(inputs.to_h, taken)
         end
         @checks.start!(key, source: @repositories.path(repository), command: command["run"], commit: commit, base_branch: base, serve: arguments["serve"] == true,
-                            inputs: taken, beside: beside)
+                            inputs: taken, beside: beside, environment: environment)
         { "started" => true, "run" => command["run"], "from" => command["from"], "port" => @checks.port(key),
-          "trial_sha256" => command["sha256"] }.reject { |_, value| value.nil? }
+          "trial_sha256" => command["sha256"], "environment" => (@checks.environment(key)&.slice("name", "provider") if environment) }.reject { |_, value| value.nil? }
+      end
+
+      # The environment a command names, as a Spec, or nil for a command that runs on this machine. A command that names
+      # one never runs here instead: a machine that does not provide environments (not switched on, or its provider does
+      # not answer) refuses it, saying how to switch them on. Nothing is started for what is refused.
+      def environment_of(arguments, repository, base, name, command)
+        raise Refused, "command #{name} is not one this machine can run: #{command['problem']}" if command["problem"]
+        return nil unless (wanted = command["environment"])
+
+        service = @checks.environments
+        why = service ? service.unavailable : "it is not switched on"
+        if why
+          raise Refused, "command #{name} names the environment #{wanted}, which this machine does not provide (#{why}); the check was not run. " \
+                         "To provide environments, set GEMBANI_ENVIRONMENTS=docker in this machine's machine.env (Docker must answer) and restart `gembani work`."
+        end
+        raise Refused, "command #{name} names the environment #{wanted}, and a check that serves cannot run in one" if arguments["serve"] == true
+
+        declared, read = if arguments["trial"].nil?
+          [ @repositories.environments(repository, base), ->(path) { @repositories.file_at_base(repository, base, path) } ]
+        else # a trial's factory.yml is a copy of a file; the files it names are read where its commands' repository is read
+          [ Trials.environments_in(@trials.text(arguments["trial"])), ->(path) { @repositories.file_at_base(repository, base, path) } ]
+        end
+        Environments.resolve(declared, wanted, read: read)
+      rescue Environments::Refused => error
+        raise Refused, "command #{name}: #{error.message}; the check was not run"
       end
 
       # `beside` of run_check: [ [ name, this machine's clone, commit ] ], each commit brought into the clone (or the whole
@@ -6323,8 +7199,9 @@ module Gembani
         raise Refused, "this machine keeps no trial copies, so it runs no trial's command" unless @trials
 
         text = @trials.text(id)
-        run = Trials.command_in(text, name) or raise Refused, "no command #{name}: the factory.yml given at start names none"
-        { "run" => run, "from" => "trial", "sha256" => Digest::SHA256.hexdigest(text) }
+        entry = Trials.entry_in(text, name)
+        raise Refused, "no command #{name}: the factory.yml given at start names none" unless entry
+        entry.merge("from" => "trial", "sha256" => Digest::SHA256.hexdigest(text))
       rescue Trials::Error => error
         raise Refused, error.message
       end
@@ -6454,6 +7331,7 @@ module Gembani
         @state.save if @state.unsaved? # a write that failed is tried again every turn
         look_for_newer
         report_capabilities
+        @checks&.tidy
         flush
         @operator&.collect # before the commands: an answer may be handed out for a request just made
         unless @moving # once it will move, it takes nothing new: what is queued waits for the new version
@@ -6652,6 +7530,8 @@ module Gembani
           end
           payload = { "key" => key, "state" => state, "log" => @checks.log(key), "files" => files.size }
           payload["output_file"] = output if output
+          where = @checks.environment(key)
+          payload["environment"] = where.slice("name", "provider", "box", "ready_seconds") if where
           emit("check", payload.merge(command_source(@state["checks"][key])))
           say("#{key}: #{state}#{" (#{files.size} files kept)" unless files.empty?}")
           @state["checks"].delete(key)
@@ -6772,7 +7652,14 @@ module Gembani
                                       local_commands: File.expand_path(Gembani.env("COMMANDS") || Repositories::LOCAL_COMMANDS))
       workspaces_root = presence(ENV["GEMBANI_PANEYARD_WORKSPACES"])
       workspaces = (Workspaces.new(root: File.expand_path(workspaces_root), repositories: repositories) if bundled && workspaces_root)
-      checks = Checks.new(root: File.expand_path(Gembani.env("CHECKS") || Checks::DIRECTORY))
+      checks_root = File.expand_path(Gembani.env("CHECKS") || Checks::DIRECTORY)
+      # Boxes this machine makes carry its owner: the checks directory it works in, so another machine's are never touched.
+      environments = Environments.from_settings(settings, owner: Digest::SHA256.hexdigest(checks_root)[0, 12], say: say)
+      if environments
+        found = environments.sweep
+        out.puts "machine: checks that name an environment run in #{environments.name} boxes (#{environments.unavailable || 'it answers'})#{"; removed #{found} left over from before" if found.positive?}"
+      end
+      checks = Checks.new(root: checks_root, environments: environments)
       trials = Trials.new
       server = ServerClient.new(url: settings.url, token: settings.token)
       movement.paneyard = Paneyard.new(url: paneyard_url, timeout: 10) if movement && bundled && paneyard_url
@@ -6780,8 +7667,10 @@ module Gembani
       worker = Worker.new(paneyard: Paneyard.new(url: paneyard_url, timeout: 30), repositories: repositories, checks: checks, workspaces: workspaces,
                           bundled: !bundled.nil?, before: before, trials: trials, server: server, operator: operator)
       Agent.new(server: server, state: state, worker: worker, repositories: repositories, checks: checks,
-                capabilities: -> { Capabilities.discover(paneyard: Paneyard.new(url: paneyard_url, timeout: 5), bundled: bundled) },
+                capabilities: -> { Capabilities.discover(paneyard: Paneyard.new(url: paneyard_url, timeout: 5), bundled: bundled, environments: environments) },
                 disk: -> { Disk.measure(state_file) }, log: ->(line) { out.puts line }, trials: trials, movement: movement, operator: operator).run
+    ensure
+      environments&.shutdown # the machine stops (or moves): every box and network it made goes
     end
   end
 

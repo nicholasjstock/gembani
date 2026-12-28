@@ -1,0 +1,33 @@
+says: an environment with a key factory.yml does not know refuses the check, and nothing is started
+since: "2.28"
+needs: [environments]
+world:
+  environments: test
+  commits:
+    base:
+      files:
+        "README.md": "x\n"
+        "factory/environments/rails.Dockerfile": "FROM ruby:3\n"
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+  workspace: { paneyard/job-1: change }
+  origin:
+    sim:
+      main: base
+      factory.yml:
+        environments: { rails: { image: factory/environments/rails.Dockerfile, gpus: 1 } }
+        commands: { tests: { run: 'true', environment: rails } }
+command:
+  op: run_check
+  arguments: { key: $key, step_id: 1, repository: sim, base_branch: main, workspace: sim, name: tests, commit: change }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: 'command tests: the environment rails has a key factory.yml does not know: gpus (it takes image, with, cpus, memory); the check was not run'
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
