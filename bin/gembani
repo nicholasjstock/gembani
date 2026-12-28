@@ -8020,7 +8020,7 @@ module Gembani
       if paneyard_mode == "own"
         url = paneyard_url
         return [ "Paneyard: this machine's own#{" at #{url}" if url}, chosen with `#{PROGRAM} work --own-paneyard` (not #{PROGRAM}'s): #{url && own.answers?(url) ? 'it answers' : 'it does not answer'}. " \
-          "`#{PROGRAM} work --bundled` goes back to #{PROGRAM}'s own, the default (README: run jobs on a machine)." ]
+          "`#{PROGRAM} work --bundled` goes back to #{PROGRAM}'s own, the default (the Factory server's docs, machines page: running jobs on a machine)." ]
       end
 
       lines = [ "Paneyard: #{PROGRAM}'s own, version #{own.short} (#{PANEYARD_REPOSITORY}): #{own.installed? ? "installed in #{own.checkout}" : "not installed yet (`#{PROGRAM} work` installs it)"}." ]

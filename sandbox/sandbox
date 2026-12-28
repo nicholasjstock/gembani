@@ -1,5 +1,5 @@
 #!/bin/sh
-# A fresh Ubuntu machine in Docker, to try gembani's install and setup on (README).
+# A fresh Ubuntu machine in Docker, to try gembani's install and setup on (docs/development.md).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 # The image and the kept container are both called this.

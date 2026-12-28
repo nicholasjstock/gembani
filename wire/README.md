@@ -44,6 +44,67 @@ then:                    # the events and uploads the agent sent, in the order i
 leaves: { origin: {}, github: [], paneyard: [], machine: {} }   # what differs in the world afterwards
 ```
 
+### Files of the results a job or check takes (2.12, capability `input_files`)
+
+A result of a run is commits and files (what a command left in `$FACTORY_OUT`, what a job left as artifacts). The agent also brings them down, for a later job or
+check that takes the result. The server sends `files` only to a machine that reports `input_files: true`.
+
+* **What the server sends.** `queue_job`'s `arguments.inputs` (`key`, `checkouts`) may also hold `files`, and `run_check`'s `arguments` may hold `inputs` with `key` and
+  `files` (a check's `checkouts` are not read). `key` is the run's, `run-<number>`, for both. `files` is a list, one entry per result taken, plain data and never a command:
+  `{ result: 512, directory: "make-512", files: [ { path: "notes/a.txt", bytes: 4, sha256: "<64 lowercase hex>" } ] }`. `result` is a positive integer, `bytes` a
+  non-negative one, `directory` one path segment the server chose.
+* **What the agent asks.** For each file, `GET /machine/results/<result>/files?path=<path>` (the path URL-encoded as a form value) with `Authorization: Bearer <the
+  machine's token>`. The answer is `200` with the file's bytes as the body and `X-Sha256`; anything else is a refusal, whose JSON `error` is passed on. A server that
+  does not answer (or answers 5xx) is asked 3 times.
+* **Where they go.** `<inputs directory>/<directory>/<path>`, the inputs directory being the run's own (`<repos>/inputs/<key>`, beside any checkouts, made by the agent
+  and not removed). `directory` and every `path` are checked before anything is fetched: relative, no empty, `.` or `..` segment; one that fails is refused, not cleaned
+  up. Nothing is written through a symlink. A file is written to `<its place>.partial` and moved into place only when its size and SHA-256 are what `files` said (what is
+  verified is what was written, not the `X-Sha256` header); it is made read-only (`0444`). A file already there with that size and SHA-256 is not fetched again.
+* **How the job or check is told.** A job: `{{LAB_INPUTS}}` in its instructions is replaced with the inputs directory, whether it holds checkouts, files or both. A
+  check: its command is given `$FACTORY_IN`, the inputs directory, beside `$FACTORY_OUT`, only when the check has `inputs`.
+* **All or nothing.** If any file cannot be fetched or does not match, nothing is queued or run: the `command_result` is `ok: false, class: "refused"` and its `error` names
+  the file and why (`result 512's file b.txt is not what was said: its SHA-256 is ..., not ...`, `result 512's file d.txt could not be fetched: <the server's error>`,
+  `result 512's file "../x" is not a relative path inside the inputs (no empty, . or .. segment)`). Files verified before the one that failed stay in the inputs directory.
+
+Cases: `cases/queue_job/inputs_*.yml`, `cases/run_check/inputs_*.yml`.
+
+### A check's whole output (2.16, capability `check_output`)
+
+Whenever a check ends (passed, failed, stopped, or one that serves), the machine uploads its whole log, streamed from disk, to `POST /machine/check_artifacts` at the
+reserved path `.gembani/check-output.log` (with `X-Sha256`), before the `check` event. The event keeps its 4,000-character `log` and adds `output_file: { path, bytes,
+sha256 }` (absent if the upload failed, which is said in the machine's log); `files` still counts only `$FACTORY_OUT`'s. Cases: `cases/run_check/`.
+
+### A run's files commit (2.18, capability `files_commit`)
+
+`queue_job`'s `arguments` may hold `files_commit` beside `base_commit`: `{ parent, files: { path => text }, message, date, author: { name, email } }`, where `base_commit`
+is the hash of that commit. The agent makes it in its own clone with no working tree (the parent's tree plus the files; author and committer both the `author`, at `date`,
+an ISO 8601 time), and only if its hash is `base_commit` does it go on, the workspace then starting from it as from any base commit. A different hash is refused saying
+both; a path that is not inside the repository (absolute, `..`, `.git`) or a file that is not text is refused; nothing is queued. The result adds `files_commit` (the
+hash). Cases: `cases/queue_job/files_commit_*.yml`.
+
+### A person's PRs, with the machine's own `gh` login (2.17, capability `pull_requests`)
+
+`open_pr`, `ready_pr`, `retarget_pr` and `merge_pr` (and later `edit_pr` and `close_pr`, below), each given plain data. The agent runs `gh` once, as the login `gh` is
+signed in as on that machine, against `-R owner/name`, from no checkout (the root directory), with `GH_PROMPT_DISABLED=1`. It never tries a write again and never forces
+anything (no `--admin`, `--auto`, squash, rebase or branch deletion). Each answers in its `command_result` event (`{ key, ok: true, result }`, or `{ key, ok: false, class:
+"refused", error }`; `class: "no_answer"` when a write did not end in 120 seconds, so it may have happened). `repository` is `owner/name`, `number` a positive integer.
+Before each write it reads the PR (`gh pr view <number> -R <repository> --json ...`), for its URL and state. What GitHub refuses is the `error`, in its words after the
+command: `gh pr merge: <what gh said>`.
+
+* `open_pr` `{ repository, head, base, title, body, draft }`: `head` a `lab/pr-*` branch only and never `base`; `draft` false (true adds `--draft`). It asks `gh pr list
+  -R <repository> --head <head> --state open --json ...` and answers with a PR already open for that head, else runs `gh pr create -R <repository> --head <head> --base
+  <base> --title <title> --body <body>`. Result `{ number, url, opened, base, draft }`; `opened` is false for one already open, whose own `base` and `draft` are said.
+* `ready_pr` `{ repository, number }`: `gh pr ready <number> -R <repository>`. Result `{ number, url, ready: true }`.
+* `retarget_pr` `{ repository, number, base }`: `gh pr edit <number> -R <repository> --base <base>`, only when it is open against another base. Result `{ number, url,
+  base, retargeted }`; `retargeted` is false when it was against that base already; one that is not open is refused.
+* `merge_pr` `{ repository, number, head }`: `head` the full commit. `gh pr merge <number> -R <repository> --merge --match-head-commit <head>`. Refused, with nothing run,
+  when the PR's head is another commit (`the head has moved: #7 is at <commit>, not <head>; nothing was merged`), and by GitHub when it moves under it. Result `{ number,
+  url, merged: true, merge_commit }`, with `already: true` when it was merged at that head before (nothing is merged twice); `merge_commit` is null if GitHub could not be
+  read after the merge.
+
+`gh.login` (`gh api user --jq .login`, read each time capabilities are; null when `gh` is not signed in or GitHub does not say) is reported with them. Whether that login is
+the person's own is the server's check: the agent only reports it. Cases: `cases/open_pr/`, `cases/ready_pr/`, `cases/retarget_pr/`, `cases/merge_pr/`.
+
 ### Several repositories (2.19, capability `repository_sets`)
 
 `queue_job` may carry `repositories` (every repository of the project, the primary first: `{ name, base_branch, base_commit }`; `repository` and `base_commit` stay
