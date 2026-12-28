@@ -1,4 +1,4 @@
-says: a check may have other repositories beside the commit under test, each a scratch clone at exactly the commit named, at ../<name> from where the command runs; both are gone when it ends
+says: a check may have other repositories beside the commit under test, each a scratch clone at exactly the commit named, at ../<name> from where the command runs; the code checkout and each beside clone also have origin's branches as remote-tracking refs (refs/remotes/origin/*, so origin/main), HEAD staying detached at the commit; all are gone when it ends
 since: "2.19"
 needs: [check_output, repository_sets]
 world:

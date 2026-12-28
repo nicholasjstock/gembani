@@ -46,11 +46,11 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.26"
+  VERSION = "2.27"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
-  PANEYARD_COMMIT = "2661532c3d5e94ca18dd79ab95697992ad6ca7ec"
+  PANEYARD_COMMIT = "b65eb7dbb8507bb77d63974e7491fee105379681"
 
   USAGE = <<~TEXT
     #{PROGRAM} #{VERSION}: use Factory from this machine.
@@ -5536,13 +5536,25 @@ module Gembani
         placed = beside.map do |name, from, at|
           where = file(key, name)
           "{ git clone --quiet --shared --no-checkout #{from.shellescape} #{where.shellescape} && git -C #{where.shellescape} checkout --quiet --detach #{at.shellescape}; } ||\n" \
-            "  { echo #{"could not check out #{at} of #{name} beside the code".shellescape}; rm -rf \"$code_dir\"; #{self.class.status_line('2', file(key, 'status'))}; exit 2; }\n"
+            "  { echo #{"could not check out #{at} of #{name} beside the code".shellescape}; rm -rf \"$code_dir\"; #{self.class.status_line('2', file(key, 'status'))}; exit 2; }\n" \
+            "origin_branches #{where.shellescape} #{from.shellescape}\n"
         end.join
         File.write(file(key, "run.sh"), <<~SH)
           code_dir=#{file(key, 'code').shellescape}
+          # A clone keeps origin's branches as remote-tracking refs (origin/main, ...), so a check can tell
+          # whether a commit is on its base; failing at it never stops the check.
+          origin_branches() {
+            git -C "$1" fetch --quiet origin '+refs/remotes/origin/*:refs/remotes/origin/*' || return 0
+            git -C "$1" update-ref -d refs/remotes/origin/HEAD
+            head=$(git --git-dir="$2" symbolic-ref -q refs/remotes/origin/HEAD) &&
+              git -C "$1" rev-parse --verify --quiet "$head" &&
+              git -C "$1" symbolic-ref refs/remotes/origin/HEAD "$head"
+            return 0
+          } >/dev/null 2>&1
           rm -rf "$code_dir"
           { git clone --quiet --shared --no-checkout "$REPO" "$code_dir" && git -C "$code_dir" checkout --quiet --detach "$COMMIT"; } ||
             { echo "could not check out $COMMIT"; rm -rf "$code_dir"; #{self.class.status_line("2", file(key, 'status'))}; exit 2; }
+          origin_branches "$code_dir" "$REPO"
           #{placed.gsub("\n", "\n          ")}cd "$code_dir"
           mkdir -p "$FACTORY_OUT"
           #{self.class.run_line(file(key, 'command.sh'), file(key, 'command.pid'), serve: serve).gsub("\n", "\n          ")}
