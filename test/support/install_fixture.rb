@@ -4,7 +4,7 @@ require "rbconfig"
 
 # What script/install.sh downloads from, as files (curl reads file:// URLs): a Paneyard commit's
 # key files and script/install_plugin_runtime (test/support/paneyard_install_plugin_runtime is
-# Paneyard's own script at 2661532c, unchanged) under @raw/<commit>/, and its runtime releases under
+# Paneyard's own script at b65eb7db, unchanged) under @raw/<commit>/, and its runtime releases under
 # @releases/runtime-<key>/paneyard-runtime-<platform>.tar.gz(.sha256). Nothing is downloaded
 # from the network. The runtime's "ruby" is a wrapper around the Ruby running the tests.
 module InstallFixture

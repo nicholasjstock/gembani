@@ -206,6 +206,22 @@ class MachineChecksTest < ClientTest
     assert_equal [], Dir.children(File.join(@checks_root, "check-step-1")) & %w[code sim], "the code and the clone beside it are gone"
   end
 
+  test "a check's code and beside clones keep origin's branches as remote-tracking refs, with HEAD detached at the commit named" do
+    publish("commands" => { "tests" => "{ git rev-parse refs/remotes/origin/main; git -C ../sim rev-parse refs/remotes/origin/main; git -C ../sim rev-parse HEAD; git -C ../sim symbolic-ref -q HEAD || echo detached; } > \"$FACTORY_OUT/refs.txt\" 2>&1" })
+    machine = agent
+    machine.turn
+    job = commit_on(@checkout, "paneyard/job-1", "ok.txt" => "yes")
+    @server.add_command("check-step-1", "run_check", check_arguments(job, key: "check-step-1").merge("beside" => [ { "repository" => "sim", "commit" => @start } ]))
+    settle(machine, "check-step-1")
+    assert_equal "passed", @server.events.select { |event| event["kind"] == "check" }.last["payload"]["state"]
+    code_main, beside_main, beside_head, detached = File.read(File.join(@checks_root, "check-step-1", "out", "refs.txt")).split("\n")
+    origin_main = git(@sandbox, "--git-dir", @remote, "rev-parse", "refs/heads/main").strip
+    assert_equal origin_main, beside_main, "the beside clone has origin/main at origin's commit"
+    assert_equal code_main, beside_main, "so does the code checkout"
+    assert_equal @start, beside_head
+    assert_equal "detached", detached
+  end
+
   test "a beside repository the machine cannot have is refused naming it, as is a name that would be one of the check's own files, before anything runs" do
     publish("commands" => { "tests" => "true" })
     synced
