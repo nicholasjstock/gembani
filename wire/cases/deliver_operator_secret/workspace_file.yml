@@ -1,0 +1,47 @@
+says: "the operator's secret is written to a file in the job's own workspace with mode 0600, and the value is in no event, log, state or argument"
+since: "2.29"
+needs: [operator_secrets]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  paneyard:
+    runs: { run-1: { status: running, session: { live: true, agentStatus: working }, worktree: "<sandbox>/worktree-1" } }
+  operator:
+    running: { run-1: job-1 }
+asks:
+- run: run-1
+  id: req-a1b2c3d4
+  reason: "Please give me the API token for the staging deploy."
+  secret_destination: { kind: workspace_file, path: tmp/token.txt }
+command:
+  op: deliver_operator_secret
+  arguments: { launch: job-1, request_id: req-a1b2c3d4, secret: "s3cr3t-token-0815" }
+never: ["s3cr3t-token-0815"]
+then:
+- event:
+    kind: operator_request
+    payload:
+      launch: job-1
+      request_id: req-a1b2c3d4
+      reason: Please give me the API token for the staging deploy.
+      secret_to:
+        kind: workspace_file
+        path: <sandbox>/worktree-1/tmp/token.txt
+        says: into the file <sandbox>/worktree-1/tmp/token.txt in this job's own workspace
+- event:
+    kind: command_result
+    payload: { key: cmd-1, ok: true, result: { delivered: true, state: delivered } }
+- event:
+    kind: operator_request_ended
+    payload: { launch: job-1, request_id: req-a1b2c3d4, ended: delivered }
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  operator:
+    req-a1b2c3d4: { answer: delivered }
+  worktrees:
+    run-1:
+      tmp/token.txt: { mode: "600", text: "s3cr3t-token-0815" }

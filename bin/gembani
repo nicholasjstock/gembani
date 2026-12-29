@@ -46,7 +46,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.28"
+  VERSION = "2.29"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -1803,9 +1803,19 @@ module Gembani
         "or a fact you cannot find out. `reason` says exactly what you need them to do or tell you. The call stays open until they answer or " \
         "decline (it can take a long time), and its result is their answer; then carry on with your work, and call it again if you need more. " \
         "Never ask them to give you a password, token, code or other secret, and never put one in `reason`: they enter secrets themselves, " \
-        "in the service or on this machine, and answer you only that it is done. Do not use it for what you can do or decide yourself.",
+        "in the service or on this machine, and answer you only that it is done. Do not use it for what you can do or decide yourself. " \
+        "When what you need is a secret (a one-time sign-in code, say) that must end up in a file, give `secret_destination`: the operator then gives " \
+        "the secret to this machine, which writes it to that file and tells you only that it was delivered; you never see it. " \
+        "The destination is a file in a Docker container you started (kind container_file, container, path: the container must have been started " \
+        "with the label gembani.run=<the name of the folder in $PANEYARD_SCRATCH>) or a file in your own workspace (kind workspace_file, path). " \
+        "Nothing else is accepted.",
       "inputSchema" => { "type" => "object", "required" => %w[reason],
-                         "properties" => { "reason" => { "type" => "string", "description" => "What you need the operator to do or tell you, in plain words. No secrets." } } }
+                         "properties" => { "reason" => { "type" => "string", "description" => "What you need the operator to do or tell you, in plain words. No secrets." },
+                                           "secret_destination" => { "type" => "object", "description" => "Where the operator's secret is delivered, by this machine; never a value.",
+                                                                     "required" => %w[kind path],
+                                                                     "properties" => { "kind" => { "type" => "string", "enum" => %w[container_file workspace_file] },
+                                                                                       "container" => { "type" => "string", "description" => "container_file: the container's name." },
+                                                                                       "path" => { "type" => "string", "description" => "container_file: absolute path in the container. workspace_file: path in your workspace." } } } } }
     }.freeze
     # How often the answer file is looked for.
     POLL_SECONDS = 0.25
@@ -1875,12 +1885,17 @@ module Gembani
       reason = params.dig("arguments", "reason").to_s.strip
       return reply(id, text("reason is needed: say what you need the operator to do or tell you.", error: true)) if reason.empty?
 
+      destination = params.dig("arguments", "secret_destination")
+      if params["arguments"].is_a?(Hash) && params["arguments"].key?("secret_destination") && !destination.is_a?(Hash)
+        return reply(id, text("secret_destination is an object: { kind: container_file, container, path } or { kind: workspace_file, path }; never a value.", error: true))
+      end
+
       run = run_name
       return reply(id, text("This is not a job this machine follows for Factory, so there is no operator to ask. Carry on without, or say in your report that you were blocked.", error: true)) unless run
 
       request = "req-#{SecureRandom.hex(8)}"
       @lock.synchronize { @open[id] = request }
-      MachineRole::OperatorRequests.spool_request(@directory, request, run, reason)
+      MachineRole::OperatorRequests.spool_request(@directory, request, run, reason, destination)
       reply(id, await(request, id))
     end
 
@@ -1906,6 +1921,9 @@ module Gembani
       case found["answer"]
       when "answered" then text(said.empty? ? "The operator did what you asked." : "The operator answered: #{said}")
       when "declined" then text(said.empty? ? "The operator declined." : "The operator declined: #{said}")
+      when "delivered" then text("The operator gave the secret and this machine wrote it to the destination you named. You did not see it, and cannot read it back through this tool.")
+      when "refused" then text("This request was refused and nobody was asked: #{said}", error: true)
+      when "undeliverable" then text("The operator gave the secret but it could not be delivered: #{said}. Nothing was written; call again with a destination that works.", error: true)
       when "unknown_job" then text("This is not a job this machine follows for Factory, so there is no operator to ask. Carry on without.", error: true)
       else text("The request ended without an answer (#{found['answer'].to_s.tr('_', ' ')}). Carry on if you can, or stop.", error: true)
       end
@@ -4667,6 +4685,8 @@ module Gembani
         found["repository_sets"] = true
         # A job's agent can ask the operator and wait (request_operator): operator_request events out, answer_operator_request in (OperatorRequests).
         found["operator_requests"] = true
+        # request_operator's `secret_destination`: the operator's secret delivered by this machine to a file, never through the job's agent (OperatorSecrets).
+        found["operator_secrets"] = true
         # edit_pr: the whole description of a PR of a run's own branch rewritten with this machine's own `gh` login (PullRequests#edit_pr).
         found["edit_pr"] = true
         # close_pr: a PR of a run's own branch closed with a comment, with this machine's own `gh` login (PullRequests#close_pr).
@@ -6757,6 +6777,127 @@ module Gembani
     # Does what the server asks, with this machine's own Paneyard. The set is fixed and each
     # takes plain data: the server can name one of these, and never a command of its own.
     # The names are the server's (MachineCommand#op): none is added or renamed here.
+    # Where a secret an operator gives for a request_operator call may go, and the writing of it. Two places,
+    # nothing else: a file in a Docker container the job itself started, and a file in the job's own workspace.
+    # The destination is checked when the request is made and again when the secret comes; the secret itself is
+    # only ever handed to the one write, on stdin or into a 0600 file, and is not kept, logged or returned.
+    #
+    # "The job's own container" is what docker can state and this machine can check: the container carries the
+    # label `gembani.run=<the job's run name>` (the name of the folder in $PANEYARD_SCRATCH, which the job's agent
+    # can read) and is running. The other tests do not hold: a container's processes are children of the Docker
+    # daemon, not of the job's process tree, and a job need not mount its workspace. A label can be set by any
+    # process of this machine's user, so it is a guard against a mistake (another job's container), not against
+    # a job that means harm.
+    class OperatorSecrets
+      class Refused < StandardError; end
+      class Failed < StandardError; end
+
+      LABEL = "gembani.run"
+      CONTAINER = /\A[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\z/.freeze
+      MAX_SECRET = 8192
+      WRITE = 'umask 077; cat > "$1"'
+      ONLY = "a secret can go only to a file in a Docker container this job started (kind container_file, with container and path) " \
+             "or to a file in this job's own workspace (kind workspace_file, with path); not to a host path outside the workspace, " \
+             "an environment variable, a command line or another job's container"
+
+      def initialize(paneyard: nil, docker: "docker")
+        @paneyard = paneyard
+        @docker = docker
+      end
+
+      # The destination as the job named it, made plain and checked: a Hash with the kind, the container and the
+      # path. Raises Refused, in words for the job's agent.
+      def check(destination, run_id:, run:, workspace:)
+        raise Refused, "secret_destination is not one this machine takes: #{ONLY}" unless destination.is_a?(Hash)
+
+        kind = destination["kind"]
+        extra = destination.keys - (kind == "container_file" ? %w[kind container path] : %w[kind path])
+        raise Refused, "secret_destination #{kind.inspect}#{" with #{extra.join(', ')}" unless extra.empty?} is not one this machine takes: #{ONLY}" unless %w[container_file workspace_file].include?(kind) && extra.empty?
+
+        path = destination["path"]
+        raise Refused, "secret_destination needs a path: text of at most 500 characters, with no line break" unless path.is_a?(String) && !path.empty? && path.length <= 500 && !path.match?(/[\0\r\n]/)
+
+        if kind == "container_file"
+          container = destination["container"]
+          raise Refused, "secret_destination needs the name of a container (letters, digits, _ . -)" unless container.is_a?(String) && container.match?(CONTAINER)
+          raise Refused, "the path in a container is absolute, without .. (it was #{path.inspect})" unless path.start_with?("/") && !path.end_with?("/") && path.split("/").none?("..")
+
+          inspect_container(container, run)
+          { "kind" => kind, "container" => container, "path" => path }
+        else
+          { "kind" => kind, "path" => inside_workspace(path, run_id, workspace) }
+        end
+      end
+
+      # In words for the person: where the secret will go.
+      def self.words(destination)
+        if destination["kind"] == "container_file"
+          "into the file #{destination['path']} in the container #{destination['container']}, which this job started"
+        else
+          "into the file #{destination['path']} in this job's own workspace"
+        end
+      end
+
+      # Writes the secret once. Raises Failed, saying why, without the secret.
+      def deliver(destination, secret, run_id:, run:, workspace:)
+        if destination["kind"] == "container_file"
+          begin
+            inspect_container(destination["container"], run)
+          rescue Refused => error
+            raise Failed, error.message
+          end
+          out, ok = Environments.capture([ @docker, "exec", "-i", destination["container"], "sh", "-c", WRITE, "sh", destination["path"] ], input: secret, timeout: 30)
+          raise Failed, "docker could not write the file in the container: #{MachineRole.cut(out.to_s.strip, 300)}" unless ok
+        else
+          begin
+            path = inside_workspace(destination["path"], run_id, workspace)
+          rescue Refused => error
+            raise Failed, error.message
+          end
+          FileUtils.mkdir_p(File.dirname(path))
+          temporary = "#{path}.#{SecureRandom.hex(4)}.tmp"
+          File.open(temporary, File::WRONLY | File::CREAT | File::EXCL, 0o600) { |file| file.write(secret) }
+          File.rename(temporary, path)
+        end
+      rescue SystemCallError => error
+        raise Failed, "the file could not be written (#{error.class.name.split('::').last})"
+      end
+
+      private
+
+      # Running, and carrying this job's label.
+      def inspect_container(container, run)
+        out, ok = Environments.capture([ @docker, "inspect", "--type", "container", "--format", "{{.State.Running}} {{index .Config.Labels \"#{LABEL}\"}}", container ], timeout: 20)
+        raise Refused, "there is no container named #{container} (or docker does not answer)" unless ok
+
+        running, label = out.strip.split(" ", 2)
+        raise Refused, "the container #{container} is not running" unless running == "true"
+        raise Refused, "the container #{container} was not started by this job: it has no label #{LABEL}=#{OperatorRequests.sanitize(run)}" unless label.to_s.strip == OperatorRequests.sanitize(run)
+      end
+
+      # The absolute path of a file under the job's worktree (relative paths are the worktree's), through no symlink that leaves it.
+      def inside_workspace(path, run_id, workspace)
+        worktree = begin
+          @paneyard&.get_run(run_id, workspace: workspace)&.fetch("worktree", nil)
+        rescue Paneyard::Unreachable, Paneyard::ToolError, Paneyard::NoAnswer
+          nil
+        end
+        raise Refused, "this job's workspace is not known to this machine, so no file in it can be named" unless worktree.is_a?(String) && File.directory?(worktree)
+
+        root = File.realpath(worktree)
+        target = File.expand_path(path, root)
+        raise Refused, "#{path.inspect} is not inside this job's workspace; a secret is written only there" unless target.start_with?("#{root}/")
+
+        ancestor = File.dirname(target)
+        ancestor = File.dirname(ancestor) until File.exist?(ancestor)
+        real = File.realpath(ancestor)
+        raise Refused, "#{path.inspect} leaves this job's workspace through a link" unless real == root || real.start_with?("#{root}/")
+        raise Refused, "#{path.inspect} is a directory or a link, not a file to write" if File.symlink?(target) || File.directory?(target)
+
+        target
+      end
+    end
+
     # What a job's agent asks of the operator (the `request_operator` tool, OperatorMcp) and what comes
     # back, on this machine. The tool and the agent are two processes, so they meet in a spool
     # directory of small files, each written whole: `requests/<id>.json` (the tool's call: run, reason),
@@ -6802,8 +6943,9 @@ module Gembani
         nil
       end
 
-      def self.spool_request(directory, id, run, reason)
-        write(request_file(directory, id), { "id" => id, "run" => run, "reason" => reason, "at" => Time.now.to_i })
+      # `secret_destination`: where the answer, a secret, is to be delivered (never a value); the request then takes deliver_operator_secret.
+      def self.spool_request(directory, id, run, reason, secret_destination = nil)
+        write(request_file(directory, id), { "id" => id, "run" => run, "reason" => reason, "secret_destination" => secret_destination, "at" => Time.now.to_i }.compact)
       end
 
       def self.spool_withdrawal(directory, id)
@@ -6811,7 +6953,8 @@ module Gembani
       end
 
       # `emit`: how an event goes to the server (Agent#emit), which keeps the state with it.
-      def initialize(state:, emit: ->(_kind, _payload) {}, directory: self.class.directory, log: ->(_line) {})
+      def initialize(state:, emit: ->(_kind, _payload) {}, directory: self.class.directory, log: ->(_line) {}, secrets: nil)
+        @secrets = secrets
         @state = state
         @emit = emit
         @directory = directory
@@ -6846,8 +6989,24 @@ module Gembani
             next
           end
           reason = MachineRole.cut(MachineRole.utf8(request["reason"]).strip, MAX_REASON)
+          secret_to = nil
+          if request.key?("secret_destination")
+            begin
+              raise OperatorSecrets::Refused, "this machine cannot take a secret" unless @secrets
+
+              secret_to = @secrets.check(request["secret_destination"], run_id: run_id, run: request["run"], workspace: entry["workspace"])
+            rescue OperatorSecrets::Refused => error
+              self.class.write(self.class.answer_file(@directory, id), { "id" => id, "answer" => "refused", "response" => error.message })
+              FileUtils.rm_f(file)
+              @log.call("operator request #{id}: refused, #{MachineRole.cut(error.message, 120)}")
+              next
+            end
+          end
           requests[id] = { "launch" => entry["launch"], "run_id" => run_id, "reason" => reason, "state" => "open", "at" => Time.now.to_i }
-          @emit.call("operator_request", { "launch" => entry["launch"], "request_id" => id, "reason" => reason })
+          requests[id].merge!("secret" => secret_to, "run" => request["run"].to_s, "workspace" => entry["workspace"]) if secret_to
+          payload = { "launch" => entry["launch"], "request_id" => id, "reason" => reason }
+          payload["secret_to"] = secret_to.merge("says" => OperatorSecrets.words(secret_to)) if secret_to
+          @emit.call("operator_request", payload)
           @log.call("operator request #{id} of job #{entry['launch']}: #{MachineRole.cut(reason, 120)}")
         end
         Dir[File.join(@directory, "withdrawn", "*.json")].sort.each do |file|
@@ -6871,12 +7030,38 @@ module Gembani
 
         response = response.to_s
         if entry["state"] == "open"
+          raise Error, "request #{id} wants a secret: it is given with deliver_operator_secret, never as an answer" if entry["secret"] && answer == "answered"
+
           entry["response"] = response
           close(id, answer, response)
           return { "resolved" => true, "state" => answer }
         end
         again = entry["state"] == answer && entry["response"].to_s == response
         { "resolved" => again, "state" => entry["state"] }
+      end
+
+      # The operator's secret for a request that wants one (the deliver_operator_secret command): written once to the
+      # destination the request named, then forgotten. It is in no state, answer file, event, log or result: the
+      # result says only whether it was delivered, and why not. A second delivery is refused.
+      def deliver(arguments)
+        launch, id, secret = arguments.values_at("launch", "request_id", "secret")
+        raise Error, "request_id is not a request id" unless id.is_a?(String) && id.match?(ID)
+        raise Error, "secret is not text of 1 to #{OperatorSecrets::MAX_SECRET} characters" unless secret.is_a?(String) && !secret.empty? && secret.length <= OperatorSecrets::MAX_SECRET
+
+        entry = requests[id] or raise Error, "this machine has no request #{id}"
+        raise Error, "request #{id} is not of job #{launch.inspect}" unless entry["launch"] == launch.to_s
+        raise Error, "request #{id} does not take a secret" unless entry["secret"]
+        raise Error, "request #{id} is already #{entry['state']}: a secret is delivered once, to an open request" unless entry["state"] == "open"
+
+        begin
+          @secrets.deliver(entry["secret"], secret, run_id: entry["run_id"], run: entry["run"], workspace: entry["workspace"])
+        rescue OperatorSecrets::Failed => error
+          why = MachineRole.cut(error.message.gsub(secret, "[removed]"), 400)
+          close(id, "undeliverable", why)
+          return { "delivered" => false, "state" => "undeliverable", "why" => why }
+        end
+        close(id, "delivered")
+        { "delivered" => true, "state" => "delivered" }
       end
 
       # The job's open requests end (it was cancelled, or it is over).
@@ -6917,7 +7102,7 @@ module Gembani
     end
 
     class Worker
-      OPS = %w[queue_job cancel_job run_check stop_check push_branch add_to_branch open_pr ready_pr retarget_pr merge_pr edit_pr close_pr answer_operator_request].freeze
+      OPS = %w[queue_job cancel_job run_check stop_check push_branch add_to_branch open_pr ready_pr retarget_pr merge_pr edit_pr close_pr answer_operator_request deliver_operator_secret].freeze
 
       # Nothing happened here.
       class Refused < StandardError; end
@@ -7123,6 +7308,13 @@ module Gembani
         raise Refused, "this machine keeps no operator requests" unless @operator
 
         @operator.answer(arguments)
+      end
+
+      # The operator's secret for a job's request_operator call, written to the destination the request named (OperatorRequests#deliver).
+      def deliver_operator_secret(arguments)
+        raise Refused, "this machine keeps no operator requests" unless @operator
+
+        @operator.deliver(arguments)
       end
 
       # A run still in Paneyard's queue is taken out of it; a running one has its session closed.
@@ -7710,7 +7902,7 @@ module Gembani
       trials = Trials.new
       server = ServerClient.new(url: settings.url, token: settings.token)
       movement.paneyard = Paneyard.new(url: paneyard_url, timeout: 10) if movement && bundled && paneyard_url
-      operator = OperatorRequests.new(state: state, log: say)
+      operator = OperatorRequests.new(state: state, log: say, secrets: OperatorSecrets.new(paneyard: Paneyard.new(url: paneyard_url, timeout: 10)))
       worker = Worker.new(paneyard: Paneyard.new(url: paneyard_url, timeout: 30), repositories: repositories, checks: checks, workspaces: workspaces,
                           bundled: !bundled.nil?, before: before, trials: trials, server: server, operator: operator)
       Agent.new(server: server, state: state, worker: worker, repositories: repositories, checks: checks,

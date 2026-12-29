@@ -14,7 +14,7 @@ install them and to sign in, and the video answers each question. Three sign-ins
 and Claude (paste back the code its page gives). WITH_CLAUDE=0 records without Claude at all (no install of it, no
 sign-in, setup runs with --no-claude).
 RECORD_SETUP_NO_TTY=1 never reads the Claude code from the terminal (for an agent that may have one): the script prints
-the command that delivers it, and waits.
+the command that delivers it, and waits (a job's agent has the code delivered by request_operator instead).
 USAGE
 }
 
@@ -104,7 +104,12 @@ if [ -n "$dry" ]; then
   mv "$tmp/dry.tape" "$tmp/setup.tape"
 fi
 
-docker run -d --name "$machine" --hostname fresh-machine "$image" sleep infinity >/dev/null
+# The label says this job started the container: a job's secret answer (request_operator) is only delivered into
+# containers that carry gembani.run=<the name of the folder in $PANEYARD_SCRATCH>. Outside a job there is none.
+label=
+[ -z "${PANEYARD_SCRATCH:-}" ] || label="--label gembani.run=$(basename "$PANEYARD_SCRATCH")"
+# shellcheck disable=SC2086
+docker run -d --name "$machine" $label --hostname fresh-machine "$image" sleep infinity >/dev/null
 started=1
 # Files go in and out with docker cp: nothing of this computer is mounted but Docker's socket.
 docker create --name "$recorder" -v "${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock" \

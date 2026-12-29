@@ -8,6 +8,24 @@
 require "pty"
 require "io/console"
 
+# The whole sign-in link in what Claude printed (colour and cursor codes already removed). It starts at https:// on the
+# line that holds .../oauth/authorize and, when the terminal wrapped it, goes on over the lines after, which hold no
+# spaces; it ends at the first blank line or line with a space. Nil until that end has been printed, so a link still
+# arriving is never taken for the whole of it.
+def sign_in_link(plain)
+  lines = plain.tr("\r", "").split("\n", -1)
+  first = lines.index { |line| line.match?(%r{https://\S*oauth/authorize}) } or return nil
+  link = lines[first][%r{https://\S+}]
+  at = first + 1
+  while at < lines.size - 1 && lines[at].match?(/\A\S+\z/)
+    link += lines[at]
+    at += 1
+  end
+  at < lines.size - 1 || lines[at].to_s.match?(/\s/) ? link : nil
+end
+
+return if $PROGRAM_NAME != __FILE__
+
 CODE = "/tmp/claude-login.code".freeze
 URL = "/tmp/claude-login.url".freeze
 File.delete(CODE) if File.exist?(CODE)
@@ -42,7 +60,7 @@ PTY.spawn(ENV.fetch("CLAUDE_REAL", "claude"), *ARGV) do |reader, writer, pid|
     seen << chunk
     next if File.exist?(URL)
     plain = seen.gsub(/\e\][^\a\e]*(?:\a|\e\\)/, "").gsub(/\e\[[0-9;?]*[A-Za-z]/, "")
-    if (found = plain[%r{https://\S*oauth/authorize\S*}])
+    if (found = sign_in_link(plain))
       File.write(URL, found + "\n")
     end
   end

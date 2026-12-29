@@ -13,7 +13,7 @@ repository `sim`, branches `main` and `lab/pr-greet`, a GitHub repository `acme/
   first gembani version that reports it.
 * `cases/<operation>/<behaviour>.yml`: one case per behaviour: a success and the main refusals of
   each operation the agent takes (`queue_job`, `cancel_job`, `push_branch`, `add_to_branch`,
-  `run_check`, `stop_check`, `open_pr`, `ready_pr`, `retarget_pr`, `merge_pr`, `edit_pr`, `close_pr`, `answer_operator_request`), and of each kind of
+  `run_check`, `stop_check`, `open_pr`, `ready_pr`, `retarget_pr`, `merge_pr`, `edit_pr`, `close_pr`, `answer_operator_request`, `deliver_operator_secret`), and of each kind of
   event it sends (`machine`, `command_result`, `job`, `check`, `refs`, `subscription_usage`, `operator_request`, `operator_request_ended`).
 * `cases/calls/<name>.yml`: the calls the client makes to the server that are neither commands
   nor events (the repositories list, previews, signing in and out).
@@ -104,6 +104,35 @@ In a case: `world.operator.running` (`{ run id: job key }`) are runs the agent f
 `asks` are calls of `request_operator` made on the machine during the case (`run`, `id`, `reason`, and `withdrawn: true`
 when the call goes away); `ends: [run ids]` are runs that reach their end in Paneyard meanwhile; `leaves.operator` is what
 each waiting call was handed (`answer` and `response`), by request id (`unknown_job` for a run the agent does not follow).
+
+### Operator requests that take a secret (2.29, capability `operator_secrets`)
+
+`request_operator` may name a `secret_destination`: where the operator's answer, a secret (a one-time sign-in code, say),
+is to be written by this machine, never handed to the job's agent. It is `{ kind: container_file, container, path }` (an
+absolute path in a Docker container the job started: running, and labelled `gembani.run=<the run's name>`) or
+`{ kind: workspace_file, path }` (a file under the job's worktree, which Paneyard's `get_run` names). Nothing else is
+taken. A destination that is not one of these, or whose container or path does not check out, is refused when the call is
+made: nobody is asked, no `operator_request` event goes up, and the call is told why in words (its answer file says `refused`).
+
+The `operator_request` event of such a request adds `secret_to: { kind, container?, path, says }`: `says` is the
+destination in words for the person; there is no value anywhere. The operator's secret comes as the command
+`deliver_operator_secret` (`launch`, `request_id`, `secret`: text of 1 to 8192 characters). It is a command of its own,
+and not a field of `answer_operator_request`, so that `answer_operator_request`'s `response` (stored, echoed in the answer
+file and shown) stays free of secrets: `answer_operator_request` with `answered` for a request that wants a secret is
+refused (declining it is still the way to say no). The secret is a private field: it is written once (a container file by
+`docker exec -i <container> sh -c 'umask 077; cat > "$1"' sh <path>` with the secret on stdin; a workspace file created with
+mode 0600), and is never in an argument, an environment variable, a log, the agent's state, an event, an upload or a
+result. The result is `{ delivered: true, state: delivered }`, or `{ delivered: false, state: undeliverable, why }` when it
+could not be written (the container is gone, the file cannot be made): the destination is checked again at delivery. A
+request that does not take a secret, one of another job, an unknown request, a malformed `secret`, and a second delivery
+(the request is no longer open) are refusals. The request then ends once, as `delivered` or `undeliverable`, in an
+`operator_request_ended` event; the job's call is told the same, and never a value.
+
+In a case: `world.operator.docker` is `{ name: { label, running, gone_after } }`, the containers a stand-in `docker` has
+(`gone_after`: it is there for that many `inspect`s); `world.paneyard.runs.<run>.worktree` is the job's worktree (`<sandbox>`
+stands for the case's directory); `asks[].secret_destination` is the destination of the call; `never: [text]` says that
+text is in no event, upload, state, spool file, log or `docker` argument; `leaves.containers` and `leaves.worktrees` are the
+files that were written (`mode`, `text`). Cases: `cases/deliver_operator_secret/*`, `cases/operator_request/secret_destination_refused.yml`.
 
 ### The world
 
