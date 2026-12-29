@@ -1,6 +1,6 @@
 # request_operator: a job's agent asks the operator and waits
 
-A job's agent (Claude Code or Codex, on this machine's Paneyard) can call one tool, `request_operator(reason)`, when it
+A job's agent (Claude Code or Codex, on this machine's Paneyard) can call one tool, `request_operator(reason, secret_destination?)`, when it
 cannot go on without a person: signing in to a real service, an MFA step, a decision that is theirs. The call stays
 open; the operator answers or declines wherever Factory shows the request; the answer is the tool's result and the
 agent carries on, in the same conversation, workspace and process. Nothing is specific to signing in.
@@ -30,6 +30,40 @@ agent ──stdio──> gembani operator-mcp ──files──> gembani machine
   open requests (`cancelled`, `job_ended`, `withdrawn`), which are said as `operator_request_ended`.
 
 The wire is in `wire/` (cases `operator_request/*`, `answer_operator_request/*`; capability in `wire/capabilities.yml`).
+
+## A request that takes a secret (gembani 2.29, capability `operator_secrets`)
+
+`request_operator(reason, secret_destination?)`. With a destination the answer is a secret that this machine writes
+for the job, so that the secret never passes through the job's agent and Factory does not keep it. The destination says
+where, never a value:
+
+* `{ kind: container_file, container, path }`: an absolute path in a Docker container the job started.
+* `{ kind: workspace_file, path }`: a path in the job's own worktree (relative to it, or absolute under it), written with
+  mode 0600. A path that leaves the worktree, by `..` or a symlink, is refused.
+
+Anything else (a host path outside the workspace, an environment variable, a command line, another job's container) is
+refused when the call is made, in plain words: the call returns an error, nobody is asked.
+
+**Which containers are the job's own.** What this machine can verify is the label: the container must be running and
+carry `gembani.run=<name of the folder in $PANEYARD_SCRATCH>` (the tool's description tells the agent so; start it with
+`docker run --label gembani.run=...`). The process tree cannot be used (a container's processes are children of the Docker
+daemon, not of the job) and a job need not mount its workspace. The label is checked at the request and again at the
+delivery. It stops a mistake (another job's container, one nobody labelled); it does not stop a job that labels
+another job's container on purpose, which any process of the machine's user could do anyway.
+
+**The wire: a command of its own.** The operator's secret arrives as `deliver_operator_secret`, not as a field of
+`answer_operator_request`. That op's `response` is stored in the state, written to the answer file and returned to the agent;
+a second op lets the secret be an argument that nothing else touches, and lets `answer_operator_request` refuse a secret
+request answered with text. The agent writes it once (`docker exec -i <container> sh -c 'umask 077; cat > "$1"' sh <path>`,
+the secret on stdin; or a 0600 file), forgets it, and says `delivered` or `undeliverable` with why, with no value, in the
+command's result, the `operator_request_ended` event and the call's answer. The `operator_request` event names the
+destination in words (`secret_to.says`). Details and cases: `wire/README.md`.
+
+The tool tells the job's agent: delivered (it did not see the value), declined, refused (with why), or undeliverable (with
+why, and that it may call again with another destination).
+
+What this does not do: the value is in the command's arguments while it travels from Factory to this machine, and Factory's
+side must not keep them (Lab's half); a secret written to a file is as safe as that file.
 
 ## Findings
 

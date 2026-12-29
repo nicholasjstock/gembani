@@ -39,6 +39,7 @@ then:
         files_commit: true
         repository_sets: true
         operator_requests: true
+        operator_secrets: true
         edit_pr: true
         close_pr: true
         host_load: true

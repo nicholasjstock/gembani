@@ -1,0 +1,50 @@
+says: "the operator's secret is written to a file in a container the job started (mode 0600, on stdin), the job's call is told it was delivered, and the value is in no event, log, state or argument"
+since: "2.29"
+needs: [operator_secrets]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  paneyard:
+    runs: { run-1: { status: running, session: { live: true, agentStatus: working }, worktree: "<sandbox>/worktree-1" } }
+  operator:
+    running: { run-1: job-1 }
+    docker:
+      login-box: { label: run-1 }
+asks:
+- run: run-1
+  id: req-a1b2c3d4
+  reason: "Please give me the one-time sign-in code."
+  secret_destination: { kind: container_file, container: login-box, path: /tmp/claude-login.code }
+command:
+  op: deliver_operator_secret
+  arguments: { launch: job-1, request_id: req-a1b2c3d4, secret: "s3cr3t-code-4711" }
+never: ["s3cr3t-code-4711"]
+then:
+- event:
+    kind: operator_request
+    payload:
+      launch: job-1
+      request_id: req-a1b2c3d4
+      reason: Please give me the one-time sign-in code.
+      secret_to:
+        kind: container_file
+        container: login-box
+        path: /tmp/claude-login.code
+        says: into the file /tmp/claude-login.code in the container login-box, which this job started
+- event:
+    kind: command_result
+    payload: { key: cmd-1, ok: true, result: { delivered: true, state: delivered } }
+- event:
+    kind: operator_request_ended
+    payload: { launch: job-1, request_id: req-a1b2c3d4, ended: delivered }
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  operator:
+    req-a1b2c3d4: { answer: delivered }
+  containers:
+    login-box:
+      /tmp/claude-login.code: { mode: "600", text: "s3cr3t-code-4711" }

@@ -416,7 +416,10 @@ class WireCasesTest < ClientTest
     server.fetch("result_files", {}).each { |result, files| files.each { |path, text| @server.result_files[[ result.to_i, path ]] = text } }
     paneyard.fetch("runs", {}).each do |id, own|
       @paneyard.runs[id] = { "runId" => id, "status" => "queued", "backend" => "process", "arguments" => { "workspace" => "sim" } }.merge(own)
+      @paneyard.runs[id]["worktree"] = @paneyard.runs[id]["worktree"].gsub("<sandbox>", @sandbox) if @paneyard.runs[id]["worktree"] # a job's worktree, made empty here
+      FileUtils.mkdir_p(@paneyard.runs[id]["worktree"]) if @paneyard.runs[id]["worktree"]
     end
+    build_docker(world.dig("operator", "docker"))
     @paneyard.takes_files = paneyard["takes_files"] unless paneyard["takes_files"].nil?
     @paneyard.becomes = paneyard["queued_run"]
     @paneyard.commit = @labels[paneyard.dig("queued_run", "commit")]
@@ -435,11 +438,13 @@ class WireCasesTest < ClientTest
     server = Role::ServerClient.new(url: @server.url, token: FakeFactory::TOKEN, timeout: 5)
     paneyard = Role::Paneyard.new(url: @paneyard.url, timeout: 5)
     @operator_directory = File.join(@sandbox, "operator")
-    operator = Role::OperatorRequests.new(state: state, directory: @operator_directory)
+    @said = []
+    operator = Role::OperatorRequests.new(state: state, directory: @operator_directory, log: ->(line) { @said << line },
+                                          secrets: Role::OperatorSecrets.new(paneyard: paneyard, docker: @docker))
     (@running || {}).each { |run, launch| state.watching[run] = { "workspace" => "sim", "launch" => launch } } # runs the agent follows, as queue_job made it
     own = @bundled ? { workspaces: Role::Workspaces.new(root: File.join(@sandbox, "workspaces"), repositories: kept) } : {}
     Role::Agent.new(server: server, state: state, worker: Role::Worker.new(paneyard: paneyard, repositories: kept, checks: checks, server: server, trials: Gembani::Trials.new(root: File.join(@sandbox, "trials")), operator: operator, **own),
-                    repositories: kept, checks: checks, operator: operator, capabilities: -> { Role::Capabilities.discover(paneyard: paneyard, environments: @service) }, disk: -> { @disk }, host: -> { @host || {} }, log: ->(_) {})
+                    repositories: kept, checks: checks, operator: operator, capabilities: -> { Role::Capabilities.discover(paneyard: paneyard, environments: @service) }, disk: -> { @disk }, host: -> { @host || {} }, log: ->(line) { @said << line })
   end
 
   # Turns until one says nothing new and no check is running.
@@ -534,7 +539,75 @@ class WireCasesTest < ClientTest
 
   def snapshot
     { "origin" => origin_refs, "origins" => @others.transform_values { |path| origin_refs(path) }, "github" => github_rows, "paneyard" => @paneyard.changes.size, "machine" => machine_state,
-      "operator" => operator_returns }
+      "operator" => operator_returns, "containers" => container_files, "worktrees" => worktree_files }
+  end
+
+  # A stand-in for the `docker` program, for the containers a case's world has (`operator.docker`: { name: { label, running, gone_after } }):
+  # a directory each, and `inspect` and `exec -i NAME sh -c 'umask 077; cat > "$1"' sh PATH` done as docker would, with what it was run with kept in argv.log.
+  # `gone_after`: the container is there for that many `inspect`s, and then is not.
+  def build_docker(containers)
+    @containers = File.join(@sandbox, "docker")
+    @docker = File.join(@sandbox, "docker-stand-in")
+    FileUtils.mkdir_p(@containers)
+    File.write(@docker, <<~RUBY, perm: 0o755)
+      #!#{RbConfig.ruby}
+      require "json"
+      require "fileutils"
+      root = #{@containers.inspect}
+      File.open(File.join(root, "argv.log"), "a") { |log| log.puts(JSON.generate(ARGV)) }
+      verb = ARGV.shift
+      ARGV.shift(2) if verb == "inspect" # --type container
+      name = verb == "inspect" ? ARGV.last : ARGV[ARGV.index("-i") + 1]
+      meta_file = File.join(root, name.to_s, "meta.json")
+      (warn("Error: No such container: \#{name}"); exit 1) unless File.file?(meta_file)
+      meta = JSON.parse(File.read(meta_file))
+      if verb == "inspect"
+        meta["inspects"] = meta["inspects"].to_i + 1
+        if meta["gone_after"] && meta["inspects"] > meta["gone_after"]
+          FileUtils.rm_rf(File.join(root, name))
+          warn("Error: No such container: \#{name}")
+          exit 1
+        end
+        File.write(meta_file, JSON.generate(meta))
+        puts "\#{meta['running']} \#{meta['label']}"
+      else
+        script = ARGV[ARGV.index("-c") + 1]
+        exit 2 unless script == 'umask 077; cat > "$1"'
+        path = ARGV.last
+        File.umask(0o077)
+        target = File.join(root, name, "fs", path)
+        FileUtils.mkdir_p(File.dirname(target))
+        File.write(target, $stdin.read)
+      end
+    RUBY
+    (containers || {}).each do |name, own|
+      FileUtils.mkdir_p(File.join(@containers, name))
+      File.write(File.join(@containers, name, "meta.json"), JSON.generate({ "running" => true }.merge(own)))
+    end
+  end
+
+  # What is in each container's files, and with which mode.
+  def container_files
+    Dir[File.join(@containers, "*", "fs", "**", "*")].select { |file| File.file?(file) }.sort.each_with_object({}) do |file, found|
+      name, path = file.delete_prefix("#{@containers}/").split("/fs", 2)
+      (found[name] ||= {})[path] = { "mode" => format("%o", File.stat(file).mode & 0o777), "text" => File.read(file) }
+    end
+  end
+
+  # The files in the jobs' worktrees, by the run, with which mode.
+  def worktree_files
+    @paneyard.runs.each_with_object({}) do |(id, run), found|
+      next unless run["worktree"]
+
+      files = Dir[File.join(run["worktree"], "**", "*")].select { |file| File.file?(file) }.sort.to_h { |file| [ file.delete_prefix("#{run['worktree']}/"), { "mode" => format("%o", File.stat(file).mode & 0o777), "text" => File.read(file) } ] }
+      found[id] = files unless files.empty?
+    end
+  end
+
+  # Everything the agent sent or kept, as text: what a secret must be in none of.
+  def everything_said
+    spool = Dir[File.join(@operator_directory, "**", "*")].select { |file| File.file?(file) }.map { |file| File.read(file) }
+    [ JSON.generate(@server.events), JSON.generate(@server.uploads), File.read(@state_file), @said.join("\n"), (File.file?(File.join(@containers, "argv.log")) ? File.read(File.join(@containers, "argv.log")) : ""), *spool ].join("\n")
   end
 
   # What each call of request_operator was handed back (the answer files the agent wrote), by request id.
@@ -548,7 +621,7 @@ class WireCasesTest < ClientTest
   # The calls of request_operator a case says the jobs' agents make: left in the spool as the tool leaves them.
   def ask_operator(asks)
     Array(asks).each do |ask|
-      Role::OperatorRequests.spool_request(@operator_directory, ask.fetch("id"), ask.fetch("run"), ask.fetch("reason"))
+      Role::OperatorRequests.spool_request(@operator_directory, ask.fetch("id"), ask.fetch("run"), ask.fetch("reason"), ask["secret_destination"])
       Role::OperatorRequests.spool_withdrawal(@operator_directory, ask["id"]) if ask["withdrawn"]
     end
   end
@@ -594,6 +667,8 @@ class WireCasesTest < ClientTest
       expected_leaves = expected_leaves.merge("origins" => @others.keys.to_h { |name| [ name, {} ] }.merge(expected_leaves["origins"] || {}))
     end
     actual["leaves"]["operator"] = after["operator"] if expected_leaves.key?("operator") # what the waiting calls were handed
+    %w[containers worktrees].each { |kind| actual["leaves"][kind] = after[kind] if expected_leaves.key?(kind) } # the files the secrets went to
+    Array(data["never"]).each { |text| refute_includes everything_said, text, "#{text.inspect} is in what the agent sent or kept" } # a secret is in no event, upload, state, spool, log or argument
     actual["leaves"]["machine"] = said(machine_changes(before["machine"], after["machine"])) if expected_leaves.key?("machine") # a case that says nothing of the machine's disk is not about it
     again(agent, first, after)
     [ actual, { "then" => data["then"] || [], "leaves" => expected_leaves } ]

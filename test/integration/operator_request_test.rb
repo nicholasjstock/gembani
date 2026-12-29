@@ -197,6 +197,38 @@ class OperatorRequestTest < ClientTest
     assert_equal "The operator answered: Done.", read_message(tool, 1).dig("result", "content", 0, "text")
   end
 
+  test "a request for a secret: the tool is told it was delivered, never the value; a destination that is not allowed is refused at once" do
+    agent, run_id = following("job-7")
+    worktree = File.join(@sandbox, "worktree")
+    FileUtils.mkdir_p(worktree)
+    @paneyard.update(run_id, "worktree" => worktree)
+    tool = start_tool(run_id)
+    send_message(tool, call(1, "Give me the code.", "kind" => "workspace_file", "path" => "code.txt"))
+    wait_until("the request", timeout: 5) { Dir[File.join(@spool, "requests", "*.json")].any? }
+    agent.turn
+    request = only(events("operator_request")).fetch("payload")
+    assert_equal "workspace_file", request.dig("secret_to", "kind")
+    assert_nil read_message_if(tool, 1), "the call waits for the secret"
+    @server.add_command("secret-1", "deliver_operator_secret", "launch" => "job-7", "request_id" => request["request_id"], "secret" => "tool-secret-77")
+    agent.turn
+    said = read_message(tool, 1).fetch("result")
+    assert_match(/gave the secret and this machine wrote it/, said.dig("content", 0, "text"))
+    refute_includes JSON.generate(said), "tool-secret-77"
+    assert_equal "tool-secret-77", File.read(File.join(worktree, "code.txt"))
+    assert_equal 0o600, File.stat(File.join(worktree, "code.txt")).mode & 0o777
+    refute_includes [ JSON.generate(@server.events), File.read(@state_file), @said.join, Dir[File.join(@spool, "**", "*")].select { |f| File.file?(f) }.map { |f| File.read(f) }.join ].join, "tool-secret-77"
+
+    send_message(tool, call(2, "Give me the code.", "kind" => "workspace_file", "path" => "/etc/passwd"))
+    wait_until("the request", timeout: 5) { Dir[File.join(@spool, "requests", "*.json")].any? }
+    agent.turn
+    refused = read_message(tool, 2).fetch("result")
+    assert refused["isError"]
+    assert_match(/refused and nobody was asked: .*not inside this job's workspace/, refused.dig("content", 0, "text"))
+    send_message(tool, call(3, "Give me the code.", "a command line"))
+    assert_match(/secret_destination is an object/, read_message(tool, 3).dig("result", "content", 0, "text"))
+    assert_equal 1, events("operator_request").size, "only the allowed request reached the operator"
+  end
+
   test "this machine reports the capability, and `gembani operator-mcp` is a stdio server" do
     assert Role::Capabilities.discover(paneyard: Role::Paneyard.new(url: @paneyard.url, timeout: 5), bundled: nil)["operator_requests"]
     input = [ { "jsonrpc" => "2.0", "id" => 1, "method" => "tools/list" }, { "jsonrpc" => "2.0", "id" => 2, "method" => "tools/call", "params" => { "name" => "request_operator", "arguments" => { "reason" => "x" } } } ]
@@ -222,7 +254,7 @@ class OperatorRequestTest < ClientTest
 
   def new_agent
     state = Role::State.new(@state_file, log: ->(line) { @said << line })
-    operator = Role::OperatorRequests.new(state: state, directory: @spool)
+    operator = Role::OperatorRequests.new(state: state, directory: @spool, secrets: Role::OperatorSecrets.new(paneyard: Role::Paneyard.new(url: @paneyard.url, timeout: 5)))
     server = Role::ServerClient.new(url: @server.url, token: FakeFactory::TOKEN, timeout: 5)
     Role::Agent.new(server: server, state: state, worker: Role::Worker.new(paneyard: Role::Paneyard.new(url: @paneyard.url, timeout: 5), operator: operator), operator: operator,
                     capabilities: -> { { "git" => { "version" => "git version 2" } } }, disk: -> { nil }, log: ->(line) { @said << line })
@@ -247,8 +279,8 @@ class OperatorRequestTest < ClientTest
     wait_until("a request to be written", timeout: 5) { Dir[File.join(@spool, "requests", "*.json")].size > before }
   end
 
-  def call(id, reason)
-    { "jsonrpc" => "2.0", "id" => id, "method" => "tools/call", "params" => { "name" => "request_operator", "arguments" => { "reason" => reason } } }
+  def call(id, reason, destination = nil)
+    { "jsonrpc" => "2.0", "id" => id, "method" => "tools/call", "params" => { "name" => "request_operator", "arguments" => { "reason" => reason, "secret_destination" => destination }.compact } }
   end
 
   def send_message(tool, message)
