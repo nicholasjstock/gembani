@@ -20,12 +20,15 @@ appears, call `request_operator` once, with exactly what the person must do, and
 - **GitHub**: open https://github.com/login/device and enter the code the script printed. Quote the code.
   A device code shown to be approved is not a secret.
 - **Factory**: open the link the script printed and approve the code shown. Quote both.
-- **Claude**: open the link the script printed and sign in. The page gives a code. The person must write it into the
-  throwaway machine themselves, with this command typed where they can enter it, the code going in on its input:
-  `docker exec -i <container> sh -c 'umask 077; cat > /tmp/claude-login.code'`, with the container's real name
-  (the script prints the command; copy it). Ask them to answer when it is done.
+- **Claude**: open the link the script printed (the whole link, on one line: quote it exactly) and sign in. The page
+  gives a code. Call `request_operator` with that instruction and a `secret_destination` of
+  `{kind: container_file, container: "gembani-record-<pid>", path: "/tmp/claude-login.code"}`, the container being the
+  one the script printed (its name starts `gembani-record-`; the script labels it as this job's). The person types the code on Lab's page, and this
+  machine writes it straight into the throwaway machine: you only learn that it was delivered. If the answer is
+  plain text that looks like the code, do not use it, copy it or write it anywhere: call `request_operator` again with
+  the secret destination, and say why (the code must not pass through plain text). If the call says it was refused or could not be delivered, read why and ask again.
 
-Never ask the person to send a password, a token or the Claude sign-in code back through the answer, and never write
+Never ask the person to send a password, a token or the Claude sign-in code back as a plain answer, and never write
 any of them down yourself. In each request, say that the approval times out after 10 minutes, and that the script then
 stops. If the answer is a decline, or the script says nobody approved in time, stop and say so.
 

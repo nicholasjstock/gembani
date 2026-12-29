@@ -89,10 +89,44 @@ class RecordSetupTest < Minitest::Test
     assert_equal "base", meta["starts_from"]
     assert_operator body.length, :<=, 15_000
     assert_empty body.scan(/\{\{(\w+)\}\}/).flatten - %w[output base strategy note finding change records experiments]
-    assert_includes body, "docker exec -i <container> sh -c 'umask 077; cat > /tmp/claude-login.code'"
+    assert_includes body, "secret_destination"
+    assert_includes body, "container_file"
+    assert_includes body, "/tmp/claude-login.code"
+    assert_includes body, "gembani-record-"
+    assert_includes body, "do not use it"
     assert_includes body, "RECORD_SETUP_NO_TTY=1"
     assert_includes body, "10 minutes"
     assert_includes body, "request_operator"
+  end
+
+  def test_the_machine_is_labelled_as_the_jobs_own_for_secret_answers
+    assert_includes SCRIPT, 'label="--label gembani.run=$(basename "$PANEYARD_SCRATCH")"'
+    assert_match(/docker run -d --name "\$machine" \$label /, SCRIPT)
+    assert_includes File.read(File.join(ROOT, "docs/request-operator.md")), "gembani.run=<name of the folder in $PANEYARD_SCRATCH>"
+  end
+
+  def sign_in_link(text)
+    mod = Module.new
+    mod.module_eval(LOGIN.sub(/^return if .*$/, ""), File.join(ROOT, "sandbox/claude-login")) rescue nil
+    Object.new.extend(mod).send(:sign_in_link, text)
+  end
+
+  FULL = "https://claude.ai/oauth/authorize?code=true&client_id=9d1c250a-e61b-44d9-88ed-5944d1962f5e&response_type=code&" \
+         "redirect_uri=https%3A%2F%2Fconsole.anthropic.com%2Foauth%2Fcode%2Fcallback&scope=org%3Acreate_api_key+user%3Aprofile&" \
+         "code_challenge=abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG&code_challenge_method=S256&state=z-BJq650bAMbUasZA1W4YXBNT7WSCHDs4xalPlv69UGvk"
+
+  def test_a_link_wrapped_over_several_lines_comes_out_whole
+    wrapped = FULL.scan(/.{1,70}/).join("\r\n")
+    assert_equal FULL, sign_in_link("Browser didn't open? Use the url below to sign in\r\n\r\n#{wrapped}\r\n\r\nPaste code here if prompted > ")
+    assert_equal FULL, sign_in_link("visit:\n#{FULL}\n\nPaste code here")
+  end
+
+  def test_a_link_still_arriving_is_not_taken_for_the_whole
+    wrapped = FULL.scan(/.{1,70}/).join("\r\n")
+    assert_nil sign_in_link("Use the url below\r\n#{wrapped}")
+    assert_nil sign_in_link("Use the url below\r\n#{wrapped}\r\n")
+    assert_nil sign_in_link("Use the url below\r\n#{wrapped[0, 100]}")
+    assert_nil sign_in_link("nothing yet")
   end
 
   def test_scripts_parse
