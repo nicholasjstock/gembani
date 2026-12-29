@@ -437,8 +437,8 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
   and `run_check` may name `beside: [{repository, commit}]`: a scratch clone of each at exactly that commit at `../<name>` from the code, gone when the check ends (2.27: they, and the code, keep origin's branches as `refs/remotes/origin/*`, so a check can tell whether a commit is on its base).
   A repository or commit the machine lacks is a refusal naming it. Capabilities say `repository_sets: true`; see `wire/README.md`.
 - **Pins held to what is beside** (2.23). gembani's `factory.yml` says `cross_checks: [ tests ]`, so `tests` also runs in a set's check with the other
-  repositories at `../<name>`. There `test/integration/paneyard_pin_test.rb` holds `PANEYARD_COMMIT` to `../paneyard`'s HEAD (failing with both commits and what to set)
-  and to a branch of Paneyard where a clone with branches can be seen; with nothing beside, it passes saying it was not checked. `wire/cases/queue_job/repositories_three_job_carries_candidates.yml` is a job of three repositories.
+  repositories at `../<name>`. There `test/integration/paneyard_pin_test.rb` holds `PANEYARD_COMMIT` to `../paneyard`'s HEAD when that is the set's own commit, on no base branch of its origin (failing with both commits and what to set)
+  and to a branch of Paneyard where a clone with branches can be seen; with nothing beside, or a Paneyard that is on its base (the set did not change paneyard), it passes saying it was not checked. `wire/cases/queue_job/repositories_three_job_carries_candidates.yml` is a job of three repositories.
 - **A person's PRs, with the machine's own `gh` login** (2.17). Four more operations the server may name, each given plain data; the agent runs `gh` once,
   as the login `gh` is signed in as on that machine, against `-R owner/name`, from no checkout (the root directory), with `GH_PROMPT_DISABLED=1`. It never tries
   a write again and never forces anything (no `--admin`, `--auto`, squash, rebase or branch deletion). Each answers as any operation does, in its `command_result`
@@ -520,6 +520,8 @@ show what it is doing:
 - slots in use, the 5-hour and weekly subscription windows, and Factory's budget pools
 - load, memory, disk, and the worktrees each repository has, with how many no live job is using
 - what finished lately: outcome, how long it took, what it cost
+
+The machine agent also tells Lab, with each check-in (2.27, capability `host_load`), its CPUs, its 1, 5 and 15 minute load averages, its memory (total, available) and its swap (total, used), in bytes: read from /proc on Linux, from sysctl and vm_stat on macOS. What it cannot read is left out, never guessed.
 
 `status` prints it once (`--lines N` of each terminal, 3 by default). `dashboard` serves the same as a page that
 updates itself, until ctrl-c. A running job's log there is read from Paneyard only while a page is open, a page gets

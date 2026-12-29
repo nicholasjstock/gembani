@@ -127,6 +127,7 @@ each waiting call was handed (`answer` and `response`), by request id (`unknown_
 * `server.budget_drivers`: drivers the server asks the budget of. `server.result_files`: the files of
   results the server holds, `{ "512": { "notes/a.txt": "text" } }`, which a job's or a check's `inputs` name. A status number in place of the text (`409`) is the server refusing that file with it.
 * `disk`: `{ free, size }`, the room the machine's disk has, in bytes (none: it cannot measure it).
+* `host`: what the machine reads of itself, `{ cpus, load1, load5, load15, memory_total, memory_available, swap_total, swap_used }` (loads as numbers, the rest in bytes). Only the keys it can read are sent; `{}` says it can read none.
 * `bundled: true`: Paneyard is gembani's own, which knows no workspace but those `paneyard.workspaces`
   names (`[ { name, repositoryPath } ]`) and whose workspaces the agent makes itself, under `workspaces/`.
 * `agent: fresh`: the agent has not run before the case, so what it says on starting (its
@@ -140,8 +141,8 @@ The agent takes turns until one sends nothing and no check is still running. The
    `{ kind, payload }` (its sequence number is only checked to count up by one). An upload is
    `{ launch, path, content }` for a job's file and `{ check, path, content }` for a check's. A
    `{ fetch: <path> }` is a file of a result it fetched from the server for `inputs`, and a
-   `{ claim: { disk } }` is a call in that told the server how much room the disk has (only when it
-   can say).
+   `{ claim: { disk, host } }` is a call in that told the server how much room the disk has and what the machine
+   reads of its load, memory and swap (each only when it can say).
 2. **`leaves`** is exactly what differs from `world`: `origin` maps a ref to the commit it is now
    at (`null` when it is gone; a commit no label names is `{ is, parents, files }`, the files
    being those it changes against its first parent); `github` lists the PR rows that changed (`number` and the

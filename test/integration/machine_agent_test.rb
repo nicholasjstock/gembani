@@ -329,7 +329,7 @@ class MachineAgentTest < ClientTest
 
   test "capabilities say each tool, whether gh is signed in, whether Paneyard answers, and gembani's own Paneyard" do
     found = Role::Capabilities.discover(paneyard: paneyard_client, bundled: "c7c99b9af6a5844f2a7f13f971d3ce835cbca39b")
-    assert_equal %w[git gh claude codex paneyard trials gembani work_refs input_files check_output pull_requests files_commit repository_sets operator_requests edit_pr close_pr], found.keys
+    assert_equal %w[git gh claude codex paneyard trials gembani work_refs input_files check_output pull_requests files_commit repository_sets operator_requests edit_pr close_pr host_load], found.keys
     assert_equal true, found["operator_requests"], "a job's agent can ask the operator and wait: operator_request events up, answer_operator_request down"
     assert_equal true, found["input_files"], "queue_job's and run_check's inputs take files: the files of the results taken are fetched here"
     assert_equal true, found["check_output"], "a check's whole output goes up as a file"
@@ -385,6 +385,24 @@ class MachineAgentTest < ClientTest
     catch(:done) { machine.run(interval: 0) }
     assert_equal 3, calls
     assert_equal 1, @said.grep(/this turn failed \(Errno::ENOSPC: No space left on device - a check's log\); trying again/).size, @said.join("\n")
+  end
+
+  test "Host.load_report reads only what it can and sends nothing it guessed" do
+    report = Gembani::Host.load_report
+    assert_operator report["cpus"], :>=, 1
+    assert_equal %w[load1 load5 load15], (report.keys & %w[load1 load5 load15]) if File.readable?("/proc/loadavg")
+    assert_equal report.keys, report.keys.select { |key| report[key].is_a?(Numeric) && report[key] >= 0 }
+    unreadable = Gembani::Host.singleton_class
+    unreadable.alias_method :said_was, :said
+    unreadable.send(:define_method, :said) { |*_| nil }
+    File.singleton_class.alias_method :readable_was, :readable?
+    File.singleton_class.send(:define_method, :readable?) { |*_| false }
+    begin
+      assert_equal %w[cpus], Gembani::Host.load_report.keys
+    ensure
+      File.singleton_class.send(:alias_method, :readable?, :readable_was)
+      unreadable.send(:alias_method, :said, :said_was)
+    end
   end
 
   test "a low disk is told with each call in, and said here when it becomes low and when it has room again" do

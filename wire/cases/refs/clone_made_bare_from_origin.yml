@@ -39,6 +39,7 @@ then:
         operator_requests: true
         edit_pr: true
         close_pr: true
+        host_load: true
 - event:
     kind: refs
     payload:
