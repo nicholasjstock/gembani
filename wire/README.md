@@ -80,6 +80,16 @@ branch is not `lab/pr-*`, its head is another commit (`the head has moved: #7 is
 answered as closed with `already: true`, nothing run. Else it runs `gh pr close <number> -R <repository> --comment <comment>` with its own gh login and never deletes the
 branch. Result `{number, url, closed: true, state: "CLOSED"}`; GitHub's refusal is the `error` in its words (`gh pr close: <what gh said>`). Cases: `cases/close_pr/`.
 
+### Checks in a box (2.28, capability `environments`)
+
+A command of `factory.yml` is a string or `{ run, environment }`, and `environments: { name: { image, with, cpus, memory } }` says what each needs (`image`: a Dockerfile of the
+repository, read where factory.yml was read, never from the commit under test). The machine's `refs` event says such a command with its `environment` (and a `problem` for a map that
+is wrong). A machine reports `environments: { provider }` only when its person switched it on and the provider answers; there, `run_check` of a command that names an environment runs
+it in a box. Elsewhere it is refused in plain words, saying how to switch it on, and never run on the machine itself; so is an environment the file does not declare, a key it does not
+know, a missing image or Dockerfile, a check that serves. `run_check`'s arguments are unchanged. The `started` answer adds `environment: { name, provider }`; the `check` event adds
+`environment: { name, provider, box, ready_seconds }` (`box` and `ready_seconds` once a box was made; how long it took to be ready, in seconds). The log and files are the check's as ever.
+In a case, `world.environments: test` gives the machine a provider of the tests' own (a directory per box), and `{ answers: false }` one that does not answer. Cases: `cases/run_check/environment*.yml`.
+
 ### Operator requests (2.20, capability `operator_requests`; docs/request-operator.md)
 
 A job's agent can call the tool `request_operator` and wait. The agent reports each call as an `operator_request` event

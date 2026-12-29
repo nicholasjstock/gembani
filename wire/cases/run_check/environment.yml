@@ -1,0 +1,74 @@
+says: a command that names an environment runs in a box the machine's provider makes, and the event says where it ran
+since: "2.28"
+needs: [environments, check_output]
+world:
+  environments: test
+  commits:
+    base:
+      files:
+        "README.md": "x\n"
+        "factory/environments/rails.Dockerfile": "FROM ruby:3\n"
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+  workspace: { paneyard/job-1: change }
+  origin:
+    sim:
+      main: base
+      factory.yml:
+        environments:
+          rails: { image: factory/environments/rails.Dockerfile, with: [ "postgres:16", "redis:7" ], cpus: 2, memory: 4 }
+        commands:
+          tests: { run: 'test -f ok.txt && echo "checked in $BOX" && cat ../with.txt && echo report > "$FACTORY_OUT/report.txt"', environment: rails }
+command:
+  op: run_check
+  arguments: { key: $key, step_id: 1, repository: sim, base_branch: main, workspace: sim, name: tests, commit: change }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        started: true
+        run: test -f ok.txt && echo "checked in $BOX" && cat ../with.txt && echo report > "$FACTORY_OUT/report.txt"
+        from: repository
+        environment:
+          name: rails
+          provider: test
+- upload:
+    check: $key
+    path: report.txt
+    content: 'report
+
+      '
+- upload:
+    check: $key
+    path: ".gembani/check-output.log"
+    content: |
+      checked in box-1
+      postgres:16
+      redis:7
+      exit status: 0
+- event:
+    kind: check
+    payload:
+      key: $key
+      state: passed
+      log: |
+        checked in box-1
+        postgres:16
+        redis:7
+        exit status: 0
+      files: 1
+      output_file:
+        path: ".gembani/check-output.log"
+        bytes: 52
+        sha256: 708ab29a892708a66ab73c7e2f94cf3c6ab1ec0477de2bdf1f1f8cbd51248e2c
+      environment:
+        name: rails
+        provider: test
+        box: box-1
+        ready_seconds: $ready
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

@@ -1,5 +1,6 @@
 require_relative "../test_helper"
 require_relative "../support/machine_fakes"
+require_relative "../support/environment_fakes"
 require "yaml"
 
 # The machine wire as shared cases (wire/README.md): every file under wire/cases is run against
@@ -406,6 +407,10 @@ class WireCasesTest < ClientTest
     @bundled = world["bundled"] # gembani's own Paneyard: it knows no workspace but those the case names, and its workspaces are made by the agent
     @paneyard.workspaces.replace(paneyard.fetch("workspaces", []).map { |own| own.merge("repositoryPath" => own["repositoryPath"].to_s.gsub("<sandbox>", @sandbox)) }) if @bundled
     @disk = world["disk"]
+    # `environments: test`: this machine provides boxes (a test provider); `environments: { answers: false }`: it is switched on, and the provider does not answer.
+    @environments = if world["environments"]
+      DirectoryProvider.new(root: File.join(@sandbox, "boxes"), available: world["environments"] != { "answers" => false })
+    end
     @host = world["host"]
     @running = world.dig("operator", "running") # { run id => the job's key }
     server.fetch("result_files", {}).each { |result, files| files.each { |path, text| @server.result_files[[ result.to_i, path ]] = text } }
@@ -425,7 +430,8 @@ class WireCasesTest < ClientTest
     @state_file = File.join(@sandbox, "state", "machine.json")
     state = Role::State.new(@state_file)
     kept = Role::Repositories.new(root: File.join(@sandbox, "repos"), state: state, every: 0)
-    checks = Role::Checks.new(root: File.join(@sandbox, "checks"))
+    @service = Role::Environments::Service.new(@environments, idle: 0, most: 2) if @environments
+    checks = Role::Checks.new(root: File.join(@sandbox, "checks"), environments: @service)
     server = Role::ServerClient.new(url: @server.url, token: FakeFactory::TOKEN, timeout: 5)
     paneyard = Role::Paneyard.new(url: @paneyard.url, timeout: 5)
     @operator_directory = File.join(@sandbox, "operator")
@@ -433,7 +439,7 @@ class WireCasesTest < ClientTest
     (@running || {}).each { |run, launch| state.watching[run] = { "workspace" => "sim", "launch" => launch } } # runs the agent follows, as queue_job made it
     own = @bundled ? { workspaces: Role::Workspaces.new(root: File.join(@sandbox, "workspaces"), repositories: kept) } : {}
     Role::Agent.new(server: server, state: state, worker: Role::Worker.new(paneyard: paneyard, repositories: kept, checks: checks, server: server, trials: Gembani::Trials.new(root: File.join(@sandbox, "trials")), operator: operator, **own),
-                    repositories: kept, checks: checks, operator: operator, capabilities: -> { Role::Capabilities.discover(paneyard: paneyard) }, disk: -> { @disk }, host: -> { @host || {} }, log: ->(_) {})
+                    repositories: kept, checks: checks, operator: operator, capabilities: -> { Role::Capabilities.discover(paneyard: paneyard, environments: @service) }, disk: -> { @disk }, host: -> { @host || {} }, log: ->(_) {})
   end
 
   # Turns until one says nothing new and no check is running.

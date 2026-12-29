@@ -1,0 +1,30 @@
+says: an environment with no image, or whose Dockerfile the repository does not hold, refuses the check, and nothing is started
+since: "2.28"
+needs: [environments]
+world:
+  environments: test
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+  workspace: { paneyard/job-1: change }
+  origin:
+    sim:
+      main: base
+      factory.yml:
+        environments: { rails: { image: factory/environments/rails.Dockerfile } }
+        commands: { tests: { run: 'true', environment: rails } }
+command:
+  op: run_check
+  arguments: { key: $key, step_id: 1, repository: sim, base_branch: main, workspace: sim, name: tests, commit: change }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: 'command tests: the environment rails: the Dockerfile factory/environments/rails.Dockerfile is not in the repository where factory.yml was read; the check was not run'
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
