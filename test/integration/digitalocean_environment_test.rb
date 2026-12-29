@@ -1,0 +1,272 @@
+require_relative "machine_environments_test"
+require_relative "../support/fake_digitalocean"
+
+# The digitalocean provider (Gembani::MachineRole::Environments::DigitalOcean), without a real droplet or a real API
+# call, which would spend money: DigitalOcean is an in-process HTTP stub (FakeDigitalOcean) and ssh is a script
+# (support/fake_ssh) that pretends to be a droplet running docker. Everything above the provider is the same as for every
+# provider, so this test also runs real checks through it, as machine_environments_test.rb does with a directory.
+class DigitalOceanEnvironmentTest < MachineEnvironmentsTest
+  # Only this class's own tests, not the ones it inherits its helpers from.
+  def self.runnable_methods
+    methods_matching(/\Atest_/) & instance_methods(false).map(&:to_s)
+  end
+
+  Droplet = Env::DigitalOcean
+  SPEC = Env::Spec.new(name: "rails", dockerfile: "FROM ruby:3\n", path: "x.Dockerfile", with: [ "postgres:16" ], cpus: 8, memory: 16)
+
+  def setup
+    super
+    @api = FakeDigitalOcean.new
+    @ssh_root = File.join(@sandbox, "ssh")
+    FileUtils.mkdir_p(@ssh_root)
+    ENV["FAKE_SSH_ROOT"] = @ssh_root
+    @now = Time.now
+    @provider = build
+    @idle = 60
+  end
+
+  def teardown
+    super
+    @api.stop
+    ENV.delete("FAKE_SSH_ROOT")
+  end
+
+  test "size: the smallest CPU-Optimized size with the cpus and memory, read from the API; none is refused in plain words" do
+    sizes = {}
+    [ [ 8, 16 ], [ 1, 1 ], [ 5, 4 ], [ 2, 16 ], [ nil, nil ] ].each do |cpus, memory|
+      sizes[[ cpus, memory ]] = @provider.send(:size_for, Env::Spec.new(name: "x", dockerfile: "", cpus: cpus, memory: memory))
+    end
+    assert_equal({ [ 8, 16 ] => "c-8", [ 1, 1 ] => "c-4", [ 5, 4 ] => "c-8", [ 2, 16 ] => "c-8", [ nil, nil ] => "c-4" }, sizes)
+    error = assert_raises(Env::Refused) { @provider.send(:size_for, Env::Spec.new(name: "x", dockerfile: "", cpus: 64, memory: 16)) }
+    assert_match(/no CPU-Optimized \(c-\*\) size in fra1 has 64 vCPUs and 16 GB.*largest is c-16: 16 vCPUs, 32 GB/, error.message)
+    assert_equal "c-32", build(region: "nyc1").send(:size_for, Env::Spec.new(name: "x", dockerfile: "", cpus: 20, memory: 8))
+    assert_equal "s-8vcpu-16gb", build(size: "s-8vcpu-16gb").send(:size_for, SPEC), "a forced size is used as it is"
+    assert_match(/size nope .* is not one DigitalOcean offers in fra1/, assert_raises(Env::Refused) { build(size: "nope").send(:size_for, SPEC) }.message)
+  end
+
+  test "unavailable says why in plain words: no token, a token DigitalOcean refuses, an unknown region, a region not taking droplets, an API that does not answer" do
+    assert_nil @provider.unavailable
+    assert_match(/no DigitalOcean token: set GEMBANI_DIGITALOCEAN_TOKEN in this machine's machine\.env/, build(token: "").unavailable)
+    assert_match(/refused the token \(HTTP 401\)/, build(token: "wrong-token").unavailable)
+    assert_match(/no region mars1 \(it has ams2, fra1, nyc1\)/, build(region: "mars1").unavailable)
+    assert_match(/not making droplets in the region ams2/, build(region: "ams2").unavailable)
+    @api.stop
+    assert_match(/DigitalOcean does not answer/, build.unavailable)
+    assert_raises(Env::Refused) { build(token: "").make(SPEC) }
+    assert_empty @api.calls("POST", /droplets/)
+  end
+
+  test "a droplet is a box: made tagged with this machine's key, its checks run, files go in and out as tar, the droplet is deleted at the end" do
+    box = @provider.make(SPEC)
+    droplet = @api.droplets.first
+    assert_equal droplet["id"].to_s, box.id
+    assert_equal %w[gembani gembani-owner-o1], droplet["tags"]
+    assert_equal [ "c-8", "docker-24-04", "fra1" ], droplet.values_at("size_slug", "image", "region")
+    assert_equal [ @api.keys.first["id"] ], droplet["ssh_keys"]
+    assert_match(/shutdown -P \+120/, droplet["user_data"])
+    key = File.join(@state, "digitalocean_ed25519")
+    assert_equal 0o600, File.stat(key).mode & 0o777
+    assert_equal File.read("#{key}.pub").split.first(2).join(" "), @api.keys.first["public_key"]
+    assert_equal 1, @api.calls("POST", %r{/account/keys}).size
+    dir = box.start_check("k1", with: SPEC.with)
+    assert_equal "/factory/k1", dir
+    local = File.join(@sandbox, "local")
+    FileUtils.mkdir_p(File.join(local, "sub"))
+    File.write(File.join(local, "sub", "a.txt"), "hello\n")
+    script = File.join(@sandbox, "command.sh")
+    File.write(script, "echo \"in $PWD $X\"\ncp sub/a.txt \"$FACTORY_OUT/a.txt\"\nexit 3\n")
+    box.put(local, "code")
+    box.put(script, "command.sh")
+    box.put(File.join(@sandbox, "empty-out").tap { |path| FileUtils.mkdir_p(path) }, "out")
+    log = File.join(@sandbox, "log")
+    code = box.run("cd sub && cp a.txt ../b.txt; echo \"on $X\"; cp ../b.txt \"$FACTORY_OUT/b.txt\"; exit 3", env: { "X" => "1; echo no", "FACTORY_OUT" => "#{dir}/out" }, chdir: "code", log: log)
+    assert_equal 3, code
+    assert_match(/\Aon 1; echo no\n\z/, File.read(log), "output appended to the log, an argument is one argument")
+    out = File.join(@sandbox, "fetched")
+    FileUtils.mkdir_p(out)
+    box.fetch("out", out)
+    assert_equal "hello\n", File.read(File.join(out, "b.txt"))
+    assert_predicate box, :reusable?
+    box.end_check
+    assert_not Dir.exist?(File.join(@ssh_root, droplet_host(droplet), "containers", "gembani-box-o1-*"))
+    box.destroy
+    assert_empty @api.live, "the droplet is deleted"
+    assert_equal 1, @api.calls("DELETE").size
+    again = build.make(SPEC)
+    assert_equal 1, @api.calls("POST", %r{/account/keys}).size, "the key is registered once, then found by its public key"
+    again.destroy
+  end
+
+  test "interrupt ends the remote process at once and the box is not reused" do
+    box = @provider.make(SPEC)
+    box.start_check("k1", with: [])
+    log = File.join(@sandbox, "log")
+    began = Time.now
+    runner = Thread.new { box.run("sleep 30", env: {}, chdir: ".", log: log) }
+    sleep 1
+    box.interrupt
+    code = runner.value
+    assert_operator Time.now - began, :<, 15
+    assert_not_equal 0, code
+    refute_predicate box, :reusable?
+    box.destroy
+    assert_empty @api.live
+  end
+
+  test "the image is built once per Dockerfile on a droplet, keyed by its SHA-256, and the with images run beside the box on a network of the check's own" do
+    box = @provider.make(SPEC)
+    box.start_check("k1", with: SPEC.with)
+    log = File.read(File.join(@ssh_root, "ssh.log")).delete("\\")
+    assert_match(/docker build --tag gembani-environment:#{Digest::SHA256.hexdigest(SPEC.dockerfile)} /, log)
+    assert_match(/docker network create --label io.gembani.machine=o1 --label io.gembani.kind=network gembani-net-o1-/, log)
+    assert_match(/docker run -d --name gembani-with-o1-\S+ --network gembani-net-o1-\S+ --network-alias postgres /, log)
+    assert_no_match(/--cpus|--memory/, log, "the droplet is the limit")
+    box.end_check
+    box.start_check("k2", with: [])
+    assert_equal 1, log.scan("docker build").size
+    box.destroy
+  end
+
+  test "a droplet that does not answer, or that DigitalOcean will not make, leaves nothing and says so" do
+    @api.refuse_droplets = true
+    error = assert_raises(Env::Failed) { @provider.make(SPEC) }
+    assert_match(/would not make a droplet: DigitalOcean answered 422: droplet limit reached/, error.message)
+    @api.refuse_droplets = false
+    silent = Droplet.new(owner: "o1", token: FakeDigitalOcean::TOKEN, state: @state, api: Env::DigitalOceanAPI.new(token: FakeDigitalOcean::TOKEN, base: @api.url), ssh: "false", poll: 0.01, ready: 0.05, clock: -> { Time.now })
+    assert_raises(Env::Failed) { silent.make(SPEC) }
+    assert_empty @api.live, "the droplet that never answered is deleted"
+  end
+
+  test "checks run in droplets through everything above the provider: reported as digitalocean with the droplet's id, reused while idle, then deleted" do
+    publish("environments" => ENVIRONMENTS, "commands" => { "tests" => { "run" => "echo here; echo made > \"$FACTORY_OUT/a.txt\"; exit 3", "environment" => "rails" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    ended = settle(machine, "check-1")
+    assert_equal "failed", ended["state"]
+    assert_match(/\Ahere\nexit status: 3\n\z/, ended["log"])
+    assert_equal({ "name" => "rails", "provider" => "digitalocean", "box" => @api.droplets.first["id"].to_s }, ended["environment"].reject { |key, _| key == "ready_seconds" })
+    assert_equal "made\n", @server.uploads.find { |upload| upload["path"] == "a.txt" }["bytes"]
+    assert_equal "c-4", @api.droplets.first["size_slug"], "cpus 2, memory 4"
+    @server.add_command("c2", "run_check", check_arguments(@start, key: "check-2"))
+    settle(machine, "check-2")
+    assert_equal 1, @api.calls("POST", %r{\A/v2/droplets\z}).size, "the second check took the droplet kept for it"
+    assert_equal 1, @api.live.size
+    service.shutdown
+    assert_empty @api.live
+  end
+
+  test "an environment the API cannot size is refused in the check's log and nothing is made" do
+    publish("environments" => { "rails" => ENVIRONMENTS["rails"].merge("cpus" => 64) }, "commands" => { "tests" => { "run" => "true", "environment" => "rails" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    ended = settle(machine, "check-1")
+    assert_equal "failed", ended["state"]
+    assert_match(/no CPU-Optimized \(c-\*\) size in fra1 has 64 vCPUs/, ended["log"])
+    assert_empty @api.droplets
+  end
+
+  test "the sweep deletes what this machine's owner left and no longer holds, and what is past the age limit; never another owner's or an untagged droplet" do
+    mine = @api.leave(owner: "o1", age: 60)
+    old = @api.leave(owner: "o1", age: 3 * 3600)
+    other = @api.leave(owner: "another", age: 3 * 3600)
+    untagged = @api.leave(owner: "o1", age: 3 * 3600, tags: [ "web" ])
+    held = @provider.make(SPEC)
+    assert_equal 2, @provider.sweep
+    assert_equal [ other, untagged, held.id.to_i ].sort, @api.live.sort
+    assert_not_includes @api.live, mine
+    assert_not_includes @api.live, old
+    @now += 7201
+    assert_equal 1, @provider.sweep, "a held droplet is deleted at the age limit"
+    assert_equal [ other, untagged ].sort, @api.live.sort
+    refute_predicate held, :reusable?
+  end
+
+  test "a box near the age limit is not given another check" do
+    box = @provider.make(SPEC)
+    assert_predicate box, :reusable?
+    @now += 7200 - 59
+    refute_predicate box, :reusable?, "it would not outlive the idle window"
+    box.destroy
+  end
+
+  test "a crash leaves nothing: a droplet made by an agent that died is deleted when the next one starts, and then every so often" do
+    crashed = @provider.make(SPEC)
+    id = crashed.id.to_i
+    assert_equal [ id ], @api.live
+    # The agent dies: nothing is let go. The one that starts next holds nothing.
+    restarted = build
+    service = Env::Service.new(restarted, idle: 60, most: 2)
+    assert_equal 1, service.sweep
+    assert_empty @api.live
+    late = @api.leave(owner: "o1", age: 10)
+    service.tidy
+    assert_includes @api.live, late, "the periodic sweep waits for its time"
+    @now += 301
+    service.tidy
+    assert_empty @api.live
+  end
+
+  test "the start of the agent sweeps and says so; the settings name the provider, the token comes from machine.env only" do
+    file = File.join(@sandbox, "machine.env")
+    File.write(file, "GEMBANI_URL=http://x\nGEMBANI_TOKEN=t\nGEMBANI_ENVIRONMENTS=digitalocean\nGEMBANI_DIGITALOCEAN_TOKEN=#{FakeDigitalOcean::TOKEN}\nGEMBANI_DIGITALOCEAN_REGION=nyc1\nGEMBANI_DIGITALOCEAN_MAX_AGE=900\nGEMBANI_DIGITALOCEAN_SIZE=c-4\n")
+    ENV["GEMBANI_ENV"] = file
+    ENV["GEMBANI_DIGITALOCEAN_TOKEN"] = "from-the-environment"
+    service = Env.from_settings(Gembani::Settings.new, owner: "o9", state: @state)
+    assert_equal "digitalocean", service.name
+    assert_kind_of Droplet, service.provider
+    provider = service.provider
+    assert_equal [ FakeDigitalOcean::TOKEN, "nyc1", "c-4", 900 ], [ provider.instance_variable_get(:@token), provider.instance_variable_get(:@region), provider.instance_variable_get(:@size), provider.max_age ]
+    File.write(file, "GEMBANI_ENVIRONMENTS=digitalocean\n")
+    assert_match(/no DigitalOcean token/, Env.from_settings(Gembani::Settings.new, owner: "o9", state: @state).unavailable)
+  ensure
+    ENV.delete("GEMBANI_ENV")
+    ENV.delete("GEMBANI_DIGITALOCEAN_TOKEN")
+  end
+
+  test "the token is in the Authorization header of the API calls and nowhere else: no log, no event, no argument, no user data, no key file" do
+    publish("environments" => ENVIRONMENTS, "commands" => { "tests" => { "run" => "echo ok", "environment" => "rails" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    ended = settle(machine, "check-1")
+    service.shutdown
+    secret = FakeDigitalOcean::TOKEN
+    refute_empty @api.calls
+    @api.calls.each { |call| assert_equal "Bearer #{secret}", call[:authorization] }
+    assert_none_contain secret, @api.calls.map { |call| call[:path] }, "paths"
+    assert_none_contain secret, @api.calls.map { |call| call[:body] }, "bodies (user data included)"
+    assert_none_contain secret, [ File.read(File.join(@ssh_root, "ssh.log")) ], "ssh arguments"
+    assert_none_contain secret, [ JSON.generate(ended), JSON.generate(@server.events), @said.join("\n") ], "events and logs"
+    assert_none_contain secret, Dir[File.join(@state, "**", "*")].select { |path| File.file?(path) }.map { |path| File.read(path) }, "state files"
+    bad = build(token: secret + "x")
+    error = bad.unavailable
+    assert_no_match(/#{Regexp.escape(secret)}/, error.to_s)
+    scrubbed = Env::DigitalOceanAPI.new(token: secret).scrub("x #{secret} y")
+    assert_equal "x [token] y", scrubbed
+  end
+
+  test "the provider is the digitalocean capability" do
+    assert_equal({ "provider" => "digitalocean" }, Role::Capabilities.discover(paneyard: Role::Paneyard.new(url: @paneyard.url, timeout: 5), environments: service)["environments"])
+    @api.token = "rotated"
+    @now += 61
+    assert_not Role::Capabilities.discover(paneyard: Role::Paneyard.new(url: @paneyard.url, timeout: 5), environments: service).key?("environments")
+  end
+
+  private
+
+  def assert_none_contain(secret, texts, where)
+    texts.each { |text| assert_not_includes text.to_s, secret, "the token is in #{where}" }
+  end
+
+  def droplet_host(droplet)
+    droplet["networks"]["v4"].first["ip_address"]
+  end
+
+  def build(token: FakeDigitalOcean::TOKEN, region: "fra1", size: nil, poll: 0.01)
+    @state = File.join(@sandbox, "state", "digitalocean")
+    Droplet.new(owner: "o1", token: token, state: @state, api: Env::DigitalOceanAPI.new(token: token, base: @api.url), region: region, size: size, idle: 60,
+                ssh: File.expand_path("../support/fake_ssh", __dir__), clock: -> { @now }, poll: poll, say: ->(line) { @said << line })
+  end
+end
