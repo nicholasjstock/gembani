@@ -261,6 +261,109 @@ class MachineEnvironmentsTest < ClientTest
     assert_not File.exist?(File.join(@sandbox, "checks", "check-1", "status"))
   end
 
+  SHARDED = { "rails" => { "image" => DOCKERFILE, "cpus" => 2, "memory" => 4, "shards" => 3 } }.freeze
+
+  test "shards: one check's command runs in N boxes at once, from the same image, each with its own FACTORY_SHARD, FACTORY_SHARDS and $FACTORY_OUT" do
+    @most = 3
+    publish("environments" => SHARDED, "commands" => { "tests" => { "run" => "echo \"shard $FACTORY_SHARD of $FACTORY_SHARDS in $BOX\"; echo mine > \"$FACTORY_OUT/own.txt\"; echo $FACTORY_SHARD > \"$FACTORY_OUT/n.txt\"; echo $FACTORY_OUT >> #{File.join(@sandbox, 'outs')}", "environment" => "rails" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    ended = settle(machine, "check-1")
+    assert_equal "passed", ended["state"], ended["log"]
+    assert_equal 3, @provider.made
+    assert_equal [ [ "box-1", "box-2", "box-3" ].sort ], [ @provider.kinds(:made).map { |event| event[1] }.sort ]
+    assert_equal 1, @provider.kinds(:made).map { |event| event.last }.uniq.size, "every box from the same image"
+    assert_equal 3, File.read(File.join(@sandbox, "outs")).lines.uniq.size, "an $FACTORY_OUT of its own in each box"
+    assert_equal %w[shard-1/n.txt shard-1/own.txt shard-2/n.txt shard-2/own.txt shard-3/n.txt shard-3/own.txt], @server.uploads.map { |upload| upload["path"] }.reject { |path| path == Role::Checks::OUTPUT }.sort
+    assert_equal "2\n", @server.uploads.find { |upload| upload["path"] == "shard-2/n.txt" }["bytes"]
+    assert_equal 3, ended["environment"]["boxes"].size
+    assert_equal %w[box-1 box-2 box-3], ended["environment"]["boxes"].map { |box| box["box"] }.sort
+    assert_equal({ "name" => "rails", "provider" => "test" }, ended["environment"].slice("name", "provider"))
+    started = @server.events.find { |event| event["kind"] == "command_result" }["payload"]["result"]
+    assert_equal({ "name" => "rails", "provider" => "test" }, started["environment"], "nothing of shards is said at the start")
+    whole = @server.uploads.find { |upload| upload["path"] == Role::Checks::OUTPUT }["bytes"]
+    (1..3).each { |n| assert_match(/== shard #{n} of 3: passed \(box box-\d\) ==\nshard #{n} of 3 in box-\d\n/, whole) }
+  end
+
+  test "shards: the check passes only when every shard exits 0; the whole log has every shard, the failed ones first, each headed by how it ended" do
+    @most = 3
+    publish("environments" => SHARDED, "commands" => { "tests" => { "run" => "echo ran $FACTORY_SHARD; [ $FACTORY_SHARD = 1 ] || exit $((FACTORY_SHARD + 10))", "environment" => "rails" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    ended = settle(machine, "check-1")
+    assert_equal "failed", ended["state"]
+    whole = @server.uploads.find { |upload| upload["path"] == Role::Checks::OUTPUT }["bytes"]
+    heads = whole.lines.grep(/\A== shard/).map { |line| line[/shard \d of 3: [^(]*/].strip }
+    assert_equal [ "shard 2 of 3: failed, exit status 12", "shard 3 of 3: failed, exit status 13", "shard 1 of 3: passed" ], heads
+    assert_match(/ran 2\n/, whole)
+    assert_match(/exit status: 12\n\z/, whole, "the first failed shard's code, after every shard has been heard")
+  end
+
+  test "shards: stopping the check stops every shard and lets every box go" do
+    @most = 3
+    publish("environments" => SHARDED, "commands" => { "tests" => { "run" => "echo going >> #{File.join(@sandbox, 'going')}; sleep 30", "environment" => "rails" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    machine.turn
+    assert wait_for { File.exist?(File.join(@sandbox, "going")) && File.read(File.join(@sandbox, "going")).lines.size == 3 }
+    @server.add_command("c2", "stop_check", { "key" => "check-1" })
+    machine.turn
+    assert_equal true, @server.events.find { |event| event["payload"]["key"] == "c2" }["payload"]["result"]["stopped"]
+    assert_equal %w[box-1 box-2 box-3], @provider.kinds(:destroyed).map(&:last).sort
+    assert_equal "interrupted", checks.state("check-1")
+  end
+
+  test "shards: a box lost ends the check as a lost box does, the other shards stopped, saying which in the log" do
+    @most = 3
+    @provider.fail_nth = 2
+    publish("environments" => SHARDED, "commands" => { "tests" => { "run" => "sleep 30", "environment" => "rails" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    ended = settle(machine, "check-1")
+    assert_equal "failed", ended["state"]
+    whole = @server.uploads.find { |upload| upload["path"] == Role::Checks::OUTPUT }["bytes"]
+    assert_match(/a box was lost, so the check ended \(shard \d: the droplet box-2 vanished\)/, whole)
+    assert_match(/its box was lost ==\nthe droplet box-2 vanished/, whole)
+    assert_match(/not finished: the check ended first/, whole)
+    assert_match(/exit status: 2\n\z/, whole)
+  end
+
+  test "shards: past what the provider allows, the check is refused in plain words and nothing starts; the local ones wait their turn at ENVIRONMENTS_MOST" do
+    publish("environments" => { "rails" => { "image" => DOCKERFILE, "shards" => 11 } }, "commands" => { "tests" => { "run" => "true", "environment" => "rails" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    machine.turn
+    error = @server.events.find { |event| event["payload"]["key"] == "c1" }["payload"]
+    assert_match(/shards: 11.*allows at most 10 boxes at once/, error.to_json)
+    assert_equal 0, @provider.made
+    assert_raises(Env::Refused) { Env.resolve({ "a" => { "image" => DOCKERFILE, "shards" => 0 } }, "a", read: ->(_) { "FROM x\n" }) }
+    assert_raises(Env::Refused) { Env.resolve({ "a" => { "image" => DOCKERFILE, "shards" => "3" } }, "a", read: ->(_) { "FROM x\n" }) }
+    assert_equal 1, Env.resolve({ "a" => { "image" => DOCKERFILE } }, "a", read: ->(_) { "FROM x\n" }).shard_count
+  end
+
+  test "shards: on a local provider no more run at once than ENVIRONMENTS_MOST, the rest after them" do
+    local = Class.new(DirectoryProvider) { def local? = true }.new(root: File.join(@sandbox, "local-boxes"))
+    @provider = local
+    @most = 2
+    @idle = 0
+    publish("environments" => SHARDED, "commands" => { "tests" => { "run" => "echo s$FACTORY_SHARD-start >> #{File.join(@sandbox, 'order')}; sleep 0.4; echo end >> #{File.join(@sandbox, 'order')}", "environment" => "rails" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    ended = settle(machine, "check-1")
+    assert_equal "passed", ended["state"], ended["log"]
+    order = File.read(File.join(@sandbox, "order")).lines.map { |line| line.split("-").last.strip }
+    running = 0
+    peak = order.map { |what| running += (what == "start" ? 1 : -1); running }.max
+    assert_equal 2, peak
+    assert_equal 3, order.count("start")
+  end
+
   test "a box that cannot be made fails the check, saying why in its log; a check waiting for its turn can be stopped" do
     @provider.fail_making = "no room on the droplet"
     publish("environments" => ENVIRONMENTS, "commands" => { "tests" => { "run" => "true", "environment" => "rails" } })
@@ -380,6 +483,34 @@ class MachineEnvironmentsTest < ClientTest
     assert_equal "ran\n", File.read(File.join(box, "prepared")), "prepare ran once in the box, not for each check"
     assert_equal %w[Gemfile Gemfile.lock], File.read(File.join(box, "seen")).split.sort, "the prepare_from files are the only repository files it could read"
     assert_kind_of Numeric, one["environment"]["ready_seconds"]
+  end
+
+  test "prepare runs in every shard's box before its source is in it" do
+    @most = 3
+    first = commit(@checkout, "Gemfile" => "g\n", "Gemfile.lock" => "l\n")
+    git(@checkout, "push", "--quiet", "origin", "main")
+    sharded = { "rails" => PREPARED["rails"].merge("shards" => 3) }
+    publish("environments" => sharded, "commands" => { "tests" => { "run" => "test -f ../../prepared", "environment" => "rails" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(first, key: "check-1"))
+    ended = settle(machine, "check-1")
+    assert_equal "passed", ended["state"], ended["log"]
+    3.times { |i| assert_equal "ran\n", File.read(File.join(@sandbox, "boxes", "box-#{i + 1}", "prepared")) }
+  end
+
+  test "a prepare that fails in a sharded check ends it in plain words and the command never runs" do
+    @most = 3
+    first = commit(@checkout, "Gemfile" => "g\n", "Gemfile.lock" => "l\n")
+    failing = { "rails" => PREPARED["rails"].merge("prepare" => "echo bundle-said-no; exit 7", "shards" => 3) }
+    publish("environments" => failing, "commands" => { "tests" => { "run" => "echo suite-ran", "environment" => "rails" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(first, key: "check-1"))
+    ended = settle(machine, "check-1")
+    assert_equal "failed", ended["state"]
+    assert_includes ended["log"], "prepare failed: its exit status was 7"
+    refute_includes ended["log"], "suite-ran"
   end
 
   test "prepare_from is read at the check's commit, not at the base" do

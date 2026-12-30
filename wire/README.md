@@ -87,7 +87,7 @@ repository, read where factory.yml was read, never from the commit under test). 
 is wrong). A machine reports `environments: { provider }` only when its person switched it on and the provider answers; there, `run_check` of a command that names an environment runs
 it in a box. Elsewhere it is refused in plain words, saying how to switch it on, and never run on the machine itself; so is an environment the file does not declare, a key it does not
 know, a missing image or Dockerfile, a check that serves. `run_check`'s arguments are unchanged. The `started` answer adds `environment: { name, provider }`; the `check` event adds
-`environment: { name, provider, box, ready_seconds }` (`box` and `ready_seconds` once a box was made; how long it took to be ready, in seconds). The log and files are the check's as ever.
+`environment: { name, provider, box, ready_seconds }` (`box` and `ready_seconds` once a box was made; how long it took to be ready, in seconds; a check that ran in several boxes at once, `shards:` of its environment, adds `boxes: [{ box, ready_seconds }]`, one per box, `box` and `ready_seconds` being the first's and the longest). The log and files are the check's as ever.
 In a case, `world.environments: test` gives the machine a provider of the tests' own (a directory per box), and `{ answers: false }` one that does not answer. Cases: `cases/run_check/environment*.yml`.
 
 ### Operator requests (2.20, capability `operator_requests`; docs/request-operator.md)
