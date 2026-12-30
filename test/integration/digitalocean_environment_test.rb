@@ -38,10 +38,95 @@ class DigitalOceanEnvironmentTest < MachineEnvironmentsTest
     end
     assert_equal({ [ 8, 16 ] => "c-8", [ 1, 1 ] => "c-4", [ 5, 4 ] => "c-8", [ 2, 16 ] => "c-8", [ nil, nil ] => "c-4" }, sizes)
     error = assert_raises(Env::Refused) { @provider.send(:size_for, Env::Spec.new(name: "x", dockerfile: "", cpus: 64, memory: 16)) }
-    assert_match(/no CPU-Optimized \(c-\*\) size in fra1 has 64 vCPUs and 16 GB.*largest is c-16: 16 vCPUs, 32 GB/, error.message)
+    assert_match(/no CPU-Optimized \(c-\*\) size in fra1 has 64 vCPUs and 16 GB of memory.*largest is c-16: 16 vCPUs, 32 GB/, error.message)
     assert_equal "c-32", build(region: "nyc1").send(:size_for, Env::Spec.new(name: "x", dockerfile: "", cpus: 20, memory: 8))
     assert_equal "s-8vcpu-16gb", build(size: "s-8vcpu-16gb").send(:size_for, SPEC), "a forced size is used as it is"
     assert_match(/size nope .* is not one DigitalOcean offers in fra1/, assert_raises(Env::Refused) { build(size: "nope").send(:size_for, SPEC) }.message)
+  end
+
+  test "size words: no c-* size in the region names where the account has them; no cpus or memory is not '1 vCPUs and 0 GB'; too small names the largest and what to do" do
+    none = assert_raises(Env::Refused) { build(region: "lon1").send(:size_for, SPEC) }
+    assert_equal "DigitalOcean offers no CPU-Optimized (c-*) size in lon1 to this account; it has them in fra1, nyc1 (GEMBANI_DIGITALOCEAN_REGION), or set GEMBANI_DIGITALOCEAN_SIZE", none.message
+    large = assert_raises(Env::Refused) { @provider.send(:size_for, Env::Spec.new(name: "x", dockerfile: "", cpus: 64)) }
+    assert_match(/has 64 vCPUs \(the largest is c-16: 16 vCPUs, 32 GB\)\. New DigitalOcean accounts are limited.*larger one is asked for from DigitalOcean/, large.message)
+    assert_no_match(/0 GB|1 vCPUs/, large.message)
+    plain = assert_raises(Env::Refused) { @provider.send(:size_for, Env::Spec.new(name: "x", dockerfile: "", memory: 512)) }
+    assert_no_match(/vCPUs and|0 GB/, plain.message)
+    nothing = Env::Spec.new(name: "x", dockerfile: "")
+    api = Env::DigitalOceanAPI.new(token: FakeDigitalOcean::TOKEN, base: @api.url)
+    api.define_singleton_method(:all) { |path, key| super(path, key).reject { |each| each["slug"].to_s.start_with?("c-") } }
+    bare = Droplet.new(owner: "o1", token: FakeDigitalOcean::TOKEN, state: @state, api: api)
+    assert_match(/offers no CPU-Optimized \(c-\*\) size in fra1 to this account; it has none in any region, or set GEMBANI_DIGITALOCEAN_SIZE/, assert_raises(Env::Refused) { bare.send(:size_for, nothing) }.message)
+  end
+
+  test "the droplet's user data lifts the ufw ssh limit and opens nothing but ssh" do
+    @provider.make(SPEC).destroy
+    data = @api.requests.find { |request| request[:method] == "POST" && request[:path] == "/v2/droplets" }[:body]
+    commands = JSON.parse(data)["user_data"].lines.grep(/\A  - /).map { |line| line.sub("  - ", "").strip }
+    assert_equal [ "shutdown -P +120", "ufw --force delete limit 22/tcp || true", "ufw allow 22/tcp || true" ], commands
+  end
+
+  test "one ssh connection per droplet: past ufw's limit of new connections nothing is refused, and destroy closes the master and its socket" do
+    ENV["FAKE_SSH_LIMIT"] = "6/30"
+    box = @provider.make(SPEC)
+    box.start_check("k1", with: SPEC.with)
+    local = File.join(@sandbox, "local")
+    FileUtils.mkdir_p(local)
+    File.write(File.join(local, "a"), "x")
+    box.put(local, "code")
+    assert_equal 0, box.run("true", env: {}, chdir: ".", log: File.join(@sandbox, "log"))
+    out = File.join(@sandbox, "fetched")
+    FileUtils.mkdir_p(out)
+    box.fetch("code", out)
+    connections = File.read(File.join(@ssh_root, "connections.log")).lines
+    assert_equal 1, connections.size, "every call rode the one connection"
+    assert_operator File.read(File.join(@ssh_root, "ssh.log")).lines.size, :>, 12
+    socket = @provider.instance_variable_get(:@masters).values.first
+    assert_operator File.stat(File.dirname(socket)).mode & 0o777, :==, 0o700
+    assert File.exist?(socket)
+    box.destroy
+    assert_not File.exist?(socket), "the master's socket is gone"
+    assert_match(/ -O exit/, File.read(File.join(@ssh_root, "ssh.log")))
+    assert_empty @provider.instance_variable_get(:@masters)
+  ensure
+    ENV.delete("FAKE_SSH_LIMIT")
+  end
+
+  test "without a master the fake's limit refuses: the old one-connection-per-call way fails" do
+    ENV["FAKE_SSH_LIMIT"] = "6/30"
+    plain = [ File.expand_path("../support/fake_ssh", __dir__), "-T", "root@203.0.113.7" ]
+    results = 8.times.map { Env.capture([ *plain, "docker version" ]).last }
+    assert_equal [ true ] * 6 + [ false ] * 2, results
+  ensure
+    ENV.delete("FAKE_SSH_LIMIT")
+  end
+
+  test "a refused or reset connection is tried again with a pause; a command's own failure is not" do
+    ENV["FAKE_SSH_REFUSE"] = "3"
+    box = @provider.make(SPEC)
+    assert File.exist?(@provider.instance_variable_get(:@masters).values.first)
+    box.destroy
+    remote = Env::RemoteDocker.new(owner: "o1", ssh: [ "x" ], droplet: nil, digitalocean: @provider)
+    tries = 0
+    remote.define_singleton_method(:remote) { |_text| [ "sh", "-c", (tries += 1) < 3 ? "echo 'ssh: connect to host h port 22: Connection reset by peer' >&2; exit 255" : "echo ok" ] }
+    assert_equal [ "ok\n", true ], remote.shell("x")
+    assert_equal 3, tries
+    tries = 0
+    remote.define_singleton_method(:remote) { |_text| tries += 1; [ "sh", "-c", "echo 'no such container' >&2; exit 1" ] }
+    assert_equal [ "no such container\n", false ], remote.shell("x")
+    assert_equal 1, tries, "a command's own failure is returned at once"
+    tries = 0
+    remote.define_singleton_method(:remote) { |_text| tries += 1; [ "sh", "-c", "echo 'ssh: connect to host h port 22: Connection refused' >&2; exit 255" ] }
+    assert_equal false, remote.shell("x").last
+    assert_equal Env::RemoteDocker::RETRIES + 1, tries, "a few times, then it says so"
+  ensure
+    ENV.delete("FAKE_SSH_REFUSE")
+  end
+
+  test "the droplet is waited for until cloud-init is done, then Docker must answer again" do
+    @provider.make(SPEC).destroy
+    lines = File.read(File.join(@ssh_root, "ssh.log")).lines.map { |line| line[/(docker version|cloud-init)/, 1] }.compact
+    assert_equal [ "docker version", "cloud-init", "docker version" ], lines.first(3)
   end
 
   test "unavailable says why in plain words: no token, a token DigitalOcean refuses, an unknown region, a region not taking droplets, an API that does not answer" do
@@ -264,9 +349,151 @@ class DigitalOceanEnvironmentTest < MachineEnvironmentsTest
     droplet["networks"]["v4"].first["ip_address"]
   end
 
-  def build(token: FakeDigitalOcean::TOKEN, region: "fra1", size: nil, poll: 0.01)
+  # --- the registry cache ---
+
+  RSPEC = Env::Spec.new(name: "rails", repository: "acme/lab", dockerfile: "FROM ruby:3\nCOPY Gemfile Gemfile.lock ./\n", path: "x.Dockerfile", with: [ "postgres:16" ], cpus: 8, memory: 16,
+                        context: { "Gemfile" => "source 'x'\n", "Gemfile.lock" => "GEM\n" })
+
+  def docker_lines
+    File.readlines(File.join(@ssh_root, "ssh.log")).map { |line| line.strip.delete("\\") }.select { |line| line.include?("docker ") }
+  end
+
+  def secret_everywhere
+    files = Dir[File.join(@ssh_root, "**", "*")].select { |file| File.file?(file) && !file.end_with?("credential") }
+    files.select { |file| File.binread(file).include?(FakeDigitalOcean::TOKEN) }
+  end
+
+  test "without the setting an image is built on the box as before: no registry, no buildx, no login" do
+    @provider.make(SPEC).destroy
+    assert_empty docker_lines.grep(/buildx|login|logout|push|pull/)
+    assert_equal 1, docker_lines.grep(/docker build /).size
+    assert_empty @api.calls(nil, %r{/v2/registry})
+  end
+
+  test "with the setting the image is built with BuildKit's registry cache, loaded, tagged with the digest and pushed; login is over stdin and gone before the check" do
+    provider = build(registry: "acme")
+    box = provider.make(RSPEC)
+    ref = "registry.digitalocean.com/acme/#{provider.instance_variable_get(:@cache).repository(RSPEC)}"
+    line = docker_lines.grep(/buildx build/).first
+    assert_includes line, "--cache-from type=registry,ref=#{ref}:cache"
+    assert_includes line, "--cache-to type=registry,ref=#{ref}:cache,mode=max"
+    assert_includes line, "--load"
+    assert_match(/--tag #{Regexp.escape(ref)}:sha-\h{16}/, line)
+    assert_match(%r{docker push #{Regexp.escape(ref)}:sha-\h{16}}, docker_lines.grep(/docker push/).first)
+    assert_equal 1, docker_lines.grep(/docker login/).size
+    assert_equal 1, docker_lines.grep(/docker logout/).size
+    assert_operator docker_lines.index { |each| each.include?("docker logout") }, :<, docker_lines.index { |each| each.include?("docker run") }, "logged out before any box runs"
+    refute File.exist?(File.join(@ssh_root, Dir.children(@ssh_root).find { |each| each.start_with?("203.") }, "credential")), "no credential left on the droplet"
+    assert_empty @said.grep(/registry cache not/)
+    box.destroy
+  end
+
+  test "the token is on no argv, no environment, no log, no output, no file of the droplet, and no message" do
+    provider = build(registry: "acme")
+    ENV["FAKE_REGISTRY_FAIL"] = "push"
+    box = provider.make(RSPEC)
+    box.start_check("k1", with: [])
+    local = File.join(@sandbox, "log")
+    box.run("env", env: {}, chdir: ".", log: local) rescue nil
+    [ File.read(File.join(@ssh_root, "ssh.log")), @said.join("\n"), box.notes.join("\n") ].each { |text| refute_includes text, FakeDigitalOcean::TOKEN }
+    assert_empty secret_everywhere
+    refute_includes provider.instance_variable_get(:@cache).scrub("x #{FakeDigitalOcean::TOKEN} y"), FakeDigitalOcean::TOKEN
+    box.destroy
+  ensure
+    ENV.delete("FAKE_REGISTRY_FAIL")
+  end
+
+  test "an image the registry has is only pulled: no build, and the second droplet reuses the first's" do
+    build(registry: "acme").make(RSPEC).destroy
+    File.delete(File.join(@ssh_root, "ssh.log"))
+    FileUtils.rm_rf(Dir[File.join(@ssh_root, "203.*")])
+    build(registry: "acme").make(RSPEC).destroy
+    assert_equal 1, docker_lines.grep(/docker pull/).size
+    assert_empty docker_lines.grep(/buildx build|docker build/)
+    assert_equal 1, docker_lines.grep(/docker logout/).size
+  end
+
+  test "a changed context is another digest, so a changed Gemfile.lock rebuilds, with the old cache read" do
+    build(registry: "acme").make(RSPEC).destroy
+    changed = RSPEC.dup
+    changed.context = RSPEC.context.merge("Gemfile.lock" => "GEM\n  new\n")
+    refute_equal RSPEC.sha256, changed.sha256
+    FileUtils.rm_rf(Dir[File.join(@ssh_root, "203.*")])
+    build(registry: "acme").make(changed).destroy
+    assert_equal 2, docker_lines.grep(/buildx build/).size
+    assert_match(/\Ahit /, File.readlines(File.join(@ssh_root, "cache.log")).last)
+  end
+
+  test "a cache that cannot be read, written or logged into is said in one line, on the machine log and the check's output, and the build goes on" do
+    { "login" => /could not log in/, "pull" => /registry cache not read/, "cache" => /the build with it failed/, "push" => /registry cache not written/ }.each do |failing, words|
+      FileUtils.rm_rf(Dir[File.join(@ssh_root, "*")])
+      @said.clear
+      ENV["FAKE_REGISTRY_FAIL"] = failing
+      box = build(registry: "acme").make(RSPEC)
+      assert_equal 1, box.notes.grep(words).size, failing
+      assert_equal 1, @said.grep(words).size, failing
+      assert_equal 1, box.notes.size, "one line: #{box.notes.inspect}"
+      assert docker_lines.grep(/docker (buildx )?build/).any?, "an image was built: #{failing}"
+      box.destroy
+    end
+  ensure
+    ENV.delete("FAKE_REGISTRY_FAIL")
+  end
+
+  test "a cache problem shows on the check's own output and never fails the check" do
+    ENV["FAKE_REGISTRY_FAIL"] = "pull,cache"
+    service = Env::Service.new(build(registry: "acme"), idle: 60, most: 1)
+    box, = service.boxes.acquire(RSPEC, cancelled: -> { false })
+    assert_operator box.notes.size, :>=, 1
+    box.destroy
+  ensure
+    ENV.delete("FAKE_REGISTRY_FAIL")
+  end
+
+  test "names: two repositories or two environments never share a repository of the registry, and the name is a safe one" do
+    cache = build(registry: "acme").instance_variable_get(:@cache)
+    names = [ [ "acme/lab", "rails" ], [ "acme/lab", "probe" ], [ "other/lab", "rails" ], [ "acme-lab", "rails" ], [ "acme/lab-rails", "x" ], [ "acme/lab", "Rails!" ] ].map do |repository, environment|
+      cache.repository(Env::Spec.new(name: environment, repository: repository, dockerfile: ""))
+    end
+    assert_equal names.uniq, names
+    names.each { |name| assert_match(/\A[a-z0-9][a-z0-9._-]{0,80}\z/, name) }
+  end
+
+  test "pruning keeps the newest tags of the environment's repository, not the cache's tag, and starts garbage collection once a day" do
+    provider = build(registry: "acme", keep: 2)
+    name = provider.instance_variable_get(:@cache).repository(RSPEC)
+    5.times { |each| @api.registry_tag(name, "sha-#{format('%016x', each)}", @now - (5 - each) * 3600) }
+    @api.registry_tag(name, "cache", @now - 99 * 3600)
+    provider.make(RSPEC).destroy
+    assert_equal [ "#{name}:sha-0000000000000000", "#{name}:sha-0000000000000001", "#{name}:sha-0000000000000002" ].sort, @api.deleted_tags.sort
+    assert_equal 1, @api.calls("POST", /garbage-collection/).size
+    FileUtils.rm_rf(Dir[File.join(@ssh_root, "203.*")])
+    @api.registry_tag(name, "sha-00000000000000ff", @now - 3600)
+    provider.make(RSPEC.dup.tap { |each| each.context = { "Gemfile" => "other" } }).destroy
+    assert_equal 1, @api.calls("POST", /garbage-collection/).size, "not again within a day"
+    @now += 90_000
+    @api.registry_tag(name, "sha-00000000000000fe", @now - 100)
+    build(registry: "acme", keep: 1).make(RSPEC.dup.tap { |each| each.context = { "Gemfile" => "third" } }).destroy
+    assert_equal 2, @api.calls("POST", /garbage-collection/).size
+  end
+
+  test "the build context is the files the Dockerfile COPYs, tarred the same way every time, and nothing else" do
+    files = { "Gemfile" => "a", "Gemfile.lock" => "b" }
+    read = ->(path) { files[path] }
+    context = Env.context_of("FROM x\nCOPY --chown=1:1 Gemfile Gemfile.lock ./\nCOPY . /src\nCOPY ../x /y\nADD https://e/x.tgz /z\nCOPY nothing /n\n", read)
+    assert_equal files, context
+    assert_empty Env.context_of("FROM x\nRUN true\n", read)
+    tar = Env.tar(context.merge("Dockerfile" => "FROM x\n"))
+    assert_equal tar, Env.tar(context.merge("Dockerfile" => "FROM x\n"))
+    out, ok = Env.capture([ "tar", "-tf", "-" ], input: tar)
+    assert ok, out
+    assert_equal %w[Dockerfile Gemfile Gemfile.lock], out.split.sort
+  end
+
+  def build(token: FakeDigitalOcean::TOKEN, region: "fra1", size: nil, poll: 0.01, registry: "", keep: 3)
     @state = File.join(@sandbox, "state", "digitalocean")
     Droplet.new(owner: "o1", token: token, state: @state, api: Env::DigitalOceanAPI.new(token: token, base: @api.url), region: region, size: size, idle: 60,
-                ssh: File.expand_path("../support/fake_ssh", __dir__), clock: -> { @now }, poll: poll, say: ->(line) { @said << line })
+                ssh: File.expand_path("../support/fake_ssh", __dir__), clock: -> { @now }, poll: poll, say: ->(line) { @said << line },
+                registry: registry, registry_keep: keep)
   end
 end

@@ -17,6 +17,7 @@ class FakeDigitalOcean
 
   attr_reader :url, :requests, :droplets, :keys
   attr_accessor :token, :refuse_droplets
+  attr_reader :registry_tags, :deleted_tags
 
   def initialize(token: TOKEN)
     @token = token
@@ -24,6 +25,8 @@ class FakeDigitalOcean
     @droplets = []
     @keys = []
     @tags = []
+    @registry_tags = Hash.new { |hash, key| hash[key] = [] }
+    @deleted_tags = []
     @next = 1000
     @lock = Mutex.new
     @server = FakeServer.new { |method, path, head, body| @lock.synchronize { answer(method, path, head, body) } }
@@ -44,6 +47,11 @@ class FakeDigitalOcean
     @droplets << { "id" => id, "name" => "left-#{id}", "status" => "active", "created_at" => (Time.now - age).utc.iso8601, "tags" => tags || [ "gembani", "gembani-owner-#{owner}" ],
                    "networks" => { "v4" => [ { "type" => "public", "ip_address" => "203.0.113.#{id % 250}" } ] } }
     id
+  end
+
+  # Tags a registry repository already has (the newest has the latest `updated_at`).
+  def registry_tag(repository, tag, updated_at)
+    @registry_tags[repository] << { "tag" => tag, "updated_at" => updated_at.utc.iso8601 }
   end
 
   def live
@@ -85,6 +93,16 @@ class FakeDigitalOcean
       tag = query.to_s[/tag_name=([^&]+)/, 1]
       [ 200, { "droplets" => @droplets.select { |droplet| tag.nil? || droplet["tags"].include?(tag) } } ]
     else
+      if (repository = path[%r{\A/v2/registry/[^/]+/repositories/([^/]+)/tags\z}, 1]) && method == "GET"
+        return [ 200, { "tags" => @registry_tags[repository] } ]
+      end
+      if (match = path.match(%r{\A/v2/registry/[^/]+/repositories/([^/]+)/tags/([^/]+)\z})) && method == "DELETE"
+        @registry_tags[match[1]].reject! { |each| each["tag"] == match[2] }
+        @deleted_tags << "#{match[1]}:#{match[2]}"
+        return [ 204, "" ]
+      end
+      return [ 201, { "garbage_collection" => { "status" => "requested" } } ] if method == "POST" && path.match?(%r{\A/v2/registry/[^/]+/garbage-collection\z})
+
       if (id = path[%r{\A/v2/droplets/(\d+)\z}, 1])
         found = @droplets.find { |droplet| droplet["id"] == id.to_i }
         return [ 404, { "message" => "not found" } ] unless found

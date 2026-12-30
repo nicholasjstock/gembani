@@ -3,7 +3,6 @@
 # answers (Enter or y) as a person would, to setup's own closing summary, and then uses Claude with Factory once.
 # script/record-setup fills in the @...@ words and runs it, and drops the marked parts it does not want.
 Output out.mp4
-Output out.gif
 
 Set Shell bash
 Set FontSize 18

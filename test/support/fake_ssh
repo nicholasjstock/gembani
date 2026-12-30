@@ -8,9 +8,15 @@ require "shellwords"
 
 args = ARGV.dup
 host = nil
+options = {}
+control = nil
 until args.empty?
   arg = args.shift
-  if %w[-i -o].include?(arg) then args.shift
+  if arg == "-o"
+    key, value = args.shift.split("=", 2)
+    options[key] = value
+  elsif arg == "-O" then control = args.shift
+  elsif arg == "-i" then args.shift
   elsif arg == "-T" then next
   else
     host = arg.sub(/\Aroot@/, "")
@@ -18,11 +24,44 @@ until args.empty?
   end
 end
 remote = args.join(" ")
-root = File.join(ENV.fetch("FAKE_SSH_ROOT"), host)
+base = ENV.fetch("FAKE_SSH_ROOT")
+root = File.join(base, host)
 FileUtils.mkdir_p(File.join(root, "images"))
-File.open(File.join(ENV.fetch("FAKE_SSH_ROOT"), "ssh.log"), "a") { |log| log.puts("#{host} #{remote}") }
+File.open(File.join(base, "ssh.log"), "a") { |log| log.puts("#{host} #{control ? "-O #{control} " : ''}#{remote}") }
+socket = options["ControlPath"]
+if control == "exit"
+  File.delete(socket) if socket && File.exist?(socket)
+  exit 0
+end
+# A multiplexed call rides the master's connection; anything else is a new connection to the droplet's sshd, which
+# is refused past FAKE_SSH_LIMIT="count/seconds" (like ufw's `limit`), or for the first FAKE_SSH_REFUSE of them.
+unless socket && File.exist?(socket)
+  File.open(File.join(base, "connections.log"), "a") { |log| log.puts(host) }
+  now = Time.now.to_f
+  times = File.exist?(File.join(root, "connections")) ? File.read(File.join(root, "connections")).split.map(&:to_f) : []
+  count, window = ENV.fetch("FAKE_SSH_LIMIT", "").split("/").map(&:to_f)
+  refused = ENV["FAKE_SSH_REFUSE"].to_i
+  seen = File.exist?(File.join(root, "refused")) ? File.read(File.join(root, "refused")).to_i : 0
+  limited = count && count.positive? && times.count { |time| now - time < window } >= count
+  if limited || seen < refused
+    File.write(File.join(root, "refused"), (seen + 1).to_s) unless limited
+    File.write(File.join(root, "connections"), (times + [ now ]).join(" "))
+    warn "ssh: connect to host #{host} port 22: Connection refused"
+    exit 255
+  end
+  File.write(File.join(root, "connections"), (times + [ now ]).join(" "))
+  File.write(socket, "") if socket && options["ControlMaster"] == "auto"
+end
 exit 255 if File.exist?(File.join(root, "down"))
+# `docker login` as the one script RemoteDocker sends: the credential arrives on stdin and is kept in the "docker config"
+# of the droplet (a file under its directory) until `docker logout`; what is on ssh's command line is never it.
+if remote.start_with?("IFS= read -r u")
+  abort "fake ssh: login refused" if ENV["FAKE_REGISTRY_FAIL"].to_s.split(",").include?("login")
+  File.write(File.join(root, "credential"), $stdin.read)
+  exit 0
+end
 argv = Shellwords.split(remote)
+exit 0 if remote.include?("cloud-init")
 abort "fake ssh: only docker" unless argv.shift == "docker"
 verb = argv.shift
 box_root = ->(name) { File.join(root, "containers", name, "root") }
@@ -32,6 +71,38 @@ when "image"
   exit(File.exist?(File.join(root, "images", argv.last.tr("/:", "__"))) ? 0 : 1)
 when "build"
   File.write(File.join(root, "images", argv[argv.index("--tag") + 1].tr("/:", "__")), $stdin.read)
+when "logout"
+  FileUtils.rm_f(File.join(root, "credential"))
+when "buildx"
+  sub = argv.shift
+  failing = ENV["FAKE_REGISTRY_FAIL"].to_s.split(",")
+  case sub
+  when "inspect" then exit(File.exist?(File.join(root, "builder")) ? 0 : 1)
+  when "create" then File.write(File.join(root, "builder"), "")
+  when "build"
+    abort "ERROR: failed to configure registry cache exporter: denied" if failing.include?("cache")
+    abort "fake ssh: buildx build without --load" unless argv.include?("--load")
+    text = $stdin.read
+    argv.each_index { |at| File.write(File.join(root, "images", argv[at + 1].tr("/:", "__")), text) if argv[at] == "--tag" }
+    # the cache the registry holds: read when the build asked to, written when it asked to
+    registry = File.join(base, "registry")
+    FileUtils.mkdir_p(registry)
+    from = argv[argv.index("--cache-from") + 1][/ref=([^,]+)/, 1]
+    File.open(File.join(base, "cache.log"), "a") { |log| log.puts("#{File.exist?(File.join(registry, from.tr("/:", "__"))) ? 'hit' : 'miss'} #{from}") }
+    to = argv[argv.index("--cache-to") + 1][/ref=([^,]+)/, 1]
+    File.write(File.join(registry, to.tr("/:", "__")), "cache")
+  end
+when "pull"
+  abort "denied: requested access to the resource is denied" if ENV["FAKE_REGISTRY_FAIL"].to_s.split(",").include?("pull")
+  file = File.join(base, "registry", argv.last.tr("/:", "__"))
+  abort "Error response from daemon: manifest for #{argv.last} not found: manifest unknown" unless File.exist?(file)
+  File.write(File.join(root, "images", argv.last.tr("/:", "__")), File.read(file))
+when "tag"
+  File.write(File.join(root, "images", argv.last.tr("/:", "__")), File.read(File.join(root, "images", argv.first.tr("/:", "__"))))
+when "push"
+  abort "denied: registry is full" if ENV["FAKE_REGISTRY_FAIL"].to_s.split(",").include?("push")
+  FileUtils.mkdir_p(File.join(base, "registry"))
+  File.write(File.join(base, "registry", argv.last.tr("/:", "__")), File.read(File.join(root, "images", argv.last.tr("/:", "__"))))
 when "network"
   sub = argv.shift
   dir = File.join(root, "networks", argv.last)
