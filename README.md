@@ -186,7 +186,7 @@ host's processes or services. See `sandbox/worker/README.md`.
 script/record-setup            # --factory URL, --out DIR (default ./recording), --dry-run
 ```
 
-This writes `recording/gembani-setup.mp4` and `.gif`: a new person's first minutes, on a fresh machine with Ruby, git,
+This writes `recording/gembani-setup.mp4` (the full recording, its index in front so it plays while it downloads) and `.gif` (light: 10 fps, 800 px wide, still stretches cut to 2 s; `sandbox/make-gif`): a new person's first minutes, on a fresh machine with Ruby, git,
 curl and tar but neither `gh` nor Claude Code. The video is the install line and one `gembani setup`, answering what
 setup asks, in this order:
 
