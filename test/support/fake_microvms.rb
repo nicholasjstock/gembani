@@ -32,6 +32,9 @@ class FakeMicroVMs
 
   attr_reader :url, :requests, :vms, :checkpoints, :root, :cuts, :deleted_tags
   attr_accessor :token, :options, :cut, :fail_checkpoints, :file_bytes, :pushed_file, :fail_puts
+  # The account's running vCPUs (nil: none), as DigitalOcean refuses a create past them; the most running at once is kept.
+  attr_accessor :vcpus, :rate_limited
+  attr_reader :most_running
 
   def initialize(root:, token: TOKEN)
     @root = root
@@ -45,6 +48,8 @@ class FakeMicroVMs
     @cuts = 0
     @tags = Hash.new { |hash, key| hash[key] = [] }
     @deleted_tags = []
+    @most_running = 0
+    @rate_limited = 0
     @lock = Mutex.new
     FileUtils.mkdir_p(root)
     @server = FakeServer.new { |method, path, head, body| @lock.synchronize { answer(method, path, head, body) } }
@@ -87,6 +92,10 @@ class FakeMicroVMs
     params = URI.decode_www_form(query.to_s).to_h
     @requests << { method: method, path: full, authorization: head[/^Authorization: (.*)\r$/i, 1], body: body.to_s }
     return [ 401, { "id" => "unauthorized", "message" => "Unable to authenticate you" } ] unless head.include?("Authorization: Bearer #{@token}\r\n")
+    if @rate_limited.positive?
+      @rate_limited -= 1
+      return [ 429, { "id" => "too_many_requests", "message" => "Too many requests" } ]
+    end
 
     case [ method, path ]
     when [ "GET", "/v2/microvms/options" ] then return [ 200, @options ]
@@ -158,6 +167,11 @@ class FakeMicroVMs
 
   def create(json)
     return [ 422, { "message" => "max_total_count reached" } ] if @vms.size >= @options.dig("account_limits", "max_total_count")
+    asked = json.dig("size", "cpu") || @checkpoints[json.dig("source", "checkpoint_id")].to_h.dig("size", "cpu").to_i
+    running = @vms.values.sum { |each| each.dig("size", "cpu").to_i }
+    if @vcpus && running + asked > @vcpus
+      return [ 400, { "id" => "bad_request", "message" => "total running vCPU limit reached for this account (limit: #{@vcpus})" } ]
+    end
 
     source = json["source"] || {}
     id = SecureRandom.uuid
@@ -184,6 +198,7 @@ class FakeMicroVMs
       vm.merge!("state" => "creating", "source" => source, "size" => size, "image" => source["oci_ref"], "region" => json["region"])
     end
     @vms[id] = vm
+    @most_running = [ @most_running, @vms.size ].max
     [ 201, { "microvm" => vm } ]
   end
 

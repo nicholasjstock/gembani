@@ -416,6 +416,48 @@ class MicroVMEnvironmentTest < MachineEnvironmentsTest
     assert_empty @api.live
   end
 
+  test "shards: they run in waves that fit the account's running vCPUs (GEMBANI_MICROVM_VCPUS), never refused for them" do
+    @api.vcpus = 4
+    @provider = build(vcpus: 4)
+    publish("environments" => { "probe" => { "image" => DOCKERFILE, "cpus" => 2, "memory" => 4, "shards" => 5 } },
+            "commands" => { "tests" => { "run" => "echo shard $FACTORY_SHARD", "environment" => "probe" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    ended = settle(machine, "check-1")
+    assert_equal "passed", ended["state"], ended["log"]
+    assert_equal 2, @api.most_running, "4 vCPUs hold two boxes of 2 at once"
+    assert_equal 5, ended["environment"]["boxes"].size
+    assert_no_match(/vCPU limit/, ended["log"])
+    service.shutdown
+    assert_empty @api.live
+  end
+
+  test "a create refused for the running vCPU limit (another check's boxes) waits for room and is asked again" do
+    @api.vcpus = 2
+    @provider = build(vcpus: 10)
+    held = @provider.make(SPEC.dup.tap { |spec| spec.cpus = 2; spec.memory = 4 })
+    released = Thread.new { sleep 0.5; held.destroy }
+    box = @provider.make(SPEC.dup.tap { |spec| spec.cpus = 2; spec.memory = 4 })
+    released.join
+    assert box.id
+    assert_operator @api.calls("POST", %r{\A/v2/microvms\z}).size, :>=, 3, "the refused create was asked again"
+    box.destroy
+  end
+
+  test "an answer of 429 (too many requests) is waited out and asked again, never failing the call" do
+    api = Env::DigitalOceanAPI.new(token: TOKEN, base: @api.url, timeout: 30, sleeper: ->(_) {})
+    @api.rate_limited = 3
+    status, body = api.request(:get, "/v2/microvms/options")
+    assert_equal 200, status
+    assert body["sizes"]
+    assert_equal 4, @api.calls("GET", %r{options}).size
+    @api.rate_limited = 1_000
+    status, = Env::DigitalOceanAPI.new(token: TOKEN, base: @api.url, timeout: 30, rate_wait: 5, sleeper: ->(_) {}).request(:get, "/v2/microvms/options")
+    assert_equal 429, status, "past the wait it gives up and says 429"
+    @api.rate_limited = 0
+  end
+
   test "shards: more than the account holds at once is refused in plain words" do
     publish("environments" => { "probe" => { "image" => DOCKERFILE, "shards" => 21 } }, "commands" => { "tests" => { "run" => "true", "environment" => "probe" } })
     machine = agent
@@ -428,14 +470,14 @@ class MicroVMEnvironmentTest < MachineEnvironmentsTest
 
   test "the settings name the provider; the token comes from machine.env only" do
     file = File.join(@sandbox, "machine.env")
-    File.write(file, "GEMBANI_ENVIRONMENTS=microvm\nGEMBANI_DIGITALOCEAN_TOKEN=#{TOKEN}\nGEMBANI_DIGITALOCEAN_REGISTRY=acme\nGEMBANI_MICROVM_CHECKPOINTS_KEEP=4\n")
+    File.write(file, "GEMBANI_ENVIRONMENTS=microvm\nGEMBANI_DIGITALOCEAN_TOKEN=#{TOKEN}\nGEMBANI_DIGITALOCEAN_REGISTRY=acme\nGEMBANI_MICROVM_CHECKPOINTS_KEEP=4\nGEMBANI_MICROVM_VCPUS=20\n")
     ENV["GEMBANI_ENV"] = file
     ENV["GEMBANI_DIGITALOCEAN_TOKEN"] = "from-the-environment"
     service = Env.from_settings(Gembani::Settings.new, owner: "o9", state: @state)
     assert_equal "microvm", service.name
     provider = service.provider
     assert_kind_of Env::MicroVM, provider
-    assert_equal [ TOKEN, "acme", "mkc1", 4 ], %i[@token @registry @region @keep].map { |name| provider.instance_variable_get(name) }
+    assert_equal [ TOKEN, "acme", "mkc1", 4, 20 ], %i[@token @registry @region @keep @vcpus].map { |name| provider.instance_variable_get(name) }
     File.write(file, "GEMBANI_ENVIRONMENTS=microvm\nGEMBANI_DIGITALOCEAN_TOKEN=x\nGEMBANI_DIGITALOCEAN_REGISTRY=Not_A_Name\n")
     said = []
     assert_match(/set GEMBANI_DIGITALOCEAN_REGISTRY/, Env.from_settings(Gembani::Settings.new, owner: "o9", state: @state, say: ->(line) { said << line }).unavailable)
