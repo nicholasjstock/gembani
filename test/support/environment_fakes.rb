@@ -22,6 +22,8 @@ class DirectoryProvider < Gembani::MachineRole::Environments::Provider
 
   attr_writer :available
   attr_accessor :fail_making
+  # The nth box made (1 is the first) is lost: its making fails.
+  attr_accessor :fail_nth
 
   def name
     @name
@@ -35,6 +37,7 @@ class DirectoryProvider < Gembani::MachineRole::Environments::Provider
     raise Env::Failed, @fail_making if @fail_making
 
     id = @lock.synchronize { "box-#{@made += 1}" }
+    raise Env::Failed, "the droplet #{id} vanished" if @fail_nth == @made
     FileUtils.mkdir_p(File.join(@root, id))
     note(:made, id, spec.name, spec.sha256)
     box = DirectoryBox.new(self, id, File.join(@root, id))

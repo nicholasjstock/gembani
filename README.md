@@ -474,6 +474,7 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
       with: [ postgres:16 ]                          # images that run beside it, reached from it by their names (postgres)
       cpus: 8
       memory: 16                                     # GB
+      shards: 8                                      # optional, 1 by default: the check's command runs in this many boxes at once
   commands:
     tests: { run: bin/rails test, environment: rails }
     deploy: bin/deploy                               # a string, as ever: no environment, runs on the machine
@@ -546,6 +547,17 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
   `io.gembani.machine=<owner>`; they are removed when let go, when `gembani work` stops and when it starts and finds some of its own, and nothing else (no other container, network or
   image) is touched. A `with` image gets `POSTGRES_HOST_AUTH_METHOD=trust` (its network is the check's own and nothing is published). The `check` event, and what `started` answers,
   say `environment: {name, provider}`, and the event also `box` and `ready_seconds` (the box made or found kept, and the check's own place up); see `wire/README.md`.
+
+  **Shards.** An environment that says `shards: N` (a whole number, 1 by default) runs a command that names it in N boxes at once, each made from the same image (and, on
+  a provider that keeps a prepared state, from the same one), each given the check's source at its commit, `FACTORY_SHARD` (1..N), `FACTORY_SHARDS` (N) and an `$FACTORY_OUT` of
+  its own. The project says how many boxes and how to split its work (the command reads the two variables); the machine starts them, feeds them and gathers them. The check
+  passes only when every shard exits 0 (otherwise it ends with the first failed shard's code, 124 if that one took too long). A shard that fails does not stop the others:
+  the report wants every failure. Each shard's `$FACTORY_OUT` comes back under `$FACTORY_OUT/shard-<i>/`; the whole log uploaded is every shard's output, each block headed
+  `== shard <i> of <N>: passed|failed, exit status <c> ... ==`, the failed ones first; the `check` event's `environment` adds `boxes: [{box, ready_seconds}]`, one per shard.
+  Stopping the check stops every shard. A box that is lost (cannot be made, or goes while the check is in it) ends the check, as it does for one box: the other shards are stopped, the
+  log says which box, and the check fails with exit status 2. `shards` more than the provider allows at once (`docker` 32, `digitalocean` 10, `microvm` 20, the account's most) refuses
+  the check in plain words. On `docker`, boxes are this machine's own, so no more than `GEMBANI_ENVIRONMENTS_MOST` shards run at once and the rest follow; the other providers run
+  every shard at once. Nothing about shards is in `run_check` or `started`.
 - **The skill** (2.5). The server serves a skill at `/client/skills/gembani`: how an agent works with Factory.
   `setup` and `skill` install it for Claude Code, and for Codex where Codex is; `update` refreshes it. A copy
   you changed or made is left as it is. The skill's text is in the Factory server's repository (Lab), not in this one.

@@ -314,6 +314,35 @@ class MicroVMEnvironmentTest < MachineEnvironmentsTest
     assert_empty @api.live
   end
 
+  test "shards: N MicroVMs at once from one prepared state: one image, one checkpoint taken, the others started from it; every shard in a box of its own" do
+    publish("environments" => { "probe" => { "image" => DOCKERFILE, "cpus" => 2, "memory" => 4, "shards" => 3 } },
+            "commands" => { "tests" => { "run" => "echo shard $FACTORY_SHARD of $FACTORY_SHARDS; echo $FACTORY_SHARD > \"$FACTORY_OUT/n.txt\"", "environment" => "probe" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    ended = settle(machine, "check-1")
+    assert_equal "passed", ended["state"], ended["log"]
+    whole = @server.uploads.find { |upload| upload["path"] == Role::Checks::OUTPUT }["bytes"]
+    assert_equal 1, @api.checkpoints.size, "one checkpoint, not one per shard"
+    assert_equal 1, whole.scan("(a miss)").size
+    assert_equal 2, whole.scan("(a hit)").size
+    assert_equal 3, ended["environment"]["boxes"].map { |box| box["box"] }.uniq.size
+    assert_equal %w[shard-1/n.txt shard-2/n.txt shard-3/n.txt], @server.uploads.map { |upload| upload["path"] }.grep(%r{\Ashard-}).sort
+    assert_equal 1, File.readlines(File.join(@docker_root, "docker.log")).grep(/\Adocker push /).size, "the image is pushed once"
+    service.shutdown
+    assert_empty @api.live
+  end
+
+  test "shards: more than the account holds at once is refused in plain words" do
+    publish("environments" => { "probe" => { "image" => DOCKERFILE, "shards" => 21 } }, "commands" => { "tests" => { "run" => "true", "environment" => "probe" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    machine.turn
+    assert_match(/shards: 21, and the microvm provider allows at most 20 boxes at once/, @server.events.find { |event| event["payload"]["key"] == "c1" }["payload"].to_json)
+    assert_empty @api.calls("POST", %r{\A/v2/microvms\z})
+  end
+
   test "the settings name the provider; the token comes from machine.env only" do
     file = File.join(@sandbox, "machine.env")
     File.write(file, "GEMBANI_ENVIRONMENTS=microvm\nGEMBANI_DIGITALOCEAN_TOKEN=#{TOKEN}\nGEMBANI_DIGITALOCEAN_REGISTRY=acme\nGEMBANI_MICROVM_CHECKPOINTS_KEEP=4\n")
