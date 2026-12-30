@@ -44,9 +44,10 @@ class FakeServer
     head << client.gets until head.end_with?("\r\n\r\n")
     body = client.read(head[/Content-Length: (\d+)/i, 1].to_i)
     method, path = head.lines.first.split(" ")
-    status, said = answer.call(method, path, head, body)
+    status, said, headers = answer.call(method, path, head, body)
     said = JSON.generate(said) unless said.is_a?(String)
-    client.write("HTTP/1.1 #{status} X\r\nContent-Type: application/json\r\nContent-Length: #{said.bytesize}\r\nConnection: close\r\n\r\n#{said}")
+    extra = headers.to_h.map { |key, value| "#{key}: #{value}\r\n" }.join
+    client.write("HTTP/1.1 #{status} X\r\nContent-Type: application/json\r\nContent-Length: #{said.bytesize}\r\n#{extra}Connection: close\r\n\r\n#{said}")
     client.close
   end
 end

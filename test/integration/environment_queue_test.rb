@@ -185,7 +185,7 @@ class EnvironmentQueueTest < ClientTest
     api.pushed_file = File.join(root, "pushed")
     provider = Env::MicroVM.new(owner: "o1", token: FakeMicroVMs::TOKEN, state: File.join(@sandbox, "state"), registry: "acme",
                                 api: Env::DigitalOceanAPI.new(token: FakeMicroVMs::TOKEN, base: api.url, timeout: 30),
-                                docker: File.expand_path("../support/fake_docker", __dir__), poll: 0.02, poll_most: 0.1,
+                                docker: File.expand_path("../support/fake_docker", __dir__), poll: 0.02, poll_most: 0.1, output_poll: 0.05,
                                 root: File.join(@sandbox, "vms", "root"), vcpus: 4)
     two = spec.tap { |each| each.dockerfile = "FROM debian:12-slim\n" }
     assert provider.reserve(two)
@@ -201,6 +201,25 @@ class EnvironmentQueueTest < ClientTest
   ensure
     api&.stop
     ENV.delete("FAKE_DOCKER_ROOT")
+  end
+
+  test "tidying (the sweep of what a provider left) runs beside the turn: a provider that waits does not hold the machine from calling the server" do
+    slow = Class.new do
+      attr_reader :tidied
+
+      def tidy
+        sleep 1
+        @tidied = true
+      end
+    end.new
+    checks = Gembani::MachineRole::Checks.new(root: File.join(@sandbox, "checks"), environments: slow)
+    began = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    checks.tidy
+    checks.tidy # one at a time: a second asks nothing while the first runs
+    assert_operator Process.clock_gettime(Process::CLOCK_MONOTONIC) - began, :<, 0.5, "the turn goes on at once"
+    assert_nil slow.tidied
+    checks.tidied
+    assert slow.tidied
   end
 
   test "the settings: GEMBANI_MICROVM_OVERFLOW=digitalocean puts droplets beside MicroVMs, GEMBANI_MICROVM_QUEUE says the queue; anything else is said" do

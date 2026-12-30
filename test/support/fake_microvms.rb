@@ -34,6 +34,8 @@ class FakeMicroVMs
   attr_accessor :token, :options, :cut, :fail_checkpoints, :file_bytes, :pushed_file, :fail_puts
   # The account's running vCPUs (nil: none), as DigitalOcean refuses a create past them; the most running at once is kept.
   attr_accessor :vcpus, :rate_limited
+  # A time (epoch seconds) until which the account's calls for the hour are used up: every call is refused with 429, ratelimit-remaining 0.
+  attr_accessor :used_up_until
   attr_reader :most_running
 
   def initialize(root:, token: TOKEN)
@@ -92,6 +94,10 @@ class FakeMicroVMs
     params = URI.decode_www_form(query.to_s).to_h
     @requests << { method: method, path: full, authorization: head[/^Authorization: (.*)\r$/i, 1], body: body.to_s }
     return [ 401, { "id" => "unauthorized", "message" => "Unable to authenticate you" } ] unless head.include?("Authorization: Bearer #{@token}\r\n")
+    if @used_up_until && @used_up_until > Time.now.to_i
+      return [ 429, { "id" => "too_many_requests", "message" => "API Rate limit exceeded." },
+               { "ratelimit-limit" => "5000", "ratelimit-remaining" => "0", "ratelimit-reset" => @used_up_until.to_s, "Retry-After" => (@used_up_until - Time.now.to_i).to_s } ]
+    end
     if @rate_limited.positive?
       @rate_limited -= 1
       return [ 429, { "id" => "too_many_requests", "message" => "Too many requests" } ]
