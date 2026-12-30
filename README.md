@@ -535,7 +535,13 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
     the check's directory, and polled with short execs (from a quarter of a second to 3 s apart), each new piece of output appended to the check's log as it comes. `interrupt` kills
     its process group; what a check leaves running is killed at its end, and that box is not reused. An exec is activity, so the polling keeps the MicroVM from pausing under a check; the idle
     timeout is the check's limit and five minutes, within the account's most (3600 s here). The check's environment variables are in a file of the check's own directory.
-  - *Files.* The scratch clones go in as a tar unpacked by an exec, `$FACTORY_OUT` comes back as a tar, both in parts of at most 64 MiB.
+  - *Files.* The scratch clones go in as a tar unpacked by an exec, `$FACTORY_OUT` comes back as a tar, both in parts of at most 8 MiB (a setting of the provider, not of the project:
+    DigitalOcean's gateway answers 503 to a single upload that takes about a minute). Each part is sent again, after a short wait, on a 429, 500, 502, 503 or 504; the parts are joined in the box.
+  - *Source, not history.* A box gets each clone's files and a shallow `.git` of only that commit (the clone is made as for the other providers, then its `.git` is replaced by a depth-1 fetch of the
+    commit), so `git rev-parse HEAD` and `git status` answer in the box as they do here, but there are no other commits and no `origin` branches to diff against. This is for the microvm provider only: docker and
+    digitalocean boxes keep the whole clone.
+  - *Timing.* The check's log has a `timing:` line for each part: `staging`, `packing`, `upload` (bytes, seconds, pieces) and `unpack` of each directory put in the box, `prepare` when it ran,
+    `command` and `fetching out`, beside the line that says whether the box was made or started from a checkpoint (a hit or a miss).
   - *Size.* The smallest size `GET /v2/microvms/options` says is available with the environment's `cpus` and `memory` (and within the account's most memory a MicroVM); when none has, the check says what the
     account offers and that DigitalOcean raises it when asked. A new account offers 1 vCPU/2 GB and 2 vCPU/4 GB.
   - *Limits.* The token is in the Authorization header and nowhere else: not in an exec, a file of the box, the box's environment or a log. MicroVMs carry the tags `gembani` and

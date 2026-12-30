@@ -31,7 +31,7 @@ class FakeMicroVMs
   }.freeze
 
   attr_reader :url, :requests, :vms, :checkpoints, :root, :cuts, :deleted_tags
-  attr_accessor :token, :options, :cut, :fail_checkpoints, :file_bytes, :pushed_file
+  attr_accessor :token, :options, :cut, :fail_checkpoints, :file_bytes, :pushed_file, :fail_puts
 
   def initialize(root:, token: TOKEN)
     @root = root
@@ -233,6 +233,11 @@ class FakeMicroVMs
 
   def put(vm, params, body)
     return [ 403, { "message" => "outside the fake's root" } ] unless (local(vm, params["path"]) rescue nil)
+    if @fail_puts.to_i > 0
+      @fail_puts -= 1
+      @requests.last[:status] = 503
+      return [ 503, "<!DOCTYPE html><title>DigitalOcean - Maintenance</title>" ]
+    end
     return [ 413, { "message" => "the file is over 64 MiB" } ] if body.bytesize > @file_bytes
     return [ 422, { "id" => "CHECKSUM_MISMATCH", "message" => "checksum mismatch" } ] if params["sha256"] && params["sha256"] != Digest::SHA256.hexdigest(body)
 
