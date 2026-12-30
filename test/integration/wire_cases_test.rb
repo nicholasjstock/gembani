@@ -1,6 +1,7 @@
 require_relative "../test_helper"
 require_relative "../support/machine_fakes"
 require_relative "../support/environment_fakes"
+require "shellwords"
 require "yaml"
 
 # The machine wire as shared cases (wire/README.md): every file under wire/cases is run against
@@ -368,6 +369,18 @@ class WireCasesTest < ClientTest
     JSON.parse(File.read(@github_file))["prs"]
   end
 
+  # The stand-in for `gh`: what the agent asks of every gh at the start of every turn (its version, whether it is signed in, as whom) is answered
+  # by the shell, without starting Ruby for it, from what the case's world says; anything else (and those a case makes fail) by GH_STAND_IN.
+  def gh_script(stand_in, github)
+    fails = github["fails"] || {}
+    fast = []
+    fast << [ "--version", "echo 'gh version 2.0.0 (example)'" ] unless fails["--version"]
+    fast << [ "auth status", "exit #{github.fetch('signed_in', true) ? 0 : 1}" ] unless fails["auth status"]
+    fast << [ "api user --jq .login", "echo #{github.fetch('login', 'octo').to_s.shellescape}" ] unless fails["api user"]
+    cases = fast.map { |arguments, action| "  #{arguments.shellescape}) #{action}; exit 0 ;;\n" }.join
+    "#!/bin/sh\ncase \"$*\" in\n#{cases}esac\nexec #{RbConfig.ruby.shellescape} #{stand_in.shellescape} \"$@\"\n"
+  end
+
   def build_world(world)
     ENV["PATH"] = [ File.join(@sandbox, "tools"), @kept_env["PATH"] ].join(File::PATH_SEPARATOR)
     build_commits(world)
@@ -384,9 +397,22 @@ class WireCasesTest < ClientTest
     end
     File.write(@github_file, JSON.generate("repository" => "acme/sim", "origin" => @origin, "login" => github.fetch("login", "octo"), "signed_in" => github.fetch("signed_in", true),
                                            "fails" => github["fails"] || {}, "merges_as" => @labels[github["merges_as"]], "prs" => sha_of(prs)))
-    File.write(File.join(tools, "gh"), "#!#{RbConfig.ruby}\n#{GH_STAND_IN.sub("%<file>s") { @github_file.inspect }}")
-    File.write(File.join(tools, "git"), "#!/bin/sh\n[ \"$1\" = \"--version\" ] && { echo 'git version 2.0.0'; exit 0; }\nexec #{@git} \"$@\"\n")
+    stand_in = File.join(@sandbox, "gh-stand-in.rb")
+    File.write(stand_in, GH_STAND_IN.sub("%<file>s") { @github_file.inspect })
+    File.write(File.join(tools, "gh"), gh_script(stand_in, github))
+    # git says it is 2.0.0 only where the case holds that it says so; elsewhere the machine's own git is the one the agent runs.
+    File.write(File.join(tools, "git"), "#!/bin/sh\n[ \"$1\" = \"--version\" ] && { echo 'git version 2.0.0'; exit 0; }\nexec #{@git} \"$@\"\n") if @says_git_2
     %w[claude codex].each { |name| File.write(File.join(tools, name), "#!/bin/sh\nexit 1\n") }
+    # A check's command that waits whole seconds (`sleep 2`: it is still running when the next command comes) waits a tenth of that here: the same order, in less time.
+    real_sleep = ENV["PATH"].split(File::PATH_SEPARATOR).map { |directory| File.join(directory, "sleep") }.find { |file| File.executable?(file) }
+    File.write(File.join(tools, "sleep"), <<~SH)
+      #!/bin/sh
+      case "$1" in
+        ''|*[!0-9]*) exec #{real_sleep} "$@" ;;
+      esac
+      ms=$(( $1 * 100 ))
+      exec #{real_sleep} "$((ms / 1000)).$(printf %03d $((ms % 1000)))"
+    SH
     FileUtils.chmod(0o755, Dir[File.join(tools, "*")])
 
     @server = FakeFactory.new
@@ -452,12 +478,23 @@ class WireCasesTest < ClientTest
     400.times do
       before = [ @server.events.size, @server.uploads.size ]
       agent.turn
-      running = !(JSON.parse(File.read(@state_file))["checks"] || {}).empty?
-      return if before == [ @server.events.size, @server.uploads.size ] && !running
+      running = (JSON.parse(File.read(@state_file))["checks"] || {}).keys
+      return if before == [ @server.events.size, @server.uploads.size ] && running.empty?
 
-      sleep 0.05 if running
+      wait_for_check(running)
     end
     flunk "the agent never went quiet"
+  end
+
+  # Waits (at most as long as the turns' old pause) until one of the running checks has written its verdict, so that the
+  # next turn has something to see; turning the agent meanwhile only takes the processor from the check.
+  def wait_for_check(keys)
+    return if keys.empty?
+
+    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 0.05
+    until keys.any? { |key| File.exist?(File.join(@sandbox, "checks", key, "status")) } || Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+      sleep 0.002
+    end
   end
 
   # The events and uploads sent since `mark` (requests, uploads), in the order they were sent.
@@ -488,6 +525,8 @@ class WireCasesTest < ClientTest
   def machine_state
     files = {}
     repositories = []
+    git_dirs = {} # a repository's own directory (its .git, or itself when bare), read as git itself would
+    bare = []
     %w[repos checks workspaces developer].each do |top|
       Dir.glob(File.join(@sandbox, top, "**", "*"), File::FNM_DOTMATCH).sort.each do |path|
         next if %w[. ..].include?(File.basename(path))
@@ -500,8 +539,11 @@ class WireCasesTest < ClientTest
 
         if File.directory?(path) && File.basename(path) == ".git"
           repositories << path.delete_suffix("/.git")
+          git_dirs[repositories.last] = path
         elsif File.directory?(path) && path.end_with?(".git") && File.file?(File.join(path, "HEAD"))
           repositories << path
+          git_dirs[path] = path
+          bare << path
         elsif File.file?(path) && !File.symlink?(path)
           bytes = File.binread(path)
           text = bytes.dup.force_encoding("UTF-8")
@@ -514,10 +556,24 @@ class WireCasesTest < ClientTest
     repositories.uniq.each do |repository|
       relative = repository.delete_prefix("#{@sandbox}/")
       refs[relative] = git(repository, "for-each-ref", "--format=%(refname) %(objectname)").lines.to_h { |line| line.split }
-      refs[relative]["HEAD"] = (git(repository, "symbolic-ref", "-q", "HEAD") rescue "detached") unless git(repository, "rev-parse", "--is-bare-repository") == "true"
-      remotes[relative] = (git(repository, "config", "--get-regexp", '^remote\..*\.url$').lines.to_h { |line| name, url = line.split; [ name[/\Aremote\.(.*)\.url\z/, 1], url ] } rescue {})
+      refs[relative]["HEAD"] = File.read(File.join(git_dirs.fetch(repository), "HEAD"))[/\Aref: (.+)$/, 1] || "detached" unless bare.include?(repository)
+      remotes[relative] = remote_urls(File.join(git_dirs.fetch(repository), "config"))
     end
     { "files" => files, "refs" => refs, "remotes" => remotes }
+  end
+
+  # The `remote.<name>.url`s of a repository's config file, as `git config --get-regexp '^remote\..*\.url$'` says them.
+  def remote_urls(config)
+    section = nil
+    File.foreach(config).each_with_object({}) do |line, urls|
+      if line =~ /\A\[remote "(.*)"\]\s*\z/
+        section = Regexp.last_match(1)
+      elsif line =~ /\A\[/
+        section = nil
+      elsif section && line =~ /\A\s*url\s*=\s*(\S+)/
+        urls[section] = Regexp.last_match(1)
+      end
+    end
   end
 
   # What differs on the agent's disk: a file new or changed, `nil` for one gone; a ref or a remote likewise.
@@ -640,6 +696,7 @@ class WireCasesTest < ClientTest
 
   def command_case(data)
     world = data.fetch("world")
+    @says_git_2 = data.to_s.include?("git version 2.0.0")
     build_world(world)
     agent = build_agent
     agent.turn unless world["agent"] == "fresh" # it has been running: what it said before is not the case's
