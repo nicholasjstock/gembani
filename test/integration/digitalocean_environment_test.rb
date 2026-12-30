@@ -363,6 +363,15 @@ class DigitalOceanEnvironmentTest < MachineEnvironmentsTest
     files.select { |file| File.binread(file).include?(FakeDigitalOcean::TOKEN) }
   end
 
+  test "a droplet keeps no prepared state (no snapshot): prepare runs on each new droplet, a box with the same key is reused as before" do
+    assert_not @provider.respond_to?(:keep)
+    spec = Env::Spec.new(name: "rails", dockerfile: "FROM ruby:3\n", path: "x.Dockerfile", with: [], cpus: 8, memory: 16, prepare: "true", prepare_from: {})
+    box = @provider.make(spec)
+    assert_equal spec.signature, box.signature
+    assert_not box.prepared
+    box.destroy
+  end
+
   test "without the setting an image is built on the box as before: no registry, no buildx, no login" do
     @provider.make(SPEC).destroy
     assert_empty docker_lines.grep(/buildx|login|logout|push|pull/)

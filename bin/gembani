@@ -4837,6 +4837,13 @@ module Gembani
         nil
       end
 
+      # A file of the repository at `commit` (the check's); nil when absent.
+      def file_at(name, commit, file)
+        git(path(name), "cat-file", "blob", "#{commit}:#{file}")
+      rescue Error
+        nil
+      end
+
       # What a repository's services are, from factory.yml on origin's base branch only (the
       # shape `gembani preview` reads, Gembani::Services). A machine reports them; it runs none.
       def services(name, base_branch)
@@ -5550,7 +5557,8 @@ module Gembani
     # factory.yml says what the command needs, and nothing of where it runs:
     #
     #   environments:
-    #     rails: { image: factory/environments/rails.Dockerfile, with: [ postgres:16 ], cpus: 8, memory: 16 }
+    #     rails: { image: factory/environments/rails.Dockerfile, with: [ postgres:16 ], cpus: 8, memory: 16,
+    #              prepare: bundle install, prepare_from: [ Gemfile, Gemfile.lock ] }
     #   commands:
     #     tests: { run: bin/rails test, environment: rails }
     #
@@ -5567,7 +5575,7 @@ module Gembani
       class Cancelled < Error; end
 
       COMMAND_KEYS = %w[run environment].freeze
-      KEYS = %w[image with cpus memory].freeze
+      KEYS = %w[image with cpus memory prepare prepare_from].freeze
       IMAGE_REFERENCE = %r{\A[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,200}\z}.freeze
       DOCKERFILE_BYTES = 1024 * 1024
 
@@ -5590,7 +5598,9 @@ module Gembani
       end
 
       # What a box is made from.
-      Spec = Struct.new(:name, :dockerfile, :path, :with, :cpus, :memory, :repository, :context, keyword_init: true) do
+      # `prepare` is a command run once in a new box (before the commit's source is in it), `prepare_from` the files
+      # (path => text, at the check's commit) it may read: nothing else of the repository is in the box then.
+      Spec = Struct.new(:name, :dockerfile, :path, :with, :cpus, :memory, :repository, :context, :prepare, :prepare_from, keyword_init: true) do
         # The Dockerfile's digest, and with a build context (the files it COPYs) that too: an unchanged one is the same image.
         def sha256
           return Digest::SHA256.hexdigest(dockerfile) if context.to_h.empty?
@@ -5607,13 +5617,26 @@ module Gembani
 
         # Boxes with the same signature are interchangeable.
         def signature
-          [ sha256, cpus, memory ]
+          [ sha256, cpus, memory, prepare, prepare_digest ]
+        end
+
+        # The content of the files `prepare` may read.
+        def prepare_digest
+          Digest::SHA256.hexdigest(prepare_from.to_h.sort.map { |file, text| "#{file}\0#{Digest::SHA256.hexdigest(text)}" }.join("\0"))
+        end
+
+        # The key of the prepared state: the image's Dockerfile and context, the `with` images, `prepare`, the files it
+        # reads, cpus, memory and the provider's name. The same key is the same state; nil for no `prepare`.
+        def key(provider)
+          return nil if prepare.to_s.empty?
+
+          Digest::SHA256.hexdigest([ sha256, *with.to_a, "", prepare, prepare_digest, cpus.to_s, memory.to_s, provider.to_s ].join("\0"))
         end
       end
 
       # The environment `name` of a factory.yml's `environments:` (`declared`, as read), as a Spec. `read` gives the
       # text of a file of the repository, at the same commit as factory.yml was read from (nil: there is none).
-      def self.resolve(declared, name, read:, repository: nil)
+      def self.resolve(declared, name, read:, repository: nil, read_prepared: read)
         declared = {} unless declared.is_a?(Hash)
         entry = declared[name]
         if entry.nil?
@@ -5645,8 +5668,37 @@ module Gembani
 
           raise Refused, "`#{key}` of the environment #{name} must be a number above 0 and at most #{most}#{' (GB)' if key == 'memory'}"
         end
+        prepare, prepare_from = prepare_of(entry, name, read_prepared)
         Spec.new(name: name, dockerfile: text, path: path, with: with, cpus: entry["cpus"], memory: entry["memory"], repository: repository,
-                 context: context_of(text, read))
+                 context: context_of(text, read), prepare: prepare, prepare_from: prepare_from)
+      end
+
+      # `prepare` (a command) and `prepare_from` (paths of the repository it may read, read by `read`): [ command, { path => text } ].
+      def self.prepare_of(entry, name, read)
+        prepare = entry["prepare"]
+        unless prepare.nil? || (prepare.is_a?(String) && !MachineRole.blank?(prepare))
+          raise Refused, "the `prepare` of the environment #{name} is not a command (a string, like `run`)"
+        end
+        from = entry["prepare_from"]
+        unless from.nil? || (from.is_a?(Array) && from.all? { |file| file.is_a?(String) })
+          raise Refused, "the `prepare_from` of the environment #{name} is not a list of paths of the repository (Gemfile, say)"
+        end
+        return [ nil, {} ] if prepare.nil? && from.nil?
+        raise Refused, "the environment #{name} has `prepare_from` but no `prepare`" if prepare.nil?
+
+        files = {}
+        from.to_a.each do |file|
+          if file.empty? || file.start_with?("/") || file.split("/").any? { |part| part == ".." || part == "." || part.empty? } || file.match?(/[\0\n]/)
+            raise Refused, "the `prepare_from` of the environment #{name} names #{file.inspect}, which is not a path inside the repository"
+          end
+          text = read.call(file)
+          raise Refused, "the environment #{name}: `prepare_from` names #{file}, which is not in the repository at the check's commit" if text.nil?
+
+          files[file] = text
+        end
+        raise Refused, "the `prepare_from` files of the environment #{name} are over #{CONTEXT_BYTES} bytes" if files.sum { |_, text| text.bytesize } > CONTEXT_BYTES
+
+        [ prepare, files ]
       end
 
       CONTEXT_BYTES = 5 * 1024 * 1024
@@ -5686,14 +5738,20 @@ module Gembani
         out << ("\0" * 1024)
       end
 
+      # The `with` images a Dockerfile says its image runs itself (LABEL io.gembani.with="postgres:16"): for a provider
+      # that runs one image and nothing beside it (microvm).
+      def self.runs_itself(dockerfile)
+        dockerfile.to_s.gsub(/\\\s*\n/, " ").scan(/io\.gembani\.with=(?:"([^"]*)"|(\S+))/).flat_map { |quoted, bare| (quoted || bare).split }
+      end
+
       # The name a `with` image is reached by from the box: postgres:16 is `postgres`.
       def self.alias_of(image)
         image.split("@").first.split("/").last.split(":").first
       end
 
       # Runs a command and says [ its output, whether it succeeded ]; ended after `timeout` seconds.
-      def self.capture(argv, input: nil, timeout: 60)
-        Open3.popen2e(*argv) do |stdin, out, waiter|
+      def self.capture(argv, input: nil, timeout: 60, env: {})
+        Open3.popen2e(env, *argv) do |stdin, out, waiter|
           Thread.new do
             begin
               stdin.write(input) if input
@@ -5742,6 +5800,12 @@ module Gembani
           raise NotImplementedError
         end
 
+        # Optional: keeps the prepared state of `box` (a box whose `prepare` just ran) under `spec.key(name)`, so that
+        # `make` starts the next box for that key from it (and sets `box.prepared`). A provider that does not define it
+        # keeps nothing, and `prepare` runs in every new box. True when something was kept.
+        #
+        # def keep(spec, box)
+
         # Removes the boxes and networks this machine made and has lost track of; how many.
         def sweep
           0
@@ -5755,6 +5819,9 @@ module Gembani
       class Box
         # What makes boxes interchangeable (Spec#signature): set by the provider that made it.
         attr_accessor :signature
+
+        # Whether the environment's `prepare` is done in it (it started from a kept state, or ran it).
+        attr_accessor :prepared
 
         # Lines for the output of the check the box is made for (a cache that could not be used).
         def notes
@@ -6013,7 +6080,8 @@ module Gembani
         end
 
         def make(spec)
-          tag = image_for(spec)
+          kept = kept_image(spec)
+          tag = kept || image_for(spec)
           idle = idle_network
           name = "gembani-box-#{@owner}-#{SecureRandom.hex(4)}"
           arguments = [ "run", "-d", "--init", "--name", name, "--label", "#{LABEL}=#{@owner}", "--label", "io.gembani.kind=box", "--network", idle, "--entrypoint", "tail" ]
@@ -6023,6 +6091,7 @@ module Gembani
 
           box = new_box(name, idle)
           box.signature = spec.signature
+          box.prepared = true if kept
           box.notes.concat(take_notes)
           box.wait_ready
           box
@@ -6030,6 +6099,23 @@ module Gembani
           call("rm", "-f", "-v", name) if name
           raise
         end
+
+        # Keeps the prepared state of the box (its container committed as an image tagged by the spec's key), and the newest
+        # PREPARED_KEEP of an environment's; true when it was kept. A state that cannot be kept is said, and the check goes on.
+        def keep(spec, box)
+          return false unless spec.key(name)
+
+          out, ok = box.commit_image(prepared_tag(spec), "#{LABEL}=#{@owner}", "io.gembani.environment=#{environment_label(spec)}")
+          unless ok
+            box.notes << "prepared state not kept: #{MachineRole.cut(out.strip, 200)}"
+            return false
+          end
+          prune_prepared(spec)
+          true
+        end
+
+        PREPARED = "gembani-prepared"
+        PREPARED_KEEP = 3
 
         def sweep
           found = 0
@@ -6074,6 +6160,31 @@ module Gembani
         end
 
         private
+
+        def prepared_tag(spec)
+          "#{PREPARED}:#{spec.key(name)}"
+        end
+
+        def environment_label(spec)
+          Digest::SHA256.hexdigest([ @owner, spec.repository.to_s, spec.name ].join("\0"))[0, 16]
+        end
+
+        # The tag of the prepared state this machine holds for the spec, if it does (and the spec has a `prepare`).
+        def kept_image(spec)
+          return nil unless spec.key(name)
+
+          tag = prepared_tag(spec)
+          call("image", "inspect", tag).last ? tag : nil
+        end
+
+        # Only the newest PREPARED_KEEP states of an environment stay (`docker image ls` lists newest first).
+        def prune_prepared(spec)
+          out, ok = call("image", "ls", PREPARED, "--filter", "label=io.gembani.environment=#{environment_label(spec)}", "--format", "{{.Repository}}:{{.Tag}}")
+          return unless ok
+
+          old = out.split.drop(PREPARED_KEEP)
+          call("image", "rm", *old) unless old.empty?
+        end
 
         # The cpus and memory a box is limited to.
         def limits(spec)
@@ -6155,6 +6266,13 @@ module Gembani
           @pid = Process.spawn(*@provider.command([ *argv, @name, "sh", "-c", text ]), in: File::NULL, out: [ log, "a" ], err: [ :child, :out ], pgroup: true)
           _, status = Process.wait2(@pid)
           status.exitstatus || 128 + status.termsig.to_i
+        end
+
+        # The container committed as an image: [ output, ok ]. What the check put in its own directory (the prepare_from
+        # files) is not in it.
+        def commit_image(tag, *labels)
+          docker("exec", "-u", "0", @name, "rm", "-rf", "#{@dir}/prepare") if @dir
+          docker("commit", *labels.flat_map { |label| [ "--change", "LABEL #{label}" ] }, @name, tag, timeout: 900)
         end
 
         # The container is killed, and with it whatever the check started.
@@ -6247,24 +6365,15 @@ module Gembani
 
         # [ status, parsed body ]. Raises Failed when DigitalOcean cannot be reached at all.
         def request(method, path, body = nil)
-          uri = URI("#{@base}#{path}")
-          http = Net::HTTP.new(uri.host, uri.port)
-          http.use_ssl = uri.scheme == "https"
-          http.open_timeout = 10
-          http.read_timeout = @timeout
-          request = Net::HTTP.const_get(method.to_s.capitalize).new(uri)
-          request["Authorization"] = "Bearer #{@token}"
-          request["Content-Type"] = "application/json"
-          request.body = JSON.generate(body) if body
-          response = http.request(request)
-          parsed = begin
-            response.body.to_s.empty? ? {} : JSON.parse(response.body)
-          rescue JSON::ParserError
-            { "message" => MachineRole.cut(response.body.to_s, 200) }
-          end
-          [ response.code.to_i, parsed.is_a?(Hash) ? parsed : {} ]
-        rescue SystemCallError, IOError, Timeout::Error, SocketError, OpenSSL::SSL::SSLError => error
-          raise Failed, scrub("DigitalOcean does not answer (#{error.class}: #{error.message})")
+          response = perform(method, path, body && JSON.generate(body), "application/json")
+          [ response.code.to_i, parse(response.body) ]
+        end
+
+        # Raw bytes up or down (a MicroVM's files): [ status, the body's bytes, its parsed body when it is an error ].
+        def bytes(method, path, data = nil)
+          response = perform(method, path, data, "application/octet-stream")
+          status = response.code.to_i
+          [ status, response.body.to_s.b, status < 300 ? {} : parse(response.body) ]
         end
 
         # Every item of a list (key: "droplets", "sizes", ...), page by page.
@@ -6287,6 +6396,33 @@ module Gembani
 
         def scrub(text)
           @token.to_s.empty? ? text : text.gsub(@token, "[token]")
+        end
+
+        private
+
+        def perform(method, path, data, type)
+          uri = URI("#{@base}#{path}")
+          http = Net::HTTP.new(uri.host, uri.port)
+          http.use_ssl = uri.scheme == "https"
+          http.open_timeout = 10
+          http.read_timeout = @timeout
+          http.write_timeout = @timeout if http.respond_to?(:write_timeout=)
+          request = Net::HTTP.const_get(method.to_s.capitalize).new(uri)
+          request["Authorization"] = "Bearer #{@token}"
+          request["Content-Type"] = type
+          request.body = data if data
+          http.request(request)
+        rescue SystemCallError, IOError, Timeout::Error, SocketError, OpenSSL::SSL::SSLError => error
+          raise Failed, scrub("DigitalOcean does not answer (#{error.class}: #{error.message})")
+        end
+
+        def parse(text)
+          parsed = begin
+            text.to_s.empty? ? {} : JSON.parse(text)
+          rescue JSON::ParserError
+            { "message" => MachineRole.cut(text.to_s, 200) }
+          end
+          parsed.is_a?(Hash) ? parsed : {}
         end
       end
 
@@ -6745,6 +6881,11 @@ module Gembani
           taken
         end
 
+        # A droplet is not kept (a snapshot is not worth it yet): `prepare` runs on each new one.
+        def kept_image(_spec)
+          nil
+        end
+
         # A shell line run on the droplet.
         def remote(text)
           [ *@ssh, text ]
@@ -6946,6 +7087,692 @@ module Gembani
         end
       end
 
+      # The third provider: a DigitalOcean MicroVM per box (a Firecracker VM that runs one OCI image, pauses when idle and
+      # starts from a checkpoint of another). There is no ssh and no address: everything goes through the API with the
+      # machine's token, which is in the Authorization header and nowhere else (never in an exec's argv, a file of the box,
+      # the box's environment or a log).
+      #
+      # The image is the environment's Dockerfile built on this machine (its Docker) for linux/amd64 and pushed to the
+      # owner's DigitalOcean Container Registry (GEMBANI_DIGITALOCEAN_REGISTRY, the same names and tags as the registry
+      # cache of the digitalocean provider), and a MicroVM is made from it by its digest: a MicroVM pulls an image of the
+      # team's own registry without a registry credential (DigitalOcean's docs), so the account's registry_credentials
+      # feature is not needed, and nothing is ever pushed anywhere else. An unchanged image is only looked up.
+      #
+      # A checkpoint is the provider's keep of a box's ready state: the box as it stands after it booted (and, later,
+      # after a prepare step: `prepare_key` and `prepare` are where one plugs in), keyed by the image's digest and the
+      # size. On a miss the MicroVM is made from the image, waited for, checkpointed (until DigitalOcean says the
+      # checkpoint is available) and used; on a hit it is made from the checkpoint. The newest `keep` checkpoints of
+      # each environment are kept, older ones deleted. A box ends by deleting its MicroVM, never the checkpoint.
+      #
+      # An exec is cut at 40 seconds, so a check's command is started detached (setsid nohup, its output, exit code and a
+      # done marker in files of the box) and polled with short execs, its new output appended to the check's log as it
+      # comes; interrupt kills its process group. An exec is activity, so the polling keeps a MicroVM from pausing
+      # under a running check; the idle timeout is the check's own limit and a little more, within the account's most.
+      class MicroVM < Provider
+        TAG = DigitalOcean::TAG
+        REGION = "mkc1"
+        READY = 300
+        CHECKPOINT_READY = 900
+        KEEP = 2
+        FILE_BYTES = 64 * 1024 * 1024
+        CHUNK = 1024 * 1024
+        ROOT = "/factory"
+        NEEDED = %w[exec_pty file_transfer].freeze
+        GIB = 1024 * 1024 * 1024
+        TRANSIENT = [ 429, 500, 502, 503 ].freeze
+
+        attr_reader :owner, :file_bytes, :root
+
+        def initialize(owner:, token:, state:, registry:, api: nil, region: REGION, keep: KEEP, registry_keep: RegistryCache::KEEP,
+                       check_timeout: nil, docker: "docker", clock: -> { Time.now }, check_every: 60, poll: 0.25, poll_most: 3,
+                       ready: READY, checkpoint_ready: CHECKPOINT_READY, file_bytes: FILE_BYTES, root: ROOT, say: ->(_) {})
+          @owner = owner
+          @token = token.to_s
+          @state = state
+          @registry = registry.to_s
+          @api = api || DigitalOceanAPI.new(token: @token, timeout: 120)
+          @cache = RegistryCache.new(registry: @registry, token: @token, api: @api, state: @state, keep: registry_keep, clock: clock, say: say)
+          @region = region
+          @keep = keep
+          @check_timeout = check_timeout
+          @docker = docker
+          @clock = clock
+          @check_every = check_every
+          @poll = poll
+          @poll_most = poll_most
+          @ready = ready
+          @checkpoint_ready = checkpoint_ready
+          @file_bytes = file_bytes
+          @root = root
+          @say = say
+          @held = {}
+          @images = {}
+          @lock = Mutex.new
+          @building = Mutex.new
+          @keys = Hash.new { |hash, key| hash[key] = Mutex.new }
+        end
+
+        def name
+          "microvm"
+        end
+
+        def owner_tag
+          "#{TAG}-owner-#{@owner}"
+        end
+
+        def unavailable
+          now = @clock.call
+          return @why if @checked && now - @checked < @check_every
+
+          @checked = now
+          @why = look
+        end
+
+        def make(spec)
+          why = unavailable
+          raise Refused, why if why
+
+          refuse_with(spec)
+          size = size_for(spec)
+          image = image_for(spec)
+          key = checkpoint_key(spec, image, size)
+          kept = known(key)
+          box = kept && from_checkpoint(spec, kept, key)
+          return box if box
+
+          # One miss per key at a time: a second check of the same image waits, then starts from the first one's checkpoint.
+          @keys[key].synchronize do
+            kept = known(key)
+            (kept && from_checkpoint(spec, kept, key)) || from_image(spec, image, size, key)
+          end
+        end
+
+        # What a prepare step adds to a checkpoint's key: nil while there is none. The one place it goes in.
+        def prepare_key(_spec)
+          nil
+        end
+
+        # What runs in a box made from the image, before its checkpoint is taken (a prepare step, through MicroVMBox#run,
+        # which is not cut at 40 seconds). Nothing yet.
+        def prepare(_box, _spec); end
+
+        # The key of a box's ready state: the image's digest, the size, and what a prepare step adds.
+        def checkpoint_key(spec, image, size)
+          Digest::SHA256.hexdigest(JSON.generate([ image, size, prepare_key(spec) ].compact))
+        end
+
+        # Deletes the MicroVMs tagged with this machine's owner that it does not hold; how many.
+        def sweep
+          @lock.synchronize do
+            found = 0
+            @api.all("/v2/microvms?tag_name=#{owner_tag}", "microvms").each do |each|
+              next unless Array(each["tags"]).include?(owner_tag)
+              next if @held.key?(each["id"])
+
+              status, body = @api.request(:delete, "/v2/microvms/#{each['id']}")
+              if [ 204, 404 ].include?(status)
+                found += 1
+              else
+                @say.call("microvm: could not delete MicroVM #{each['id']}: #{@api.said(status, body)}")
+              end
+            end
+            found
+          end
+        rescue Failed => error
+          @say.call("microvm: the sweep did not finish: #{error.message}")
+          0
+        end
+
+        # The MicroVM is deleted (tried a few times: DigitalOcean refuses while a checkpoint of it is being taken).
+        def destroy_vm(id)
+          5.times do |attempt|
+            status, = @api.request(:delete, "/v2/microvms/#{id}")
+            if [ 204, 404 ].include?(status)
+              @lock.synchronize { @held.delete(id) }
+              return true
+            end
+            sleep @poll * (2**attempt) if attempt < 4
+          rescue Failed
+            sleep @poll * (2**attempt) if attempt < 4
+          end
+          false
+        end
+
+        # Runs argv in the MicroVM (no shell; at most 40 seconds): [ stdout, stderr, exit code ]. A busy or briefly failing
+        # API is asked again a few times.
+        def exec(id, argv, encoding: "utf-8")
+          body = { "argv" => argv, "output_encoding" => encoding }
+          4.times do |attempt|
+            status, answer = @api.request(:post, "/v2/microvms/#{id}/exec", body)
+            if status == 200
+              out, err = answer.values_at("stdout", "stderr").map(&:to_s)
+              out, err = [ out, err ].map { |text| text.unpack1("m") } if answer["output_encoding"].to_s == "base64" || encoding == "base64"
+              return [ out, err, answer["exit_code"].to_i ]
+            end
+            raise Failed, "a command in the MicroVM #{id} did not end within DigitalOcean's limit for one exec" if status == 504
+            raise Failed, "the MicroVM #{id} would not run a command: #{@api.said(status, answer)}" unless TRANSIENT.include?(status) && attempt < 3
+
+            sleep @poll * (2**attempt)
+          end
+        end
+
+        def put_file(id, path, data, mode: "0644")
+          query = URI.encode_www_form(path: path, mode: mode, sha256: Digest::SHA256.hexdigest(data))
+          status, _, answer = @api.bytes(:put, "/v2/microvms/#{id}/files?#{query}", data)
+          raise Failed, "could not send #{File.basename(path)} into the MicroVM: #{@api.said(status, answer)}" unless [ 200, 201, 204 ].include?(status)
+        end
+
+        def get_file(id, path)
+          status, data, answer = @api.bytes(:get, "/v2/microvms/#{id}/files?#{URI.encode_www_form(path: path)}")
+          raise Failed, "could not bring #{File.basename(path)} out of the MicroVM: #{@api.said(status, answer)}" unless status == 200
+
+          data
+        end
+
+        # A kept box may have paused while it waited: it is resumed (resuming a running one does nothing).
+        def resume(id)
+          @api.request(:post, "/v2/microvms/#{id}/resume", {})
+        rescue Failed
+          nil
+        end
+
+        def poll
+          @poll
+        end
+
+        def poll_most
+          @poll_most
+        end
+
+        def say(text)
+          @say.call(text)
+        end
+
+        private
+
+        def look
+          return "no DigitalOcean token: set GEMBANI_DIGITALOCEAN_TOKEN in this machine's machine.env" if @token.empty?
+          if @registry.empty?
+            return "the microvm provider makes a MicroVM from an image in your DigitalOcean Container Registry: set GEMBANI_DIGITALOCEAN_REGISTRY " \
+                   "(its name) in this machine's machine.env"
+          end
+
+          status, body = @api.request(:get, "/v2/microvms/options")
+          return "DigitalOcean refused the token (HTTP #{status}): #{MachineRole.cut(body['message'].to_s, 120)}" if [ 401, 403 ].include?(status)
+          return "DigitalOcean has no MicroVMs for this account (GET /v2/microvms/options: #{@api.said(status, body)})" unless status == 200
+
+          @options = body
+          off = NEEDED.reject { |feature| feature?(feature) }
+          unless off.empty?
+            return "this DigitalOcean account has the MicroVM feature#{'s' if off.size > 1} #{off.join(' and ')} switched off (GET /v2/microvms/options): " \
+                   "the microvm provider needs #{off.size > 1 ? 'them' : 'it'}, and DigitalOcean switches it on when asked"
+          end
+          regions = Array(body["sizes"]).flat_map { |each| Array(each["regions"]) }.uniq
+          return "DigitalOcean makes no MicroVMs in #{@region} for this account (it does in #{regions.sort.join(', ')})" unless regions.empty? || regions.include?(@region)
+
+          nil
+        rescue Failed => error
+          error.message
+        end
+
+        def options
+          unavailable if @options.nil?
+          @options || {}
+        end
+
+        def feature?(name)
+          features = options["features"]
+          return features[name] == true || features.dig(name, "enabled") == true if features.is_a?(Hash)
+
+          Array(features).any? { |each| each.is_a?(Hash) && each["name"] == name && each["enabled"] == true }
+        end
+
+        def limit(name)
+          options.dig("account_limits", name) || options[name]
+        end
+
+        # A MicroVM runs one image with nothing beside it: an environment's `with` images are refused, unless the image
+        # says it runs them itself (LABEL io.gembani.with="postgres:16"; reached by name, as beside a docker box).
+        def refuse_with(spec)
+          missing = spec.with.to_a - Environments.runs_itself(spec.dockerfile)
+          return if missing.empty?
+
+          raise Refused, "the environment #{spec.name} has `with: [ #{spec.with.join(', ')} ]`, and a MicroVM runs one image with nothing beside it, so the microvm " \
+                         "provider cannot run #{missing.join(', ')} next to it. Put #{missing.size > 1 ? 'them' : 'it'} in the image and have the image start " \
+                         "#{missing.size > 1 ? 'them' : 'it'} itself, and say so in its Dockerfile (LABEL io.gembani.with=\"#{spec.with.join(' ')}\"), " \
+                         "or use the docker or digitalocean provider for it"
+        end
+
+        # The smallest size the account's options say is available with the environment's cpus and memory: { cpu, memory (MiB) }.
+        def size_for(spec)
+          cpus = spec.cpus || 1
+          mib = ((spec.memory || 0) * 1024).ceil
+          most = limit("max_memory_bytes")
+          sizes = Array(options["sizes"]).select { |each| each.is_a?(Hash) && each["cpu"] && each["memory"] }
+          offered = sizes.select do |each|
+            each["available"] != false && (Array(each["regions"]).empty? || Array(each["regions"]).include?(@region)) && (most.nil? || each["memory"].to_i * 1024 * 1024 <= most.to_i)
+          end
+          fit = offered.select { |each| each["cpu"].to_i >= cpus && each["memory"].to_i >= mib }
+          unless fit.empty?
+            found = fit.min_by { |each| [ each["cpu"].to_i, each["memory"].to_i ] }
+            return { "cpu" => found["cpu"].to_i, "memory" => found["memory"].to_i }
+          end
+
+          need = [ ("#{spec.cpus} vCPUs" if spec.cpus), ("#{gb(mib)} GB of memory" if spec.memory) ].compact.join(" and ")
+          has = offered.empty? ? "none" : offered.sort_by { |each| [ each["cpu"].to_i, each["memory"].to_i ] }.map { |each| "#{each['cpu']} vCPU/#{gb(each['memory'])} GB" }.join(", ")
+          listed = (sizes - offered).map { |each| "#{each['cpu']} vCPU/#{gb(each['memory'])} GB" }
+          raise Refused, "no MicroVM size this DigitalOcean account may make in #{@region} has #{need.empty? ? 'the smallest size asked for' : need}: it offers #{has}" \
+                         "#{" (its most memory for a MicroVM is #{gb(most.to_i / (1024 * 1024))} GB)" if most}" \
+                         "#{"; #{listed.join(', ')} #{listed.size > 1 ? 'are' : 'is'} listed but not available to it" unless listed.empty?}. " \
+                         "DigitalOcean raises an account's MicroVM limits when asked, or give the environment fewer cpus or less memory"
+        end
+
+        def gb(mib)
+          value = mib.to_f / 1024
+          value == value.round ? value.round.to_s : format("%.1f", value)
+        end
+
+        # The image's reference by digest: looked up in the registry, else built here and pushed.
+        def image_for(spec)
+          @building.synchronize do
+            return @images[spec.sha256] if @images[spec.sha256]
+
+            reference = @cache.reference(spec)
+            tag = @cache.tag(spec)
+            digest = registry_digest(spec, tag)
+            unless digest
+              digest = build_and_push(spec, "#{reference}:#{tag}") || registry_digest(spec, tag)
+              raise Failed, "the image of #{spec.name} was pushed, but the registry does not say its digest" unless digest
+
+              @cache.prune(spec) { |text| @say.call("microvm: #{text}") }
+            end
+            @images[spec.sha256] = "#{reference}@#{digest}"
+          end
+        end
+
+        def registry_digest(spec, tag)
+          status, body = @api.request(:get, "/v2/registry/#{@registry}/repositories/#{@cache.repository(spec)}/tags?per_page=200")
+          return nil if status == 404
+          raise Failed, "the registry #{@registry} could not be read: #{@api.said(status, body)}" unless status == 200
+
+          found = Array(body["tags"]).find { |each| each["tag"] == tag }
+          found && found["manifest_digest"].to_s.match?(/\Asha256:\h{64}\z/) ? found["manifest_digest"] : nil
+        end
+
+        # docker on this machine builds the image for linux/amd64 and pushes it. Its credential is in a docker config of
+        # its own (a directory only this user reads, removed after), never on an argument or in the user's own config.
+        def build_and_push(spec, target)
+          _, ok = Environments.capture([ @docker, "info", "--format", "{{.ServerVersion}}" ], timeout: 15)
+          unless ok
+            raise Refused, "the image of the environment #{spec.name} is not in the registry #{@registry} yet, and Docker does not answer on this machine to build it " \
+                           "(the microvm provider builds an image here, and pushes it to the registry)"
+          end
+
+          Dir.mktmpdir("gembani-docker") do |config|
+            File.chmod(0o700, config)
+            env = { "DOCKER_CONFIG" => config }
+            out, ok = Environments.capture([ @docker, "build", "--platform", "linux/amd64", "--tag", target, "--label", "#{Docker::LABEL}=#{@owner}", "-" ],
+                                           input: spec.build_input, timeout: 3600, env: env)
+            raise Failed, @cache.scrub("docker could not build #{spec.path}: #{MachineRole.cut(out.lines.last(12).join.strip, 1200)}") unless ok
+
+            File.open(File.join(config, "config.json"), File::WRONLY | File::CREAT | File::EXCL, 0o600) do |file|
+              file.write(JSON.generate("auths" => { RegistryCache::HOST => { "auth" => [ "#{@token}:#{@token}" ].pack("m0") } }))
+            end
+            out, ok = Environments.capture([ @docker, "push", target ], timeout: 1800, env: env)
+            raise Failed, @cache.scrub("docker could not push the image of #{spec.name} to the registry #{@registry}: #{MachineRole.cut(out.strip, 400)}") unless ok
+
+            out[/digest: (sha256:\h{64})/, 1]
+          end
+        end
+
+        def checkpoints_file
+          File.join(@state, "checkpoints.json")
+        end
+
+        def checkpoints
+          JSON.parse(File.read(checkpoints_file))
+        rescue SystemCallError, JSON::ParserError
+          {}
+        end
+
+        def known(key)
+          @lock.synchronize { checkpoints[key] }
+        end
+
+        def remember(key, entry)
+          @lock.synchronize { write_checkpoints(checkpoints.merge(key => entry)) }
+        end
+
+        def forget(key)
+          @lock.synchronize { write_checkpoints(checkpoints.reject { |each, _| each == key }) }
+        end
+
+        def write_checkpoints(all)
+          FileUtils.mkdir_p(@state, mode: 0o700)
+          Gembani.write_file(checkpoints_file, JSON.pretty_generate(all))
+        end
+
+        # The idle timeout of a MicroVM: above the check's own limit when the account allows it, else the account's most
+        # (the polling of a running check is activity, so it does not pause under one).
+        def idle_timeout
+          most = limit("max_idle_timeout_seconds")&.to_i || 3600
+          [ [ (@check_timeout || Checks::TIMEOUT) + 300, most ].min, 60 ].max
+        end
+
+        # The MicroVM is held from the moment it is asked for, under the lock the sweep takes.
+        def create(spec, source, size: nil)
+          name = "gembani-#{@owner}-#{SecureRandom.hex(4)}".downcase.gsub(/[^a-z0-9-]/, "-")[0, 63]
+          body = { "name" => name, "source" => source, "tags" => [ TAG, owner_tag ], "auto_pause" => { "idle_timeout" => "#{idle_timeout}s" }, "ingress" => false }
+          if source.key?("oci_ref")
+            body.merge!("region" => @region, "size" => size)
+            body.merge!("entrypoint" => [ "tail" ], "command" => [ "-f", "/dev/null" ]) if spec.with.to_a.empty?
+          end
+          @lock.synchronize do
+            status, answer = @api.request(:post, "/v2/microvms", body)
+            raise Failed, "DigitalOcean would not make a MicroVM for #{spec.name}: #{@api.said(status, answer)}" unless [ 200, 201, 202 ].include?(status)
+
+            id = answer.dig("microvm", "id")
+            @held[id] = @clock.call
+            id
+          end
+        end
+
+        # Running, then answering an exec: a box.
+        def wait_box(id, spec)
+          deadline = @clock.call + @ready
+          wait = @poll
+          loop do
+            status, body = @api.request(:get, "/v2/microvms/#{id}")
+            raise Failed, "DigitalOcean could not say how MicroVM #{id} is: #{@api.said(status, body)}" unless status == 200
+
+            vm = body["microvm"] || {}
+            break if vm["state"] == "running"
+            raise Failed, "the MicroVM #{id} for #{spec.name} failed: #{MachineRole.cut(vm['failure_reason'].to_s, 300)}" if %w[failed terminated terminating].include?(vm["state"])
+            raise Failed, "the MicroVM #{id} was not running in #{@ready} seconds" if @clock.call > deadline
+
+            sleep wait
+            wait = [ wait * 2, @poll_most ].min
+          end
+          box = MicroVMBox.new(self, id)
+          box.signature = spec.signature
+          until box.answers?
+            raise Failed, "the MicroVM #{id} did not answer a command in #{@ready} seconds" if @clock.call > deadline
+
+            sleep @poll
+          end
+          box
+        end
+
+        def from_checkpoint(spec, kept, key)
+          status, body = @api.request(:get, "/v2/microvms/checkpoints/#{kept['id']}")
+          raise Failed, "DigitalOcean could not say how checkpoint #{kept['id']} is: #{@api.said(status, body)}" unless [ 200, 404 ].include?(status)
+          unless status == 200 && body.dig("checkpoint", "status") == "CHECKPOINT_AVAILABLE"
+            forget(key)
+            return nil
+          end
+
+          began = @clock.call
+          id = create(spec, { "checkpoint_id" => kept["id"] })
+          begin
+            box = wait_box(id, spec)
+          rescue StandardError
+            destroy_vm(id)
+            raise
+          end
+          line = "microvm: started from checkpoint #{kept['id']} (a hit) in #{(@clock.call - began).round(1)} s"
+          box.notes << line
+          @say.call("#{line}, MicroVM #{id}")
+          box
+        end
+
+        def from_image(spec, image, size, key)
+          began = @clock.call
+          id = create(spec, { "oci_ref" => image }, size: size)
+          begin
+            box = wait_box(id, spec)
+            prepare(box, spec)
+            booted = @clock.call - began
+            taken = checkpoint(id, spec, key)
+            line = "microvm: no checkpoint of this image yet (a miss): made from #{image} in #{booted.round(1)} s" \
+                   "#{taken ? "; checkpoint #{taken} taken in #{(@clock.call - began - booted).round(1)} s, the next box starts from it" : ''}"
+            box.notes << line
+            @say.call("#{line}, MicroVM #{id}")
+            prune(spec)
+            box
+          rescue StandardError
+            destroy_vm(id)
+            raise
+          end
+        end
+
+        # The checkpoint's id once it is available, nil (said on the box's notes) when DigitalOcean could not take one:
+        # the box is used all the same.
+        def checkpoint(id, spec, key)
+          status, body = @api.request(:post, "/v2/microvms/#{id}/checkpoints", { "name" => "gembani-#{@owner}-#{key[0, 12]}".downcase.gsub(/[^a-z0-9-]/, "-") })
+          unless [ 200, 201, 202 ].include?(status)
+            @say.call("microvm: no checkpoint taken: #{@api.said(status, body)}")
+            return nil
+          end
+
+          checkpoint = body.dig("checkpoint", "id")
+          deadline = @clock.call + @checkpoint_ready
+          wait = @poll
+          loop do
+            status, body = @api.request(:get, "/v2/microvms/checkpoints/#{checkpoint}")
+            state = body.dig("checkpoint", "status") if status == 200
+            if state == "CHECKPOINT_AVAILABLE"
+              remember(key, { "id" => checkpoint, "environment" => @cache.repository(spec), "made" => @clock.call.to_f })
+              return checkpoint
+            end
+            if state == "CHECKPOINT_FAILED" || @clock.call > deadline
+              why = state == "CHECKPOINT_FAILED" ? MachineRole.cut(body.dig("checkpoint", "failure_reason").to_s, 200) : "not available in #{@checkpoint_ready} seconds"
+              @say.call("microvm: checkpoint #{checkpoint} of #{spec.name} not taken: #{why}")
+              @api.request(:delete, "/v2/microvms/checkpoints/#{checkpoint}") if state == "CHECKPOINT_FAILED"
+              return nil
+            end
+
+            sleep wait
+            wait = [ wait * 2, @poll_most ].min
+          end
+        end
+
+        # The newest `keep` checkpoints of the environment are kept; older ones are deleted.
+        def prune(spec)
+          environment = @cache.repository(spec)
+          mine = checkpoints.select { |_, entry| entry["environment"] == environment }
+          mine.sort_by { |_, entry| -entry["made"].to_f }.drop(@keep).each do |key, entry|
+            status, body = @api.request(:delete, "/v2/microvms/checkpoints/#{entry['id']}")
+            if [ 204, 404 ].include?(status)
+              forget(key)
+            else
+              @say.call("microvm: old checkpoint #{entry['id']} not deleted: #{@api.said(status, body)}")
+            end
+          end
+        rescue Failed => error
+          @say.call("microvm: old checkpoints not pruned: #{error.message}")
+        end
+      end
+
+      # A box that is a MicroVM: every command an exec (sh -c, short), every file through the files API.
+      class MicroVMBox < Box
+        def initialize(provider, vm)
+          @provider = provider
+          @vm = vm
+          @dead = false
+          @interrupted = false
+        end
+
+        def id
+          @vm
+        end
+
+        def answers?
+          @provider.exec(@vm, [ "true" ]).last.zero?
+        rescue Failed
+          false
+        end
+
+        def start_check(key, with:)
+          @provider.resume(@vm)
+          @dir = "#{@provider.root}/#{key}"
+          @pgid = nil
+          sh!("could not make the check's directory in the MicroVM", 'mkdir -p "$1/.run" "$1/.put"', @dir)
+          # What the image runs itself is reached by the name it has beside a docker box (postgres:16 is postgres).
+          with.each do |image|
+            name = Environments.alias_of(image)
+            sh!("could not name #{image} in the MicroVM", 'grep -qs " $1$" /etc/hosts || echo "127.0.0.1 $1" >> /etc/hosts', name)
+          end
+          @dir
+        end
+
+        def put(local, name)
+          target = "#{@dir}/#{name}"
+          if File.directory?(local)
+            Tempfile.create("gembani-put") do |tar|
+              out, ok = Environments.capture([ "tar", "-C", local, "-cf", tar.path, "." ], timeout: 600)
+              raise Failed, "could not pack #{name}: #{MachineRole.cut(out.strip, 300)}" unless ok
+
+              packed = "#{@dir}/.put/#{name.tr('/', '-')}.tar"
+              upload(tar.path, packed, "0600")
+              sh!("could not unpack #{name} in the MicroVM", 'mkdir -p "$2" && tar -xf "$1" -C "$2" --no-same-owner && rm -f "$1"', packed, target)
+            end
+          else
+            upload(local, target, File.executable?(local) ? "0755" : "0644")
+          end
+        end
+
+        # Started detached, then polled: an exec is cut at 40 seconds and a check is not. The environment goes in a file
+        # of the check's own directory (what the check's command is given, as on the machine; no credential).
+        def run(text, env:, chdir:, log:)
+          return 137 if @interrupted
+
+          dir = "#{@dir}/.run"
+          script = env.reject { |_, value| value.nil? }.map { |key, value| "export #{key}=#{value.to_s.shellescape}\n" }.join +
+                   "cd #{"#{@dir}/#{chdir}".shellescape} || exit 1\n#{text}\n"
+          @provider.put_file(@vm, "#{dir}/run.sh", script, mode: "0600")
+          inner = 'echo $$ > pid; sh ./run.sh > out 2>&1 < /dev/null; echo $? > exit.part; mv exit.part exit'
+          sh!("could not start the command in the MicroVM",
+              'cd "$1" || exit 1; for each in setsid nohup; do command -v $each > /dev/null || { echo "the image has no $each" >&2; exit 3; }; done; ' \
+              'rm -f out exit exit.part pid; : > out; setsid nohup sh -c "$2" > /dev/null 2>&1 < /dev/null &', dir, inner)
+          follow(dir, log)
+        end
+
+        def interrupt
+          @dead = true
+          @interrupted = true
+          return unless @dir
+
+          @provider.exec(@vm, [ "sh", "-c", 'p=$(cat "$1/.run/pid" 2>/dev/null) && kill -KILL "-$p"', "sh", @dir ])
+        rescue Failed
+          nil
+        end
+
+        def fetch(name, local)
+          packed = "#{@dir}/.fetch.tar"
+          size = sh!("could not pack #{name} in the MicroVM", 'tar -C "$1" -cf "$2" . && wc -c < "$2"', "#{@dir}/#{name}", packed).strip.to_i
+          parts = if size > @provider.file_bytes
+            sh!("could not split #{name} in the MicroVM", 'split -b "$2" -a 4 "$1" "$1.part." && ls "$1".part.*', packed, @provider.file_bytes.to_s).split.sort
+          else
+            [ packed ]
+          end
+          Tempfile.create("gembani-fetch") do |tar|
+            tar.binmode
+            parts.each { |part| tar.write(@provider.get_file(@vm, part)) }
+            tar.flush
+            out, ok = Environments.capture([ "tar", "-xf", tar.path, "-C", local, "--no-same-owner" ], timeout: 600)
+            raise Failed, "could not unpack #{name} from the MicroVM: #{MachineRole.cut(out.strip, 300)}" unless ok
+          end
+        end
+
+        # What the check left running is killed (and the box is then not reused), and its directory goes.
+        def end_check
+          return unless @dir
+
+          if @pgid
+            _, _, code = @provider.exec(@vm, [ "sh", "-c", 'kill -0 "-$1" 2>/dev/null || exit 0; kill -KILL "-$1"; exit 1', "sh", @pgid.to_s ])
+            @dead = true unless code.zero?
+          end
+          _, _, code = @provider.exec(@vm, [ "rm", "-rf", @dir ])
+          @dead = true unless code.zero?
+        rescue Failed
+          @dead = true
+          raise
+        end
+
+        def reusable?
+          !@dead
+        end
+
+        def destroy
+          @dead = true
+          @provider.destroy_vm(@vm)
+        end
+
+        private
+
+        # Polls the detached command: its new output is appended to the log as it comes; the exit code once the done marker
+        # is there and all of the output has been read.
+        def follow(dir, log)
+          offset = 0
+          wait = @provider.poll
+          failures = 0
+          File.open(log, "ab") do |out|
+            loop do
+              return 137 if @interrupted
+
+              begin
+                chunk, said, = @provider.exec(@vm, [ "sh", "-c", 'e=$(cat "$1/exit" 2>/dev/null); p=$(cat "$1/pid" 2>/dev/null); ' \
+                                                                 'tail -c +"$2" "$1/out" 2>/dev/null | head -c "$3"; printf "%s %s" "$p" "$e" >&2',
+                                                         "sh", dir, (offset + 1).to_s, MicroVM::CHUNK.to_s ], encoding: "base64")
+                failures = 0
+              rescue Failed
+                return 137 if @interrupted
+                raise if (failures += 1) > 5
+
+                sleep wait
+                next
+              end
+              pid, code = said.split
+              @pgid ||= pid.to_i if pid.to_s.match?(/\A\d+\z/)
+              out.write(chunk)
+              out.flush
+              offset += chunk.bytesize
+              next if chunk.bytesize >= MicroVM::CHUNK
+              return code.to_i if code.to_s.match?(/\A\d+\z/)
+
+              sleep wait
+              wait = chunk.empty? ? [ wait * 2, @provider.poll_most ].min : @provider.poll
+            end
+          end
+        end
+
+        # A file of this machine into the MicroVM, in parts when it is over what one upload takes.
+        def upload(local, path, mode)
+          size = File.size(local)
+          if size <= @provider.file_bytes
+            @provider.put_file(@vm, path, File.binread(local), mode: mode)
+            return
+          end
+
+          File.open(local, "rb") do |file|
+            index = 0
+            while (data = file.read(@provider.file_bytes))
+              @provider.put_file(@vm, format("%s.part.%04d", path, index), data, mode: "0600")
+              index += 1
+            end
+          end
+          sh!("could not join #{File.basename(path)} in the MicroVM", 'cat "$1".part.* > "$1" && rm -f "$1".part.* && chmod "$2" "$1"', path, mode)
+        end
+
+        # A short shell line (its arguments as $1...): its stdout, or Failed with what it said.
+        def sh!(said, script, *arguments)
+          out, err, code = @provider.exec(@vm, [ "sh", "-c", script, "sh", *arguments ])
+          raise Failed, "#{said}: #{MachineRole.cut("#{err}#{out}".strip, 400)}" unless code.zero?
+
+          out
+        end
+      end
+
       # One check in a box: its scratch clone (and the beside clones) made here, put into a box, run there with the
       # contract a check has on the machine (the same timeout, $FACTORY_OUT, $FACTORY_IN, the exit code), the log and
       # $FACTORY_OUT brought back, the box let go. It runs in a thread of the agent; `cancel` ends it.
@@ -7000,7 +7827,9 @@ module Gembani
             note(@box.notes.shift) until @box.notes.empty?
             began = Process.clock_gettime(Process::CLOCK_MONOTONIC)
             @in_box = @box.start_check(key, with: @spec.with)
-            # How long the box took to be ready: made (or found kept), and the check's own place and its `with` images up.
+            prepare!
+            # How long the box took to be ready: made (or found kept), the check's own place, its `with` images up and the
+            # environment's `prepare` done.
             record("box" => @box.id, "ready_seconds" => (made + Process.clock_gettime(Process::CLOCK_MONOTONIC) - began).round(3))
             code = execute
           rescue Cancelled
@@ -7017,6 +7846,43 @@ module Gembani
           Gembani.write_file(file("status"), "#{code}\n")
         ensure
           @service.forget(key)
+        end
+
+        # The environment's `prepare`, in a box that has not had it (new, not started from a kept state), after the `with`
+        # images answer and before the commit's source is in the box: only the `prepare_from` files are there, and no
+        # credential. Failing is the environment's problem: the check ends here, and the box is let go, keeping nothing.
+        def prepare!
+          return if @spec.prepare.to_s.empty? || @box.prepared
+
+          halt!
+          FileUtils.mkdir_p(file("stage/prepare"))
+          @spec.prepare_from.to_h.each do |name, text|
+            FileUtils.mkdir_p(File.dirname(file("stage/prepare/#{name}")))
+            File.binwrite(file("stage/prepare/#{name}"), text)
+          end
+          @box.put(file("stage/prepare"), "prepare")
+          code = guarded { @box.run(@spec.prepare, env: { "GIT_TERMINAL_PROMPT" => "0" }, chdir: "prepare", log: file("log")) }
+          halt!
+          unless code.zero?
+            @broken = true
+            raise Failed, @timed_out ? "prepare failed: it did not end in time (the output is above); the environment #{@spec.name} could not be made ready, the check's command was not run" :
+                                       "prepare failed: its exit status was #{code} (the output is above); the environment #{@spec.name} could not be made ready, the check's command was not run"
+          end
+          @box.prepared = true
+          @service.provider.keep(@spec, @box) if @service.provider.respond_to?(:keep)
+          note(@box.notes.shift) until @box.notes.empty?
+        end
+
+        # Runs the block (the box's run) under the check's time limit; its value.
+        def guarded
+          watchdog = Thread.new do
+            sleep @service.timeout || Checks::TIMEOUT
+            @timed_out = true
+            @box.interrupt
+          end
+          yield
+        ensure
+          watchdog&.kill
         end
 
         def execute
@@ -7104,21 +7970,27 @@ module Gembani
       def self.from_settings(settings, owner:, say: ->(_) {}, state: File.join(Dir.tmpdir, "gembani-state"))
         wanted = settings.value("ENVIRONMENTS").to_s.strip.downcase
         return nil if wanted.empty? || %w[off none false no 0].include?(wanted)
-        unless %w[docker digitalocean].include?(wanted)
-          say.call("GEMBANI_ENVIRONMENTS=#{wanted} names no provider this version has (docker and digitalocean are the ones): checks that name an environment are refused")
+        unless %w[docker digitalocean microvm].include?(wanted)
+          say.call("GEMBANI_ENVIRONMENTS=#{wanted} names no provider this version has (docker, digitalocean and microvm are the ones): checks that name an environment are refused")
           return nil
         end
         whole = ->(name, default) { Integer(settings.value(name).to_s, exception: false) || default }
         idle = [ whole.call("ENVIRONMENTS_IDLE", 300), 0 ].max
+        registry = settings.value("DIGITALOCEAN_REGISTRY").to_s.strip
+        unless wanted == "docker" || registry.empty? || registry.match?(RegistryCache::NAME)
+          said = wanted == "microvm" ? "the microvm provider has no registry for its images" : "images are built on the box without a cache"
+          say.call("GEMBANI_DIGITALOCEAN_REGISTRY=#{registry} is not a registry name (lowercase letters, digits and dashes): #{said}")
+          registry = ""
+        end
         provider = if wanted == "docker"
           Docker.new(owner: owner)
+        elsif wanted == "microvm"
+          # The same token as the digitalocean provider's, read from machine.env only.
+          MicroVM.new(owner: owner, token: settings.read["GEMBANI_DIGITALOCEAN_TOKEN"], state: File.join(state, "microvm"), registry: registry,
+                      registry_keep: [ whole.call("DIGITALOCEAN_REGISTRY_KEEP", RegistryCache::KEEP), 1 ].max,
+                      region: settings.value("MICROVM_REGION") || MicroVM::REGION, keep: [ whole.call("MICROVM_CHECKPOINTS_KEEP", MicroVM::KEEP), 1 ].max, say: say)
         else
           # The token is the machine's own credential: read from machine.env only, never from the environment of a process.
-          registry = settings.value("DIGITALOCEAN_REGISTRY").to_s.strip
-          unless registry.empty? || registry.match?(RegistryCache::NAME)
-            say.call("GEMBANI_DIGITALOCEAN_REGISTRY=#{registry} is not a registry name (lowercase letters, digits and dashes): images are built on the box without a cache")
-            registry = ""
-          end
           DigitalOcean.new(owner: owner, token: settings.read["GEMBANI_DIGITALOCEAN_TOKEN"], state: File.join(state, "digitalocean"),
                            registry: registry, registry_keep: [ whole.call("DIGITALOCEAN_REGISTRY_KEEP", RegistryCache::KEEP), 1 ].max,
                            region: settings.value("DIGITALOCEAN_REGION") || "fra1", size: settings.value("DIGITALOCEAN_SIZE"),
@@ -8203,7 +9075,8 @@ module Gembani
         else # a trial's factory.yml is a copy of a file; the files it names are read where its commands' repository is read
           [ Trials.environments_in(@trials.text(arguments["trial"])), ->(path) { @repositories.file_at_base(repository, base, path) } ]
         end
-        Environments.resolve(declared, wanted, read: read, repository: repository.to_s)
+        at_commit = ->(path) { @repositories.file_at(repository, arguments["commit"].to_s, path) }
+        Environments.resolve(declared, wanted, read: read, repository: repository.to_s, read_prepared: at_commit)
       rescue Environments::Refused => error
         raise Refused, "command #{name}: #{error.message}; the check was not run"
       end

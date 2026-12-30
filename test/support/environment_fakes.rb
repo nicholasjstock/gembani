@@ -66,7 +66,7 @@ class DirectoryBox < Gembani::MachineRole::Environments::Box
     @dead = false
   end
 
-  attr_reader :directory
+  attr_reader :directory, :check
 
   def id
     @id
@@ -114,5 +114,35 @@ class DirectoryBox < Gembani::MachineRole::Environments::Box
   def destroy
     @provider.note(:destroyed, @id)
     FileUtils.rm_rf(@directory)
+  end
+end
+
+# A provider that can keep a prepared state: a box made for a key it has kept starts as prepared (what prepare left in
+# the box's directory outside the check's own is copied back).
+class KeepingDirectoryProvider < DirectoryProvider
+  def initialize(**options)
+    super
+    @kept = {}
+  end
+
+  def keep(spec, box)
+    key = spec.key(name)
+    @kept[key] = Dir.children(box.directory).reject { |entry| entry == File.basename(box.check) }.to_h { |entry| [ entry, File.read(File.join(box.directory, entry)) ] }
+    note(:kept, box.id, key)
+    true
+  end
+
+  def make(spec)
+    box = super
+    if (files = @kept[spec.key(name)])
+      files.each { |entry, text| File.write(File.join(box.directory, entry), text) }
+      box.prepared = true
+      note(:from_kept, box.id)
+    end
+    box
+  end
+
+  def kept_keys
+    @kept.keys
   end
 end

@@ -1,0 +1,356 @@
+require_relative "machine_environments_test"
+require_relative "../support/fake_microvms"
+
+# The microvm provider (Gembani::MachineRole::Environments::MicroVM), without a real MicroVM or a real API call, which
+# would spend money: DigitalOcean's MicroVMs API is an in-process HTTP stub (FakeMicroVMs: a directory per MicroVM, an
+# exec a subprocess cut as DigitalOcean cuts one) and docker is a script (support/fake_docker). Everything above the
+# provider is the same as for every provider, so this test also runs real checks through it.
+class MicroVMEnvironmentTest < MachineEnvironmentsTest
+  def self.runnable_methods
+    methods_matching(/\Atest_/) & instance_methods(false).map(&:to_s)
+  end
+
+  TOKEN = FakeMicroVMs::TOKEN
+  FAKE_DOCKER = File.expand_path("../support/fake_docker", __dir__)
+  SPEC = Env::Spec.new(name: "probe", repository: "acme/lab", dockerfile: "FROM debian:12-slim\n", path: "x.Dockerfile", with: [], cpus: 1, memory: 2)
+
+  def setup
+    super
+    @vms = File.join(@sandbox, "microvms")
+    @api = FakeMicroVMs.new(root: @vms)
+    @docker_root = File.join(@sandbox, "docker")
+    ENV["FAKE_DOCKER_ROOT"] = @docker_root
+    @api.pushed_file = File.join(@docker_root, "pushed")
+    @state = File.join(@sandbox, "state", "microvm")
+    @provider = build
+    @idle = 0
+  end
+
+  def teardown
+    super
+    @api.stop
+    ENV.delete("FAKE_DOCKER_ROOT")
+    ENV.delete("FAKE_DOCKER_FAIL")
+  end
+
+  test "unavailable says why in plain words: no token, no registry, a refused token, a feature switched off; the options decide" do
+    assert_nil @provider.unavailable
+    assert_match(/no DigitalOcean token: set GEMBANI_DIGITALOCEAN_TOKEN in this machine's machine\.env/, build(token: "").unavailable)
+    assert_match(/image in your DigitalOcean Container Registry: set GEMBANI_DIGITALOCEAN_REGISTRY/, build(registry: "").unavailable)
+    assert_match(/refused the token \(HTTP 401\)/, build(token: "wrong").unavailable)
+    @api.options["features"].find { |each| each["name"] == "exec_pty" }["enabled"] = false
+    assert_equal "this DigitalOcean account has the MicroVM feature exec_pty switched off (GET /v2/microvms/options): the microvm provider needs it, and DigitalOcean switches it on when asked",
+                 build.unavailable
+    assert_raises(Env::Refused) { build.make(SPEC) }
+    assert_empty @api.calls("POST", %r{\A/v2/microvms\z})
+    @api.options["features"].each { |each| each["enabled"] = true if each["name"] == "exec_pty" }
+    assert_match(/no MicroVMs in fra1 for this account \(it does in mkc1\)/, build(region: "fra1").unavailable)
+    @api.stop
+    assert_match(/DigitalOcean does not answer/, build.unavailable)
+  end
+
+  test "registry_credentials is off on this account and not needed: an image of the team's own registry is pulled without one, and nothing goes elsewhere" do
+    box = @provider.make(SPEC)
+    created = JSON.parse(@api.calls("POST", %r{\A/v2/microvms\z}).first[:body])
+    assert_match(%r{\Aregistry\.digitalocean\.com/acme/acme-lab-probe-\h{8}@sha256:\h{64}\z}, created["source"]["oci_ref"])
+    assert_not created["source"].key?("registry_credential")
+    pushes = File.readlines(File.join(@docker_root, "docker.log")).grep(/\Adocker push /)
+    assert_equal 1, pushes.size
+    assert pushes.all? { |line| line.start_with?("docker push registry.digitalocean.com/acme/") }, "pushed only to the owner's registry"
+    box.destroy
+  end
+
+  test "size: the smallest available size with the cpus and memory; none says what the account offers and that DigitalOcean raises it" do
+    sizes = [ [ 1, 1 ], [ 1, 2 ], [ 2, 4 ], [ nil, nil ], [ 1, 3 ], [ 2, nil ] ].to_h do |cpus, memory|
+      [ [ cpus, memory ], @provider.send(:size_for, Env::Spec.new(name: "x", dockerfile: "", cpus: cpus, memory: memory)) ]
+    end
+    small = { "cpu" => 1, "memory" => 2048 }
+    large = { "cpu" => 2, "memory" => 4096 }
+    assert_equal({ [ 1, 1 ] => small, [ 1, 2 ] => small, [ 2, 4 ] => large, [ nil, nil ] => small, [ 1, 3 ] => large, [ 2, nil ] => large }, sizes)
+    error = assert_raises(Env::Refused) { @provider.send(:size_for, Env::Spec.new(name: "rails", dockerfile: "", cpus: 8, memory: 16)) }
+    assert_equal "no MicroVM size this DigitalOcean account may make in mkc1 has 8 vCPUs and 16 GB of memory: it offers 1 vCPU/2 GB, 2 vCPU/4 GB " \
+                 "(its most memory for a MicroVM is 4 GB); 4 vCPU/8 GB, 8 vCPU/16 GB, 16 vCPU/32 GB are listed but not available to it. " \
+                 "DigitalOcean raises an account's MicroVM limits when asked, or give the environment fewer cpus or less memory", error.message
+    @api.options["sizes"].each { |each| each["available"] = true }
+    assert_equal({ "cpu" => 2, "memory" => 4096 }, build.send(:size_for, Env::Spec.new(name: "x", dockerfile: "", cpus: 2, memory: 4)))
+    assert_match(/4 GB\)/, assert_raises(Env::Refused) { build.send(:size_for, Env::Spec.new(name: "x", dockerfile: "", cpus: 4)) }.message, "over the account's memory limit, though listed")
+  end
+
+  test "with: refused in plain words unless the image says it runs them itself; then they are reached by name and the image's own start is kept" do
+    beside = Env::Spec.new(name: "rails", repository: "acme/lab", dockerfile: "FROM ruby:4\n", path: "x", with: [ "postgres:16" ])
+    error = assert_raises(Env::Refused) { @provider.make(beside) }
+    assert_match(/has `with: \[ postgres:16 \]`, and a MicroVM runs one image with nothing beside it.*LABEL io\.gembani\.with="postgres:16".*docker or digitalocean provider/, error.message)
+    assert_empty @api.calls("POST", %r{\A/v2/microvms\z})
+    inside = beside.dup
+    inside.dockerfile = "FROM ruby:4\nRUN apt-get install -y postgresql\nLABEL io.gembani.with=\"postgres:16\"\n"
+    box = @provider.make(inside)
+    body = JSON.parse(@api.calls("POST", %r{\A/v2/microvms\z}).first[:body])
+    assert_not body.key?("entrypoint"), "the image starts what it runs"
+    box.start_check("k1", with: inside.with)
+    assert_includes File.read(File.join(@api.directory(box.id), "etc", "hosts")), "127.0.0.1 postgres\n"
+    box.destroy
+    plain = @provider.make(SPEC)
+    assert_equal [ [ "tail" ], [ "-f", "/dev/null" ] ], JSON.parse(@api.calls("POST", %r{\A/v2/microvms\z}).last[:body]).values_at("entrypoint", "command")
+    plain.destroy
+  end
+
+  test "a miss makes the box from the image by digest, takes a checkpoint and waits for it; a hit starts from it; a box ends by deleting its MicroVM, not the checkpoint" do
+    box = @provider.make(SPEC)
+    created = JSON.parse(@api.calls("POST", %r{\A/v2/microvms\z}).first[:body])
+    assert_equal [ "mkc1", { "cpu" => 1, "memory" => 2048 }, false, %w[gembani gembani-owner-o1] ], created.values_at("region", "size", "ingress", "tags")
+    docker = File.readlines(File.join(@docker_root, "docker.log")).map(&:strip)
+    assert_match(%r{\Adocker build --platform linux/amd64 --tag registry\.digitalocean\.com/acme/acme-lab-probe-\h{8}:sha-\h{16} }, docker.grep(/\Adocker build/).first)
+    assert_equal 1, @api.checkpoints.size
+    checkpoint = @api.checkpoints.keys.first
+    assert_equal "CHECKPOINT_AVAILABLE", @api.checkpoints[checkpoint]["status"]
+    assert_operator @api.calls("GET", %r{/v2/microvms/checkpoints/}).size, :>=, 2, "waited for it to be available"
+    assert_match(/a miss\): made from registry\.digitalocean\.com.*@sha256:\h{64} in [\d.]+ s; checkpoint #{checkpoint} taken in [\d.]+ s/, box.notes.join)
+    assert_equal checkpoint, JSON.parse(File.read(File.join(@state, "checkpoints.json"))).values.first["id"]
+    box.destroy
+    assert_empty @api.live, "the MicroVM is deleted"
+    assert_equal [ checkpoint ], @api.checkpoints.keys, "the checkpoint is kept"
+
+    again = build.make(SPEC)
+    hit = JSON.parse(@api.calls("POST", %r{\A/v2/microvms\z}).last[:body])
+    assert_equal({ "checkpoint_id" => checkpoint }, hit["source"])
+    assert_not hit.key?("region") || hit.key?("size"), "inherited from the checkpoint"
+    assert_equal({ "idle_timeout" => "3600s" }, hit["auto_pause"], "not inherited: given again")
+    assert_match(/started from checkpoint #{checkpoint} \(a hit\) in [\d.]+ s/, again.notes.join)
+    assert_equal 1, File.readlines(File.join(@docker_root, "docker.log")).grep(/\Adocker build/).size, "an image the registry has is not built again"
+    assert_equal 1, @api.checkpoints.size
+    assert File.file?(File.join(@api.directory(again.id), "booted")), "the box is the checkpoint's"
+    again.destroy
+  end
+
+  test "a checkpoint that is gone is forgotten and the next box is a miss again; one that fails leaves the box usable, said, and nothing kept" do
+    @provider.make(SPEC).destroy
+    @api.checkpoints.clear
+    box = build.make(SPEC)
+    assert_match(/a miss/, box.notes.join)
+    box.destroy
+    FileUtils.rm_f(File.join(@state, "checkpoints.json"))
+    @api.fail_checkpoints = true
+    box = build.make(SPEC.dup.tap { |each| each.dockerfile = "FROM debian:13-slim\n" })
+    assert_match(/a miss/, box.notes.join)
+    assert_no_match(/checkpoint .* taken/, box.notes.join)
+    assert @said.grep(/microvm: checkpoint \S+ of probe not taken: the fake was told to fail/).any?
+    assert_empty @provider.send(:checkpoints), "nothing kept"
+    box.start_check("k1", with: [])
+    assert_equal 0, box.run("true", env: {}, chdir: ".", log: File.join(@sandbox, "log"))
+    box.destroy
+  end
+
+  test "pruning keeps the newest checkpoints of each environment and deletes the older ones" do
+    provider = build(keep: 1)
+    first = provider.make(SPEC)
+    first.destroy
+    kept = @api.checkpoints.keys
+    other = Env::Spec.new(name: "other", repository: "acme/lab", dockerfile: "FROM alpine\n", path: "x", with: [])
+    provider.make(other).destroy
+    changed = SPEC.dup.tap { |each| each.dockerfile = "FROM debian:13-slim\n" }
+    provider.make(changed).destroy
+    assert_equal 2, @api.checkpoints.size, "one per environment"
+    assert_not_includes @api.checkpoints.keys, kept.first, "the older checkpoint of probe is deleted"
+    assert_equal 1, @api.calls("DELETE", %r{/v2/microvms/checkpoints/}).size
+  end
+
+  test "exec is cut at the limit; a check's command is started detached and polled to its end, its output streamed to the log as it comes" do
+    @api.cut = 1
+    box = @provider.make(SPEC)
+    box.start_check("k1", with: [])
+    assert_raises(Env::Failed) { @provider.exec(box.id, [ "sleep", "3" ]) }
+    assert_equal 1, @api.cuts
+    log = File.join(@sandbox, "log")
+    runner = Thread.new { box.run("echo first; sleep 2.5; printf 'last\\n'; echo err >&2; exit 4", env: { "X" => "1; echo no" }, chdir: ".", log: log) }
+    assert wait_for(5) { File.exist?(log) && File.read(log).include?("first") }
+    assert runner.alive?, "the first line is in the log before the command ends"
+    assert_equal 4, runner.value
+    assert_equal "first\nlast\nerr\n", File.read(log)
+    assert_equal 1, @api.cuts, "no exec of the provider's was cut"
+    polls = @api.calls("POST", %r{/exec\z}).count { |call| call[:body].include?("tail -c") }
+    assert_operator polls, :>=, 3
+    assert_operator polls, :<, 200, "the polls slow down while nothing comes"
+    assert_equal 0, box.run("test \"$X\" = '1; echo no'", env: { "X" => "1; echo no" }, chdir: ".", log: log), "an environment value is one value"
+    assert_predicate box, :reusable?
+    box.end_check
+    box.destroy
+  end
+
+  test "a long output comes back whole, in pieces no larger than an exec answers" do
+    box = @provider.make(SPEC)
+    box.start_check("k1", with: [])
+    log = File.join(@sandbox, "log")
+    assert_equal 0, box.run("head -c 2500000 /dev/zero | tr '\\0' x", env: {}, chdir: ".", log: log)
+    assert_equal 2_500_000, File.size(log)
+    box.destroy
+  end
+
+  test "interrupt kills the command's process group at once and the box is not reused; what a check leaves running is killed at its end" do
+    box = @provider.make(SPEC)
+    box.start_check("k1", with: [])
+    log = File.join(@sandbox, "log")
+    began = Time.now
+    runner = Thread.new { box.run("sleep 30 & sleep 30", env: {}, chdir: ".", log: log) }
+    pid_file = File.join(@vms, "root", "k1", ".run", "pid")
+    assert wait_for(5) { File.file?(pid_file) && !File.read(pid_file).strip.empty? }
+    pgid = File.read(pid_file).to_i
+    sleep 0.3
+    box.interrupt
+    assert_equal 137, runner.value
+    assert_operator Time.now - began, :<, 10
+    assert wait_for(5) { !alive?(pgid) }, "the whole group is gone"
+    refute_predicate box, :reusable?
+    box.destroy
+
+    other = @provider.make(SPEC)
+    other.start_check("k2", with: [])
+    assert_equal 0, other.run("sleep 30 & true", env: {}, chdir: ".", log: log)
+    group = File.read(File.join(@vms, "root", "k2", ".run", "pid")).to_i
+    other.end_check
+    assert wait_for(5) { !alive?(group) }
+    refute_predicate other, :reusable?, "it had something left running"
+    other.destroy
+  end
+
+  test "files go in and out through the files API, in parts over the limit of one file" do
+    @api.file_bytes = 4000
+    provider = build(file_bytes: 4000)
+    box = provider.make(SPEC)
+    dir = box.start_check("k1", with: [])
+    local = File.join(@sandbox, "local")
+    FileUtils.mkdir_p(File.join(local, "sub"))
+    File.write(File.join(local, "sub", "a.txt"), "hello\n")
+    File.binwrite(File.join(local, "big.bin"), Random.new(1).bytes(9000))
+    script = File.join(@sandbox, "command.sh")
+    File.write(script, "echo hi\n")
+    File.chmod(0o755, script)
+    box.put(local, "code")
+    box.put(script, "command.sh")
+    box.put(File.join(@sandbox, "empty").tap { |path| FileUtils.mkdir_p(path) }, "out")
+    assert_equal "hello\n", File.read(File.join(dir, "code", "sub", "a.txt"))
+    assert_equal File.binread(File.join(local, "big.bin")), File.binread(File.join(dir, "code", "big.bin"))
+    assert_equal 0o755, File.stat(File.join(dir, "command.sh")).mode & 0o777
+    assert_operator @api.calls("PUT", /files\?path=.*\.part\./).size, :>=, 3, "the tar went in parts"
+    assert_equal 0, box.run("head -c 10000 /dev/urandom > \"$FACTORY_OUT/r.bin\"; echo made > \"$FACTORY_OUT/a.txt\"", env: { "FACTORY_OUT" => "#{dir}/out" }, chdir: "code", log: File.join(@sandbox, "log"))
+    fetched = File.join(@sandbox, "fetched")
+    FileUtils.mkdir_p(fetched)
+    box.fetch("out", fetched)
+    assert_equal "made\n", File.read(File.join(fetched, "a.txt"))
+    assert_equal File.binread(File.join(dir, "out", "r.bin")), File.binread(File.join(fetched, "r.bin"))
+    assert_operator @api.calls("GET", /files\?path=.*\.part\./).size, :>=, 3, "and came out in parts"
+    assert_empty @api.calls("PUT", /files/).select { |call| call[:body].bytesize > 4000 }
+    box.end_check
+    assert_not Dir.exist?(dir)
+    box.destroy
+  end
+
+  test "the idle timeout is above the check's own limit within the account's most, and the polling of a running check is activity" do
+    @provider.make(SPEC).destroy
+    assert_equal({ "idle_timeout" => "3600s" }, JSON.parse(@api.calls("POST", %r{\A/v2/microvms\z}).last[:body])["auto_pause"], "3600 + 300 is over the most: the most")
+    build(check_timeout: 600).make(SPEC).destroy
+    assert_equal({ "idle_timeout" => "900s" }, JSON.parse(@api.calls("POST", %r{\A/v2/microvms\z}).last[:body])["auto_pause"])
+  end
+
+  test "the sweep deletes this owner's MicroVMs it does not hold, never another's or an untagged one" do
+    mine = @api.leave(tags: %w[gembani gembani-owner-o1])
+    other = @api.leave(tags: %w[gembani gembani-owner-another])
+    untagged = @api.leave(tags: [ "web" ])
+    held = @provider.make(SPEC)
+    assert_equal 1, @provider.sweep
+    assert_equal [ other, untagged, held.id ].sort, @api.live.sort
+    assert_not_includes @api.live, mine
+    held.destroy
+  end
+
+  test "a build that fails, or no Docker to build with, fails or refuses in plain words and makes no MicroVM" do
+    ENV["FAKE_DOCKER_FAIL"] = "info"
+    assert_match(/not in the registry acme yet, and Docker does not answer on this machine to build it/, assert_raises(Env::Refused) { @provider.make(SPEC) }.message)
+    ENV["FAKE_DOCKER_FAIL"] = "push"
+    assert_match(/docker could not push the image of probe to the registry acme/, assert_raises(Env::Failed) { build.make(SPEC) }.message)
+    assert_empty @api.calls("POST", %r{\A/v2/microvms\z})
+  end
+
+  test "the token is in the Authorization header and nowhere else: no request body sent to the box, no argv, no file, no log, no environment of the check" do
+    publish("environments" => { "probe" => { "image" => DOCKERFILE, "cpus" => 1, "memory" => 2 } },
+            "commands" => { "tests" => { "run" => "env; echo ok > \"$FACTORY_OUT/a.txt\"", "environment" => "probe" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    ended = settle(machine, "check-1")
+    assert_equal "passed", ended["state"], ended["log"]
+    service.shutdown
+    refute_empty @api.calls
+    @api.calls.each { |call| assert_equal "Bearer #{TOKEN}", call[:authorization] }
+    assert_none_contain TOKEN, @api.calls.map { |call| call[:path] }, "paths"
+    assert_none_contain TOKEN, @api.calls.map { |call| call[:body] }, "request bodies (exec, files, create)"
+    assert_none_contain TOKEN, [ File.read(File.join(@docker_root, "docker.log")) ], "docker's argv"
+    assert_none_contain TOKEN, [ ended["log"], JSON.generate(@server.events), @said.join("\n") ], "the check's log (its environment printed), events and the machine's log"
+    files = (Dir[File.join(@state, "**", "*")] + Dir[File.join(@vms, "**", "*")]).select { |path| File.file?(path) }
+    assert_none_contain TOKEN, files.map { |path| File.binread(path) }, "files of the box and the state"
+    configs = File.readlines(File.join(@docker_root, "configs")).map(&:strip)
+    assert configs.none? { |dir| File.exist?(dir) }, "the docker login is gone after the push"
+  end
+
+  test "checks run in MicroVMs through everything above the provider: microvm with the MicroVM's id, ready_seconds; the next box starts from the checkpoint" do
+    publish("environments" => { "probe" => { "image" => DOCKERFILE, "cpus" => 2, "memory" => 4 } },
+            "commands" => { "tests" => { "run" => "echo here; echo made > \"$FACTORY_OUT/a.txt\"; exit 3", "environment" => "probe" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    ended = settle(machine, "check-1")
+    assert_equal "failed", ended["state"]
+    assert_match(/\Amicrovm: no checkpoint of this image yet \(a miss\).*\nhere\nexit status: 3\n\z/, ended["log"])
+    first = ended["environment"]
+    assert_equal [ "probe", "microvm" ], first.values_at("name", "provider")
+    assert_kind_of Numeric, first["ready_seconds"]
+    assert_equal "made\n", @server.uploads.find { |upload| upload["path"] == "a.txt" }["bytes"]
+    @server.add_command("c2", "run_check", check_arguments(@start, key: "check-2"))
+    second = settle(machine, "check-2")
+    assert_match(/\Amicrovm: started from checkpoint \S+ \(a hit\)/, second["log"])
+    assert_not_equal first["box"], second["environment"]["box"]
+    assert_equal 1, @api.checkpoints.size
+    assert_equal 2, @api.calls("POST", %r{\A/v2/microvms\z}).size
+    service.shutdown
+    assert_empty @api.live
+  end
+
+  test "the settings name the provider; the token comes from machine.env only" do
+    file = File.join(@sandbox, "machine.env")
+    File.write(file, "GEMBANI_ENVIRONMENTS=microvm\nGEMBANI_DIGITALOCEAN_TOKEN=#{TOKEN}\nGEMBANI_DIGITALOCEAN_REGISTRY=acme\nGEMBANI_MICROVM_CHECKPOINTS_KEEP=4\n")
+    ENV["GEMBANI_ENV"] = file
+    ENV["GEMBANI_DIGITALOCEAN_TOKEN"] = "from-the-environment"
+    service = Env.from_settings(Gembani::Settings.new, owner: "o9", state: @state)
+    assert_equal "microvm", service.name
+    provider = service.provider
+    assert_kind_of Env::MicroVM, provider
+    assert_equal [ TOKEN, "acme", "mkc1", 4 ], %i[@token @registry @region @keep].map { |name| provider.instance_variable_get(name) }
+    File.write(file, "GEMBANI_ENVIRONMENTS=microvm\nGEMBANI_DIGITALOCEAN_TOKEN=x\nGEMBANI_DIGITALOCEAN_REGISTRY=Not_A_Name\n")
+    said = []
+    assert_match(/set GEMBANI_DIGITALOCEAN_REGISTRY/, Env.from_settings(Gembani::Settings.new, owner: "o9", state: @state, say: ->(line) { said << line }).unavailable)
+    assert_match(/not a registry name.*the microvm provider has no registry/, said.join)
+  ensure
+    ENV.delete("GEMBANI_ENV")
+    ENV.delete("GEMBANI_DIGITALOCEAN_TOKEN")
+  end
+
+  private
+
+  def alive?(pgid)
+    Process.kill(0, -pgid)
+    true
+  rescue Errno::ESRCH
+    false
+  rescue Errno::EPERM
+    true
+  end
+
+  def assert_none_contain(secret, texts, where)
+    texts.each { |text| assert_not_includes text.to_s.b, secret.b, "the token is in #{where}" }
+  end
+
+  def build(token: TOKEN, registry: "acme", keep: 2, region: "mkc1", **more)
+    Env::MicroVM.new(owner: "o1", token: token, state: @state, registry: registry, api: Env::DigitalOceanAPI.new(token: token, base: @api.url, timeout: 30),
+                     keep: keep, region: region, docker: FAKE_DOCKER, poll: 0.02, poll_most: 0.1, root: File.join(@vms, "root"),
+                     say: ->(line) { @said << line }, **more)
+  end
+end
