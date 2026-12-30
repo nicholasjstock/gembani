@@ -6489,13 +6489,25 @@ module Gembani
         # DigitalOcean answers 429 when an account asks too often (several boxes' polls and uploads at once): the call waits and
         # is asked again, Retry-After seconds (else 1, 2, 4... up to 16), for at most RATE_WAIT seconds in all.
         RATE_WAIT = 120
+        # The account's calls for the hour (5,000) are all used once a 429 says `ratelimit-remaining: 0`: nothing is asked again
+        # until `ratelimit-reset`, by any client of this machine with the same token, and every call until then fails at once
+        # saying so (waiting it out would hold the machine for up to an hour, call after call).
+        @used_up = {}
+        @used_up_lock = Mutex.new
 
-        def initialize(token:, base: BASE, timeout: 30, rate_wait: RATE_WAIT, sleeper: ->(seconds) { sleep seconds })
+        class << self
+          def used_up_until(token) = @used_up_lock.synchronize { @used_up[Digest::SHA256.hexdigest(token.to_s)] }
+
+          def used_up!(token, time) = @used_up_lock.synchronize { @used_up[Digest::SHA256.hexdigest(token.to_s)] = time }
+        end
+
+        def initialize(token:, base: BASE, timeout: 30, rate_wait: RATE_WAIT, sleeper: ->(seconds) { sleep seconds }, clock: -> { Time.now })
           @token = token
           @base = base
           @timeout = timeout
           @rate_wait = rate_wait
           @sleeper = sleeper
+          @clock = clock
         end
 
         # [ status, parsed body ]. Raises Failed when DigitalOcean cannot be reached at all.
@@ -6539,7 +6551,17 @@ module Gembani
           waited = 0
           wait = 1
           loop do
+            used_up = self.class.used_up_until(@token)
+            raise Failed, used_up_words(used_up) if used_up && used_up > @clock.call
+
             response = perform_once(method, path, data, type)
+            if response.code.to_i == 429 && response["ratelimit-remaining"].to_s == "0" && response["ratelimit-reset"].to_s.match?(/\A\d+\z/)
+              until_at = Time.at(response["ratelimit-reset"].to_i)
+              if until_at > @clock.call
+                self.class.used_up!(@token, until_at)
+                raise Failed, used_up_words(until_at)
+              end
+            end
             return response unless response.code.to_i == 429 && waited < @rate_wait
 
             after = response["Retry-After"].to_s
@@ -6549,6 +6571,11 @@ module Gembani
             waited += pause
             wait = [ wait * 2, 16 ].min
           end
+        end
+
+        def used_up_words(until_at)
+          "DigitalOcean's API calls for this account's hour are used up (ratelimit-remaining 0): none is made until " \
+            "#{until_at.utc.strftime('%H:%M:%S')} UTC, when it resets"
         end
 
         def perform_once(method, path, data, type)
@@ -7298,6 +7325,10 @@ module Gembani
           @lock.synchronize { @counted }
         end
         READY = 300
+        # How often a box's command is asked for new output while it prints (it prints all the time: a test suite's dots), in
+        # seconds. Every ask is a call to DigitalOcean's API, and an account has 5,000 an hour for all its MicroVMs: at this rate a
+        # box asks about 30 times a minute, so 10 boxes at once stay under it. With no new output it waits longer, up to poll_most.
+        OUTPUT_POLL = 2
         CHECKPOINT_READY = 900
         KEEP = 2
         # One PUT of the files API is sent in at most this many bytes: DigitalOcean's gateway answers 503 (its maintenance page)
@@ -7314,7 +7345,7 @@ module Gembani
 
         def initialize(owner:, token:, state:, registry:, api: nil, region: REGION, keep: KEEP, registry_keep: RegistryCache::KEEP,
                        check_timeout: nil, docker: "docker", clock: -> { Time.now }, check_every: 60, poll: 0.25, poll_most: 3,
-                       ready: READY, checkpoint_ready: CHECKPOINT_READY, file_bytes: FILE_BYTES, root: ROOT, vcpus: VCPUS, say: ->(_) {})
+                       output_poll: OUTPUT_POLL, ready: READY, checkpoint_ready: CHECKPOINT_READY, file_bytes: FILE_BYTES, root: ROOT, vcpus: VCPUS, say: ->(_) {})
           @owner = owner
           @token = token.to_s
           @state = state
@@ -7330,6 +7361,7 @@ module Gembani
           @check_every = check_every
           @poll = poll
           @poll_most = poll_most
+          @output_poll = output_poll
           @ready = ready
           @checkpoint_ready = checkpoint_ready
           @file_bytes = file_bytes
@@ -7506,6 +7538,10 @@ module Gembani
 
         def poll
           @poll
+        end
+
+        def output_poll
+          @output_poll
         end
 
         def poll_most
@@ -7994,7 +8030,7 @@ module Gembani
               return code.to_i if code.to_s.match?(/\A\d+\z/)
 
               sleep wait
-              wait = chunk.empty? ? [ wait * 2, @provider.poll_most ].min : @provider.poll
+              wait = chunk.empty? ? [ [ wait * 2, @provider.output_poll ].max, @provider.poll_most ].min : @provider.output_poll
             end
           end
         end
@@ -8596,9 +8632,22 @@ module Gembani
         File.exist?(file(key, "pid")) || File.exist?(file(key, "status")) || File.exist?(file(key, "environment"))
       end
 
-      # Lets go of boxes kept idle too long.
+      # Lets go of boxes kept idle too long, and has the providers sweep what they left: in a thread of its own, one at a
+      # time, since a provider's calls may wait (DigitalOcean answering 429 is waited out for minutes) and the turn that asks
+      # must go on calling the server meanwhile.
       def tidy
-        @environments&.tidy
+        return unless @environments
+        return if @tidying&.alive?
+
+        @tidying = Thread.new do
+          Thread.current.report_on_exception = false
+          @environments.tidy
+        end
+      end
+
+      # Waits for a tidy that is under way (tests, and a machine that stops).
+      def tidied(seconds = nil)
+        @tidying&.join(seconds)
       end
 
       # Where a check that ran in a box ran: { "name", "provider", "box", "ready_seconds" } (the last two once it had one), or nil.

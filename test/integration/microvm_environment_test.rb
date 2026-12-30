@@ -197,6 +197,21 @@ class MicroVMEnvironmentTest < MachineEnvironmentsTest
     box.destroy
   end
 
+  test "a command that prints all the time is asked for its output every output_poll seconds, not as fast as it prints: each ask is an API call of the account's hour" do
+    provider = build(output_poll: 0.4)
+    box = provider.make(SPEC)
+    box.start_check("k1", with: [])
+    log = File.join(@sandbox, "log")
+    began = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    assert_equal 0, box.run("i=0; while [ $i -lt 40 ]; do echo .; sleep 0.05; i=$((i+1)); done", env: {}, chdir: ".", log: log)
+    took = Process.clock_gettime(Process::CLOCK_MONOTONIC) - began
+    assert_equal 40, File.read(log).count(".")
+    polls = @api.calls("POST", %r{/exec\z}).count { |call| call[:body].include?("tail -c") }
+    assert_operator polls, :<=, (took / 0.4).ceil + 2, "about one ask per output_poll while it prints (#{polls} in #{took.round(1)} s)"
+    box.end_check
+    box.destroy
+  end
+
   test "a long output comes back whole, in pieces no larger than an exec answers" do
     box = @provider.make(SPEC)
     box.start_check("k1", with: [])
@@ -458,6 +473,25 @@ class MicroVMEnvironmentTest < MachineEnvironmentsTest
     @api.rate_limited = 0
   end
 
+  test "the account's calls for the hour used up (429 with ratelimit-remaining 0): every call fails at once until the reset, saying so, and none is made" do
+    reset = Time.now.to_i + 600
+    @api.used_up_until = reset
+    slept = []
+    api = Env::DigitalOceanAPI.new(token: TOKEN, base: @api.url, timeout: 30, sleeper: ->(seconds) { slept << seconds })
+    error = assert_raises(Env::Failed) { api.request(:get, "/v2/microvms/options") }
+    assert_match(/calls for this account's hour are used up .*none is made until #{Time.at(reset).utc.strftime('%H:%M:%S')} UTC/, error.message)
+    assert_empty slept, "nothing waits for it"
+    asked = @api.calls.size
+    other = Env::DigitalOceanAPI.new(token: TOKEN, base: @api.url, timeout: 30, sleeper: ->(seconds) { slept << seconds })
+    assert_raises(Env::Failed) { other.request(:get, "/v2/microvms") }
+    assert_equal asked, @api.calls.size, "another client with the same token asks nothing until the reset"
+    @api.used_up_until = nil
+    later = Env::DigitalOceanAPI.new(token: TOKEN, base: @api.url, timeout: 30, clock: -> { Time.at(reset + 1) })
+    assert_equal 200, later.request(:get, "/v2/microvms/options").first, "past the reset it asks again"
+  ensure
+    Env::DigitalOceanAPI.used_up!(TOKEN, nil)
+  end
+
   test "shards: more than the account holds at once is refused in plain words" do
     publish("environments" => { "probe" => { "image" => DOCKERFILE, "shards" => 21 } }, "commands" => { "tests" => { "run" => "true", "environment" => "probe" } })
     machine = agent
@@ -523,7 +557,7 @@ class MicroVMEnvironmentTest < MachineEnvironmentsTest
 
   def build(token: TOKEN, registry: "acme", keep: 2, region: "mkc1", **more)
     Env::MicroVM.new(owner: "o1", token: token, state: @state, registry: registry, api: Env::DigitalOceanAPI.new(token: token, base: @api.url, timeout: 30),
-                     keep: keep, region: region, docker: FAKE_DOCKER, poll: 0.02, poll_most: 0.1, root: File.join(@vms, "root"),
+                     keep: keep, region: region, docker: FAKE_DOCKER, poll: 0.02, poll_most: 0.1, output_poll: 0.05, root: File.join(@vms, "root"),
                      say: ->(line) { @said << line }, **more)
   end
 end

@@ -548,6 +548,10 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
   - *Running vCPUs.* An account runs at most so many vCPUs at once (10 on a new one; DigitalOcean says it only when it refuses a create), set by
     `GEMBANI_MICROVM_VCPUS` (10): a check's shards run in waves that fit (8 shards of 2 vCPUs are 5, then 3), and a create refused for that limit (another check's boxes, another
     machine's) waits and is asked again. An answer of 429 (too many requests) is waited out (its `Retry-After`, else 1, 2, 4... seconds) and asked again, for two minutes at most.
+  - *The hour's calls.* An account makes at most 5,000 API calls an hour. A box's running command is asked for new output every 2 s while it prints
+    (`OUTPUT_POLL`; up to 3 s while it does not), so ten boxes at once stay under it. Once DigitalOcean says the hour's calls are used up (a 429 with
+    `ratelimit-remaining: 0`), no call is made until its `ratelimit-reset`: each fails at once, saying until when. The sweep of what a provider left
+    runs beside the machine's turn, so a provider that waits never stops the machine calling the server.
   - *The queue.* The machine counts the vCPUs of its own MicroVMs: a box that would pass the most waits its turn, with no deadline (stopping the check stops the wait), until a box of
     this machine ends; a box kept idle for another environment is let go to make room. So a second check that finds the account full waits for the first instead of failing.
   - *Droplets beside them.* `GEMBANI_MICROVM_OVERFLOW=digitalocean` makes a box a droplet (the `digitalocean` provider, with its `GEMBANI_DIGITALOCEAN_*` settings) when it finds
