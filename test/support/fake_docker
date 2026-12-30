@@ -1,0 +1,26 @@
+#!/bin/sh
+# A stand-in for docker on this machine (the microvm provider's image build and push): it says what it was asked in
+# $FAKE_DOCKER_ROOT/docker.log (its arguments, and whether DOCKER_CONFIG held a registry login, never the login itself),
+# and a push is written to $FAKE_DOCKER_ROOT/pushed ("<reference> <digest>") for the fake registry to answer with.
+# FAKE_DOCKER_FAIL=info|build|push makes that call fail. Nothing reaches the network.
+root=${FAKE_DOCKER_ROOT:?}
+mkdir -p "$root"
+echo "docker $*" >> "$root/docker.log"
+case ",$FAKE_DOCKER_FAIL," in *",$1,"*) echo "fake docker: $1 failed" >&2; exit 1 ;; esac
+case "$1" in
+  info) echo "27.0.0" ;;
+  build)
+    cat > /dev/null
+    echo "built $*" ;;
+  push)
+    if [ -n "$DOCKER_CONFIG" ] && grep -q '"auth"' "$DOCKER_CONFIG/config.json" 2>/dev/null; then
+      echo "push logged-in config=$DOCKER_CONFIG" >> "$root/docker.log"
+      echo "$DOCKER_CONFIG" >> "$root/configs"
+    else
+      echo "unauthorized: no login" >&2; exit 1
+    fi
+    digest="sha256:$(printf '%s' "$2" | sha256sum | cut -c1-64)"
+    echo "$2 $digest" >> "$root/pushed"
+    echo "${2##*:}: digest: $digest size: 1234" ;;
+esac
+exit 0

@@ -508,6 +508,30 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
   `GEMBANI_DIGITALOCEAN_REGISTRY_KEEP` (3) tags of that environment are kept and older ones deleted through the API, and DigitalOcean's garbage collection is started at most once a day.
 
 
+  **`GEMBANI_ENVIRONMENTS=microvm`** runs each box in a DigitalOcean MicroVM (a Firecracker VM that runs one OCI image, pauses when idle and starts from a checkpoint),
+  with the same token (`GEMBANI_DIGITALOCEAN_TOKEN`, from `machine.env` only) and `GEMBANI_DIGITALOCEAN_REGISTRY` required; optionally `GEMBANI_MICROVM_REGION` (`mkc1`, the only
+  region MicroVMs are in) and `GEMBANI_MICROVM_CHECKPOINTS_KEEP` (2). There is no ssh and no address: every command is an exec of the API and every file goes through its files API.
+  - *Image.* The environment's Dockerfile is built by Docker on this machine (`docker build --platform linux/amd64`) and pushed to your registry under the same repository and tag as the
+    registry cache above (its login in a docker config of its own, removed after the push; never an argument); a MicroVM is made from it by digest (`...@sha256:...`). An image already in
+    the registry is only looked up. A MicroVM pulls an image of the team's own registry without a credential, so the account's `registry_credentials` feature is not needed, and nothing
+    is pushed anywhere else. Without Docker on this machine an image not yet in the registry is refused in plain words (building it on a droplet, as the digitalocean provider does, is not done).
+  - *One image.* A MicroVM runs one image with nothing beside it: an environment with `with:` is refused, unless its image runs those itself and says so in its Dockerfile
+    (`LABEL io.gembani.with="postgres:16"`); then each is reached by its name (`postgres`, in the box's `/etc/hosts`) and the image's own entrypoint is kept. Otherwise the box runs `tail -f /dev/null`.
+  - *Checkpoints* are the provider's keep of a box's ready state: the box as it stands after it boots, keyed by the image's digest and the size (`prepare_key` is the one place a
+    prepare step's key is added). On a miss the MicroVM is made from the image, checkpointed, and used once DigitalOcean says the checkpoint is available; on a hit it is made from the
+    checkpoint (`source.checkpoint_id`). The check's log says which, with seconds, and its event's `ready_seconds` is the whole wait. The newest two checkpoints of each environment are
+    kept (in `microvm/checkpoints.json` beside the state file) and older ones deleted. A box ends by deleting its MicroVM, never the checkpoint; a checkpoint that cannot be taken is one line and the box is used all the same.
+  - *Long commands.* An exec is cut at 40 seconds, so the check's command is started detached (`setsid nohup`, the image needs both) with its output, exit code and a done marker in files of
+    the check's directory, and polled with short execs (from a quarter of a second to 3 s apart), each new piece of output appended to the check's log as it comes. `interrupt` kills
+    its process group; what a check leaves running is killed at its end, and that box is not reused. An exec is activity, so the polling keeps the MicroVM from pausing under a check; the idle
+    timeout is the check's limit and five minutes, within the account's most (3600 s here). The check's environment variables are in a file of the check's own directory.
+  - *Files.* The scratch clones go in as a tar unpacked by an exec, `$FACTORY_OUT` comes back as a tar, both in parts of at most 64 MiB.
+  - *Size.* The smallest size `GET /v2/microvms/options` says is available with the environment's `cpus` and `memory` (and within the account's most memory a MicroVM); when none has, the check says what the
+    account offers and that DigitalOcean raises it when asked. A new account offers 1 vCPU/2 GB and 2 vCPU/4 GB.
+  - *Limits.* The token is in the Authorization header and nowhere else: not in an exec, a file of the box, the box's environment or a log. MicroVMs carry the tags `gembani` and
+    `gembani-owner-<owner>` and are swept like droplets. They have no public address (`ingress: false`) and reach out through DigitalOcean's NAT. Not measured against DigitalOcean yet: how
+    long a box takes from a hit and from a miss (the check's `ready_seconds` and log say it).
+
   **Cost.** A droplet is billed by the second from its creation until it is deleted (a powered-off one too). What keeps that bounded: a box is deleted `GEMBANI_ENVIRONMENTS_IDLE`
   seconds after its last check; no droplet is given another check near the age limit and none lives past `GEMBANI_DIGITALOCEAN_MAX_AGE`; and a sweep deletes every droplet tagged with
   this machine's owner that the agent does not hold (or that is past the age limit). The sweep runs when `gembani work` starts and stops, and every five minutes while it runs, so a
@@ -516,7 +540,7 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
 
   The boundary is `MachineRole::Environments::Provider` and `Box`: make a box for an environment (the image built or reused, keyed by the Dockerfile's SHA-256; started, answering),
   `start_check` (its `with` images beside it, one network of the check's own), `put` the scratch clones and `$FACTORY_IN` in, `run` the command (`$FACTORY_OUT`, the exit code and the
-  timeout as on the machine), `fetch` `$FACTORY_OUT` back, `end_check`, `destroy`. Everything above it is the same for every provider; the `digitalocean` provider is one more class (a droplet per box). The
+  timeout as on the machine), `fetch` `$FACTORY_OUT` back, `end_check`, `destroy`. Everything above it is the same for every provider; the `digitalocean` provider is one more class (a droplet per box), and `microvm` another (a MicroVM per box). The
   `docker` provider runs a container per box (cpus and memory as limits), publishes nothing, shares no host PID namespace, docker socket or directory, and builds an image from the
   Dockerfile alone (no build context). Its containers and networks are named `gembani-box-`, `gembani-with-`, `gembani-net-`, `gembani-idle-` and labelled
   `io.gembani.machine=<owner>`; they are removed when let go, when `gembani work` stops and when it starts and finds some of its own, and nothing else (no other container, network or
@@ -782,7 +806,7 @@ this way.
 
 `GEMBANI_URL` and `GEMBANI_TOKEN` override the machine's file; `GEMBANI_ENV`, `GEMBANI_SOURCE`,
 `GEMBANI_PREVIEWS` and `GEMBANI_CHECKOUTS` name other places for the file, the source copies, the previews and the
-checkouts. `GEMBANI_ENVIRONMENTS` (`docker` or `digitalocean`), `GEMBANI_ENVIRONMENTS_IDLE` and `GEMBANI_ENVIRONMENTS_MOST` (2.28) are read from the environment or `machine.env`; `GEMBANI_DIGITALOCEAN_TOKEN` only from `machine.env`, with `_REGION`, `_SIZE`, `_IMAGE`, `_MAX_AGE`, `_REGISTRY` and `_REGISTRY_KEEP`.
+checkouts. `GEMBANI_ENVIRONMENTS` (`docker`, `digitalocean` or `microvm`), `GEMBANI_ENVIRONMENTS_IDLE` and `GEMBANI_ENVIRONMENTS_MOST` (2.28) are read from the environment or `machine.env`; `GEMBANI_DIGITALOCEAN_TOKEN` only from `machine.env`, with `_REGION`, `_SIZE`, `_IMAGE`, `_MAX_AGE`, `_REGISTRY` and `_REGISTRY_KEEP`; `GEMBANI_MICROVM_REGION` and `GEMBANI_MICROVM_CHECKPOINTS_KEEP`.
 
 ## The old name
 
