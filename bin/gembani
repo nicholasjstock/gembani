@@ -38,6 +38,8 @@ require "time"
 require "securerandom"
 require "digest"
 require "tmpdir"
+require "shellwords"
+require "tempfile"
 
 module Gembani
   # What it is called: said here only.
@@ -5696,6 +5698,9 @@ module Gembani
         def sweep
           0
         end
+
+        # Called every turn of the agent: what a provider does now and then of its own (the Service's tidy).
+        def tidy; end
       end
 
       # A box, one check at a time (the Boxes keep it for the next one when it is clean).
@@ -5890,6 +5895,7 @@ module Gembani
 
         def tidy
           @boxes.tidy
+          provider.tidy
         end
 
         def running?(key)
@@ -5958,12 +5964,11 @@ module Gembani
           idle = idle_network
           name = "gembani-box-#{@owner}-#{SecureRandom.hex(4)}"
           arguments = [ "run", "-d", "--init", "--name", name, "--label", "#{LABEL}=#{@owner}", "--label", "io.gembani.kind=box", "--network", idle, "--entrypoint", "tail" ]
-          arguments += [ "--cpus", spec.cpus.to_s ] if spec.cpus
-          arguments += [ "--memory", "#{(spec.memory * 1024).to_i}m", "--memory-swap", "#{(spec.memory * 1024).to_i}m" ] if spec.memory
+          arguments += limits(spec)
           out, ok = call(*arguments, tag, "-f", "/dev/null")
           raise Failed, "docker could not start a box for #{spec.name}: #{MachineRole.cut(out.strip, 400)}" unless ok
 
-          box = DockerBox.new(self, name, idle)
+          box = new_box(name, idle)
           box.signature = spec.signature
           box.wait_ready
           box
@@ -5988,7 +5993,12 @@ module Gembani
         end
 
         def call(*arguments, input: nil, timeout: 120)
-          Environments.capture([ @docker, *arguments ], input: input, timeout: timeout)
+          Environments.capture(command(arguments), input: input, timeout: timeout)
+        end
+
+        # The command line of one docker call (a provider that reaches a docker elsewhere changes only this).
+        def command(arguments)
+          [ @docker, *arguments ]
         end
 
         # Where a box rests between checks: no way out and no neighbours.
@@ -6005,6 +6015,18 @@ module Gembani
         end
 
         private
+
+        # The cpus and memory a box is limited to.
+        def limits(spec)
+          arguments = []
+          arguments += [ "--cpus", spec.cpus.to_s ] if spec.cpus
+          arguments += [ "--memory", "#{(spec.memory * 1024).to_i}m", "--memory-swap", "#{(spec.memory * 1024).to_i}m" ] if spec.memory
+          arguments
+        end
+
+        def new_box(name, idle)
+          DockerBox.new(self, name, idle)
+        end
 
         # The image of the Dockerfile, built when this machine has not built that one (no build context: the
         # Dockerfile alone).
@@ -6069,9 +6091,9 @@ module Gembani
         end
 
         def run(text, env:, chdir:, log:)
-          argv = [ "docker", "exec", "-w", "#{@dir}/#{chdir}" ]
+          argv = [ "exec", "-w", "#{@dir}/#{chdir}" ]
           env.each { |key, value| argv += [ "-e", "#{key}=#{value}" ] unless value.nil? }
-          @pid = Process.spawn(*argv, @name, "sh", "-c", text, in: File::NULL, out: [ log, "a" ], err: [ :child, :out ], pgroup: true)
+          @pid = Process.spawn(*@provider.command([ *argv, @name, "sh", "-c", text ]), in: File::NULL, out: [ log, "a" ], err: [ :child, :out ], pgroup: true)
           _, status = Process.wait2(@pid)
           status.exitstatus || 128 + status.termsig.to_i
         end
@@ -6150,6 +6172,440 @@ module Gembani
 
             sleep 0.3
           end
+        end
+      end
+
+      # DigitalOcean's API (the parts the provider uses). The token goes in one header and nowhere else: it is not in
+      # a path, an argument, an error message or what is raised from here.
+      class DigitalOceanAPI
+        BASE = "https://api.digitalocean.com"
+
+        def initialize(token:, base: BASE, timeout: 30)
+          @token = token
+          @base = base
+          @timeout = timeout
+        end
+
+        # [ status, parsed body ]. Raises Failed when DigitalOcean cannot be reached at all.
+        def request(method, path, body = nil)
+          uri = URI("#{@base}#{path}")
+          http = Net::HTTP.new(uri.host, uri.port)
+          http.use_ssl = uri.scheme == "https"
+          http.open_timeout = 10
+          http.read_timeout = @timeout
+          request = Net::HTTP.const_get(method.to_s.capitalize).new(uri)
+          request["Authorization"] = "Bearer #{@token}"
+          request["Content-Type"] = "application/json"
+          request.body = JSON.generate(body) if body
+          response = http.request(request)
+          parsed = begin
+            response.body.to_s.empty? ? {} : JSON.parse(response.body)
+          rescue JSON::ParserError
+            { "message" => MachineRole.cut(response.body.to_s, 200) }
+          end
+          [ response.code.to_i, parsed.is_a?(Hash) ? parsed : {} ]
+        rescue SystemCallError, IOError, Timeout::Error, SocketError, OpenSSL::SSL::SSLError => error
+          raise Failed, scrub("DigitalOcean does not answer (#{error.class}: #{error.message})")
+        end
+
+        # Every item of a list (key: "droplets", "sizes", ...), page by page.
+        def all(path, key)
+          items = []
+          1.upto(50) do |page|
+            status, body = request(:get, "#{path}#{path.include?('?') ? '&' : '?'}per_page=200&page=#{page}")
+            raise Failed, said(status, body) unless status == 200
+
+            list = body[key].is_a?(Array) ? body[key] : []
+            items.concat(list)
+            break if list.size < 200
+          end
+          items
+        end
+
+        def said(status, body)
+          scrub("DigitalOcean answered #{status}: #{MachineRole.cut(body['message'].to_s, 200)}")
+        end
+
+        def scrub(text)
+          @token.to_s.empty? ? text : text.gsub(@token, "[token]")
+        end
+      end
+
+      # The second provider: a droplet per box, on DigitalOcean. A droplet is made from DigitalOcean's Docker image,
+      # tagged `gembani` and `gembani-owner-<owner>`, with an ssh key this machine made for itself; once it answers over
+      # ssh, what happens in it is Docker's own (RemoteDocker is Docker with every docker call made over ssh), so the
+      # image is built or reused by the Dockerfile's SHA-256, the `with` images run on a network of each check's own and
+      # each check has databases of its own. Files go in and out as tar over ssh. A box ends by deleting its droplet.
+      #
+      # Spend is bounded by three things that do not depend on one another: a box is let go after `idle` seconds without a
+      # check (Boxes); no droplet lives past `max_age` (it is not reused near it, and the sweeper deletes it); and `sweep`
+      # deletes every droplet tagged with this machine's owner that this process does not hold. The sweep runs when the
+      # agent starts (so a crash or a restart leaves nothing for longer than it was down), when it stops, and every
+      # `sweep_every` seconds. If the machine never comes back, nothing deletes the droplets: the one thing that then
+      # bounds them is the droplet itself powering off (`shutdown -P` at max_age, in its user data), and a powered-off
+      # droplet is still billed until it is deleted.
+      class DigitalOcean < Provider
+        TAG = "gembani"
+        READY = 420
+        KEY_FILE = "digitalocean_ed25519"
+
+        attr_reader :owner, :max_age
+
+        def initialize(owner:, token:, state:, api: nil, region: "fra1", size: nil, image: nil, max_age: 7200, idle: 300, ssh: "ssh",
+                       keygen: "ssh-keygen", clock: -> { Time.now }, sweep_every: 300, check_every: 60, poll: 3, ready: READY, say: ->(_) {})
+          @owner = owner
+          @token = token.to_s
+          @state = state
+          @api = api || DigitalOceanAPI.new(token: @token)
+          @region = region
+          @size = size
+          @image = image
+          @max_age = max_age
+          @idle = idle
+          @ssh = ssh
+          @keygen = keygen
+          @clock = clock
+          @sweep_every = sweep_every
+          @check_every = check_every
+          @poll = poll
+          @ready = ready
+          @say = say
+          @held = {}
+          @lock = Mutex.new
+          @key_lock = Mutex.new
+        end
+
+        def name
+          "digitalocean"
+        end
+
+        def owner_tag
+          "#{TAG}-owner-#{@owner}"
+        end
+
+        # Whether the token, the account and the region work now (looked at again at most every `check_every` seconds).
+        def unavailable
+          now = @clock.call
+          return @why if @checked && now - @checked < @check_every
+
+          @checked = now
+          @why = look
+        end
+
+        def make(spec)
+          why = unavailable
+          raise Refused, why if why
+
+          size = size_for(spec)
+          key = key_id
+          image = image_slug
+          name = "gembani-#{@owner}-#{SecureRandom.hex(4)}"
+          id = create(name, size, image, key)
+          began = @clock.call
+          begin
+            ip = wait_active(id)
+            droplet = Droplet.new(id, name, ip, began)
+            remote = RemoteDocker.new(owner: @owner, ssh: ssh_argv(ip), droplet: droplet, digitalocean: self)
+            wait_answering(remote, name)
+            box = remote.make(spec)
+            box
+          rescue StandardError
+            destroy_droplet(id)
+            raise
+          end
+        end
+
+        # Deletes the droplets tagged with this machine's owner that it does not hold, or that are past the age limit;
+        # how many.
+        def sweep
+          @lock.synchronize do
+            @swept = @clock.call
+            found = 0
+            @api.all("/v2/droplets?tag_name=#{owner_tag}", "droplets").each do |each|
+              next unless Array(each["tags"]).include?(owner_tag)
+
+              id = each["id"]
+              next if @held.key?(id) && !past_age?(@held[id])
+
+              status, body = @api.request(:delete, "/v2/droplets/#{id}")
+              if [ 204, 404 ].include?(status)
+                @held.delete(id)
+                found += 1
+              else
+                @say.call("digitalocean: could not delete droplet #{id}: #{@api.said(status, body)}")
+              end
+            end
+            found
+          end
+        rescue Failed => error
+          @say.call("digitalocean: the sweep did not finish: #{error.message}")
+          0
+        end
+
+        def tidy
+          sweep if @swept.nil? || @clock.call - @swept >= @sweep_every
+        end
+
+        # The droplet is deleted (tried a few times); it is no longer held once DigitalOcean says it is gone.
+        def destroy_droplet(id)
+          3.times do |attempt|
+            status, = @api.request(:delete, "/v2/droplets/#{id}")
+            if [ 204, 404 ].include?(status)
+              @lock.synchronize { @held.delete(id) }
+              return true
+            end
+            sleep @poll if attempt < 2
+          rescue Failed
+            sleep @poll if attempt < 2
+          end
+          false
+        end
+
+        # Born at `born`: too old to be given another check (it would not outlive the idle window), or to live at all.
+        def past_age?(born, margin = 0)
+          @clock.call - born >= @max_age - margin
+        end
+
+        def idle
+          @idle
+        end
+
+        Droplet = Struct.new(:id, :name, :ip, :born)
+
+        private
+
+        def look
+          return "no DigitalOcean token: set GEMBANI_DIGITALOCEAN_TOKEN in this machine's machine.env" if @token.empty?
+
+          status, body = @api.request(:get, "/v2/account")
+          return "DigitalOcean refused the token (HTTP #{status}): #{MachineRole.cut(body['message'].to_s, 120)}" if [ 401, 403 ].include?(status)
+          return @api.said(status, body) unless status == 200
+
+          regions = @api.all("/v2/regions", "regions")
+          found = regions.find { |each| each["slug"] == @region }
+          return "DigitalOcean has no region #{@region} (it has #{regions.map { |each| each['slug'] }.sort.join(', ')})" unless found
+          return "DigitalOcean is not making droplets in the region #{@region} now" if found["available"] == false
+
+          nil
+        rescue Failed => error
+          error.message
+        end
+
+        # The smallest CPU-Optimized size with the environment's cpus and memory, from DigitalOcean's own list.
+        def size_for(spec)
+          sizes = @api.all("/v2/sizes", "sizes").select { |each| each["available"] != false && Array(each["regions"]).include?(@region) }
+          if @size
+            found = sizes.find { |each| each["slug"] == @size }
+            raise Refused, "the size #{@size} (GEMBANI_DIGITALOCEAN_SIZE) is not one DigitalOcean offers in #{@region}" unless found
+
+            return found["slug"]
+          end
+          cpus = spec.cpus || 1
+          megabytes = (spec.memory || 0) * 1024
+          optimized = sizes.select { |each| each["slug"].to_s.start_with?("c-") }
+          fit = optimized.select { |each| each["vcpus"].to_i >= cpus && each["memory"].to_i >= megabytes }
+          if fit.empty?
+            largest = optimized.max_by { |each| [ each["vcpus"].to_i, each["memory"].to_i ] }
+            raise Refused, "no CPU-Optimized (c-*) size in #{@region} has #{cpus} vCPUs and #{spec.memory || 0} GB of memory" \
+                           "#{" (the largest is #{largest['slug']}: #{largest['vcpus']} vCPUs, #{largest['memory'].to_i / 1024} GB)" if largest}"
+          end
+          fit.min_by { |each| [ each["price_hourly"].to_f, each["vcpus"].to_i, each["memory"].to_i, each["slug"] ] }["slug"]
+        end
+
+        # DigitalOcean's Docker image on Ubuntu 24.04 (or the newest Docker one it lists).
+        def image_slug
+          return @image if @image
+
+          found = @api.all("/v2/images?type=application", "images").map { |each| each["slug"].to_s }.select { |slug| slug.match?(/\Adocker-\d+-\d+\z/) }
+          raise Refused, "DigitalOcean lists no Docker image (docker-24-04)" if found.empty?
+
+          found.include?("docker-24-04") ? "docker-24-04" : found.max_by { |slug| slug.scan(/\d+/).map(&:to_i) }
+        end
+
+        # The ssh key this machine made for itself (kept under its own state directory, readable by its owner only),
+        # registered with the account once, found again by its public key.
+        def key_id
+          @key_lock.synchronize do
+            return @key_id if @key_id
+
+            path = File.join(@state, KEY_FILE)
+            unless File.file?(path) && File.file?("#{path}.pub")
+              FileUtils.mkdir_p(@state, mode: 0o700)
+              FileUtils.rm_f([ path, "#{path}.pub" ])
+              out, ok = Environments.capture([ @keygen, "-q", "-t", "ed25519", "-N", "", "-C", "gembani-#{@owner}", "-f", path ])
+              raise Failed, "ssh-keygen could not make this machine's key: #{MachineRole.cut(out.strip, 200)}" unless ok
+            end
+            File.chmod(0o600, path)
+            public_key = File.read("#{path}.pub").split.first(2).join(" ")
+            found = @api.all("/v2/account/keys", "ssh_keys").find { |each| each["public_key"].to_s.split.first(2).join(" ") == public_key }
+            unless found
+              status, body = @api.request(:post, "/v2/account/keys", { "name" => "gembani-#{@owner}", "public_key" => public_key })
+              raise Failed, "DigitalOcean would not take this machine's ssh key: #{@api.said(status, body)}" unless [ 200, 201 ].include?(status)
+
+              found = body["ssh_key"]
+            end
+            @key_id = found["id"]
+          end
+        end
+
+        def ssh_argv(ip)
+          [ @ssh, "-i", File.join(@state, KEY_FILE), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=4", "-T", "root@#{ip}" ]
+        end
+
+        # The droplet is held from the moment it is asked for, under the lock the sweep takes, so a sweep never takes a
+        # droplet that is being made for a check.
+        def create(name, size, image, key)
+          @lock.synchronize do
+            @api.request(:post, "/v2/tags", { "name" => TAG })
+            @api.request(:post, "/v2/tags", { "name" => owner_tag })
+            minutes = [ @max_age / 60, 1 ].max
+            body = { "name" => name, "region" => @region, "size" => size, "image" => image, "ssh_keys" => [ key ], "tags" => [ TAG, owner_tag ],
+                     "ipv6" => false, "monitoring" => false,
+                     "user_data" => "#cloud-config\nruncmd:\n  - shutdown -P +#{minutes}\n" }
+            status, answer = @api.request(:post, "/v2/droplets", body)
+            raise Failed, "DigitalOcean would not make a droplet: #{@api.said(status, answer)}" unless [ 200, 201, 202 ].include?(status)
+
+            id = answer.dig("droplet", "id")
+            @held[id] = @clock.call
+            id
+          end
+        end
+
+        def wait_active(id)
+          deadline = @clock.call + @ready
+          loop do
+            status, body = @api.request(:get, "/v2/droplets/#{id}")
+            raise Failed, "DigitalOcean could not say how droplet #{id} is: #{@api.said(status, body)}" unless status == 200
+
+            droplet = body["droplet"] || {}
+            ip = Array(droplet.dig("networks", "v4")).find { |each| each["type"] == "public" }&.fetch("ip_address", nil)
+            return ip if droplet["status"] == "active" && ip
+            raise Failed, "droplet #{id} was not active in #{@ready} seconds" if @clock.call > deadline
+
+            sleep @poll
+          end
+        end
+
+        def wait_answering(remote, name)
+          deadline = @clock.call + @ready
+          until remote.call("version", "--format", "{{.Server.Version}}", timeout: 30).last
+            raise Failed, "the droplet #{name} did not answer over ssh with Docker in #{@ready} seconds" if @clock.call > deadline
+
+            sleep @poll
+          end
+        end
+      end
+
+      # Docker, on another host: every docker call is made over ssh (the command line is `ssh ... docker ...`, quoted
+      # for the remote shell). The droplet is the box's limit, so the container has none of its own.
+      class RemoteDocker < Docker
+        attr_reader :droplet, :digitalocean
+
+        def initialize(owner:, ssh:, droplet:, digitalocean:)
+          super(owner: owner)
+          @ssh = ssh
+          @droplet = droplet
+          @digitalocean = digitalocean
+        end
+
+        def command(arguments)
+          remote("docker #{arguments.shelljoin}")
+        end
+
+        # A shell line run on the droplet.
+        def remote(text)
+          [ *@ssh, text ]
+        end
+
+        private
+
+        def limits(_spec)
+          []
+        end
+
+        def new_box(name, idle)
+          DropletBox.new(self, name, idle, @droplet, @digitalocean)
+        end
+      end
+
+      # A box that is a droplet: Docker's box, with what crosses the machine boundary done as tar over ssh.
+      class DropletBox < DockerBox
+        COPY_TIMEOUT = 1800
+
+        def initialize(provider, name, idle, droplet, digitalocean)
+          super(provider, name, idle)
+          @droplet = droplet
+          @digitalocean = digitalocean
+        end
+
+        # What the check's event names the box by: the droplet's id.
+        def id
+          @droplet.id.to_s
+        end
+
+        def put(local, name)
+          target = "#{@dir}/#{name}"
+          if File.directory?(local)
+            copy([ "tar", "-C", local, "-cf", "-", "." ], nil, "mkdir -p #{target.shellescape} && tar -xf - -C #{target.shellescape} --no-same-owner", name, "in")
+          else
+            copy(nil, local, "cat > #{target.shellescape}", name, "in")
+          end
+          must("docker could not give #{name} to the box's user", "exec", "-u", "0", @name, "chown", "-R", @user, target)
+        end
+
+        def fetch(name, local)
+          argv = @provider.command([ "exec", @name, "tar", "-C", "#{@dir}/#{name}", "-cf", "-", "." ])
+          copy(argv, nil, nil, name, "out", into: local)
+        end
+
+        # The remote command is ended (the container is killed), then the ssh that carried it.
+        def interrupt
+          super
+          Process.kill("TERM", -@pid) if @pid
+        rescue SystemCallError
+          nil
+        end
+
+        def reusable?
+          super && !@digitalocean.past_age?(@droplet.born, @digitalocean.idle)
+        end
+
+        # The droplet is deleted, and with it everything in it.
+        def destroy
+          @dead = true
+          @digitalocean.destroy_droplet(@droplet.id)
+        end
+
+        private
+
+        # tar or a file in over ssh to `into_box`, or a tar out of the box into `into`.
+        def copy(producer, file, into_box, name, direction, into: nil)
+          log = Tempfile.new("gembani-copy")
+          reader, writer = IO.pipe
+          if direction == "in"
+            consumer = @provider.command([ "exec", "-i", "-u", "0", @name, "sh", "-c", into_box ])
+            first = producer ? Process.spawn(*producer, in: File::NULL, out: writer, err: log.fileno) : nil
+            second = Process.spawn(*consumer, in: first ? reader : file, out: log.fileno, err: log.fileno)
+          else
+            first = Process.spawn(*producer, in: File::NULL, out: writer, err: log.fileno)
+            second = Process.spawn("tar", "-xf", "-", "-C", into, "--no-same-owner", in: reader, out: log.fileno, err: log.fileno)
+          end
+          reader.close
+          writer.close
+          waiting = [ first, second ].compact.map { |pid| Thread.new { Process.wait2(pid).last } }
+          unless waiting.all? { |thread| thread.join(COPY_TIMEOUT) }
+            [ first, second ].compact.each { |pid| Process.kill("KILL", pid) rescue nil }
+            raise Failed, "copying #{name} #{direction == 'in' ? 'into' : 'out of'} the box did not end in #{COPY_TIMEOUT} seconds"
+          end
+          return if waiting.all? { |thread| thread.value.success? }
+
+          log.rewind
+          raise Failed, "could not copy #{name} #{direction == 'in' ? 'into' : 'out of'} the box: #{MachineRole.cut(log.read.strip, 400)}"
+        ensure
+          [ reader, writer ].each { |io| io.close if io && !io.closed? }
+          log&.close!
         end
       end
 
@@ -6305,16 +6761,27 @@ module Gembani
       end
 
       # The provider the machine's settings name (GEMBANI_ENVIRONMENTS), as a Service; nil when none is switched on.
-      # `say` is told of a name this version has no provider for.
-      def self.from_settings(settings, owner:, say: ->(_) {})
+      # `say` is told of a name this version has no provider for. `state` is the directory the agent keeps its own
+      # state in (the digitalocean provider keeps its ssh key there).
+      def self.from_settings(settings, owner:, say: ->(_) {}, state: File.join(Dir.tmpdir, "gembani-state"))
         wanted = settings.value("ENVIRONMENTS").to_s.strip.downcase
         return nil if wanted.empty? || %w[off none false no 0].include?(wanted)
-        unless wanted == "docker"
-          say.call("GEMBANI_ENVIRONMENTS=#{wanted} names no provider this version has (docker is the one): checks that name an environment are refused")
+        unless %w[docker digitalocean].include?(wanted)
+          say.call("GEMBANI_ENVIRONMENTS=#{wanted} names no provider this version has (docker and digitalocean are the ones): checks that name an environment are refused")
           return nil
         end
         whole = ->(name, default) { Integer(settings.value(name).to_s, exception: false) || default }
-        Service.new(Docker.new(owner: owner), idle: [ whole.call("ENVIRONMENTS_IDLE", 300), 0 ].max, most: [ whole.call("ENVIRONMENTS_MOST", 2), 1 ].max)
+        idle = [ whole.call("ENVIRONMENTS_IDLE", 300), 0 ].max
+        provider = if wanted == "docker"
+          Docker.new(owner: owner)
+        else
+          # The token is the machine's own credential: read from machine.env only, never from the environment of a process.
+          DigitalOcean.new(owner: owner, token: settings.read["GEMBANI_DIGITALOCEAN_TOKEN"], state: File.join(state, "digitalocean"),
+                           region: settings.value("DIGITALOCEAN_REGION") || "fra1", size: settings.value("DIGITALOCEAN_SIZE"),
+                           image: settings.value("DIGITALOCEAN_IMAGE"), max_age: [ whole.call("DIGITALOCEAN_MAX_AGE", 7200), 60 ].max,
+                           idle: idle, say: say)
+        end
+        Service.new(provider, idle: idle, most: [ whole.call("ENVIRONMENTS_MOST", 2), 1 ].max)
       end
     end
 
@@ -7893,7 +8360,7 @@ module Gembani
       workspaces = (Workspaces.new(root: File.expand_path(workspaces_root), repositories: repositories) if bundled && workspaces_root)
       checks_root = File.expand_path(Gembani.env("CHECKS") || Checks::DIRECTORY)
       # Boxes this machine makes carry its owner: the checks directory it works in, so another machine's are never touched.
-      environments = Environments.from_settings(settings, owner: Digest::SHA256.hexdigest(checks_root)[0, 12], say: say)
+      environments = Environments.from_settings(settings, owner: Digest::SHA256.hexdigest(checks_root)[0, 12], say: say, state: File.dirname(state_file))
       if environments
         found = environments.sweep
         out.puts "machine: checks that name an environment run in #{environments.name} boxes (#{environments.unavailable || 'it answers'})#{"; removed #{found} left over from before" if found.positive?}"

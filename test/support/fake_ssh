@@ -1,0 +1,79 @@
+#!/usr/bin/env ruby
+# A stand-in for ssh in tests: `fake_ssh <options> root@host <remote command>`. The "host" is a directory under
+# $FAKE_SSH_ROOT, and `docker` there is a few lines of pretend: a container is a directory, `exec` runs the command on
+# this machine with "/factory" mapped into that directory. It reaches no network and no real docker. Every call is
+# appended to $FAKE_SSH_ROOT/ssh.log (what was run, never anything else).
+require "fileutils"
+require "shellwords"
+
+args = ARGV.dup
+host = nil
+until args.empty?
+  arg = args.shift
+  if %w[-i -o].include?(arg) then args.shift
+  elsif arg == "-T" then next
+  else
+    host = arg.sub(/\Aroot@/, "")
+    break
+  end
+end
+remote = args.join(" ")
+root = File.join(ENV.fetch("FAKE_SSH_ROOT"), host)
+FileUtils.mkdir_p(File.join(root, "images"))
+File.open(File.join(ENV.fetch("FAKE_SSH_ROOT"), "ssh.log"), "a") { |log| log.puts("#{host} #{remote}") }
+exit 255 if File.exist?(File.join(root, "down"))
+argv = Shellwords.split(remote)
+abort "fake ssh: only docker" unless argv.shift == "docker"
+verb = argv.shift
+box_root = ->(name) { File.join(root, "containers", name, "root") }
+case verb
+when "version", "info" then puts "27.0.0"
+when "image"
+  exit(File.exist?(File.join(root, "images", argv.last.tr("/:", "__"))) ? 0 : 1)
+when "build"
+  File.write(File.join(root, "images", argv[argv.index("--tag") + 1].tr("/:", "__")), $stdin.read)
+when "network"
+  sub = argv.shift
+  dir = File.join(root, "networks", argv.last)
+  case sub
+  when "inspect" then exit(File.directory?(dir) ? 0 : 1)
+  when "create" then FileUtils.mkdir_p(dir)
+  when "rm" then argv.each { |net| FileUtils.rm_rf(File.join(root, "networks", net)) }
+  end
+when "run"
+  name = argv[argv.index("--name") + 1]
+  FileUtils.mkdir_p(File.join(box_root.call(name), "factory"))
+  File.write(File.join(root, "containers", name, "args"), argv.join(" "))
+when "rm"
+  argv.reject { |arg| arg.start_with?("-") }.each { |name| FileUtils.rm_rf(File.join(root, "containers", name)) }
+when "inspect" then puts "running "
+when "top" then puts "PID\n1"
+when "kill"
+  dir = File.join(root, "containers", argv.last)
+  Dir[File.join(dir, "pids", "*")].each { |file| Process.kill("KILL", -File.basename(file).to_i) rescue nil }
+when "exec"
+  directory = nil
+  env = {}
+  loop do
+    case argv.first
+    when "-i" then argv.shift
+    when "-u" then argv.shift(2)
+    when "-w" then argv.shift; directory = argv.shift
+    when "-e" then argv.shift; key, value = argv.shift.split("=", 2); env[key] = value
+    else break
+    end
+  end
+  name = argv.shift
+  base = box_root.call(name)
+  map = ->(text) { text.gsub("/factory", File.join(base, "factory")) }
+  command = argv.map { |part| map.call(part) }
+  env = env.transform_values { |value| map.call(value) }
+  exit 0 if command == [ "true" ]
+  pids = File.join(root, "containers", name, "pids")
+  FileUtils.mkdir_p(pids)
+  pid = Process.spawn(env, *command, chdir: directory ? map.call(directory) : base, pgroup: true)
+  File.write(File.join(pids, pid.to_s), "")
+  _, status = Process.wait2(pid)
+  exit(status.exitstatus || 137)
+else abort "fake ssh: docker #{verb} is not pretended"
+end

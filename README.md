@@ -485,9 +485,26 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
   checks wait their turn). Then, and while Docker answers, the machine reports the capability `environments` (`{provider: "docker"}`); on any other machine a `run_check` for such a
   command is refused, saying how to switch it on, and never runs on the machine itself. A command with no environment runs as before everywhere.
 
+  **`GEMBANI_ENVIRONMENTS=digitalocean`** runs each box on a DigitalOcean droplet instead of on this machine (checks off a busy agent machine). `machine.env` also holds
+  `GEMBANI_DIGITALOCEAN_TOKEN` (an API token; read from `machine.env` only, never from the environment, never logged, never in an event, an argument, a droplet's user data or anything
+  sent to the server), `GEMBANI_DIGITALOCEAN_REGION` (`fra1`), optionally `GEMBANI_DIGITALOCEAN_SIZE` (forces a size), `GEMBANI_DIGITALOCEAN_IMAGE` (a droplet image slug, instead of
+  DigitalOcean's `docker-24-04`) and `GEMBANI_DIGITALOCEAN_MAX_AGE` (seconds a droplet may live at most, 7200); `GEMBANI_ENVIRONMENTS_IDLE` and `_MOST` mean what they mean for docker.
+  The size is the smallest CPU-Optimized (`c-*`) size in the region, read from `/v2/sizes`, with at least the environment's `cpus` vCPUs and `memory` GB (8 and 16 gives `c-8`); when
+  none has, the check says so and nothing is made. A droplet carries the tags `gembani` and `gembani-owner-<owner>`, is made with an ssh key this machine generated for itself
+  (`digitalocean/digitalocean_ed25519` beside its state file, mode 0600, registered once with the account and found again by its public key), and once it answers over ssh Docker
+  runs in it as for the docker provider (the same image build keyed by the Dockerfile's SHA-256, `with` images, a network per check), every docker call made over ssh and files copied
+  as tar over ssh; ssh does not check the droplet's host key (its address is new each time). It is reported as `{provider: "digitalocean"}` while the token and region work, and each
+  check's `environment.box` is the droplet's id.
+
+  **Cost.** A droplet is billed by the second from its creation until it is deleted (a powered-off one too). What keeps that bounded: a box is deleted `GEMBANI_ENVIRONMENTS_IDLE`
+  seconds after its last check; no droplet is given another check near the age limit and none lives past `GEMBANI_DIGITALOCEAN_MAX_AGE`; and a sweep deletes every droplet tagged with
+  this machine's owner that the agent does not hold (or that is past the age limit). The sweep runs when `gembani work` starts and stops, and every five minutes while it runs, so a
+  crash or a restart leaves a droplet for as long as the agent is down and at most one start after: if the machine never comes back, nothing deletes it (it only powers itself off at
+  the age limit, still billed): look for droplets tagged `gembani` in the DigitalOcean console. Only droplets with this machine's own owner tag are ever deleted.
+
   The boundary is `MachineRole::Environments::Provider` and `Box`: make a box for an environment (the image built or reused, keyed by the Dockerfile's SHA-256; started, answering),
   `start_check` (its `with` images beside it, one network of the check's own), `put` the scratch clones and `$FACTORY_IN` in, `run` the command (`$FACTORY_OUT`, the exit code and the
-  timeout as on the machine), `fetch` `$FACTORY_OUT` back, `end_check`, `destroy`. Everything above it is the same for every provider; a droplet over ssh is one more class. The
+  timeout as on the machine), `fetch` `$FACTORY_OUT` back, `end_check`, `destroy`. Everything above it is the same for every provider; the `digitalocean` provider is one more class (a droplet per box). The
   `docker` provider runs a container per box (cpus and memory as limits), publishes nothing, shares no host PID namespace, docker socket or directory, and builds an image from the
   Dockerfile alone (no build context). Its containers and networks are named `gembani-box-`, `gembani-with-`, `gembani-net-`, `gembani-idle-` and labelled
   `io.gembani.machine=<owner>`; they are removed when let go, when `gembani work` stops and when it starts and finds some of its own, and nothing else (no other container, network or
@@ -753,7 +770,7 @@ this way.
 
 `GEMBANI_URL` and `GEMBANI_TOKEN` override the machine's file; `GEMBANI_ENV`, `GEMBANI_SOURCE`,
 `GEMBANI_PREVIEWS` and `GEMBANI_CHECKOUTS` name other places for the file, the source copies, the previews and the
-checkouts. `GEMBANI_ENVIRONMENTS` (`docker`), `GEMBANI_ENVIRONMENTS_IDLE` and `GEMBANI_ENVIRONMENTS_MOST` (2.28) are read from the environment or `machine.env`.
+checkouts. `GEMBANI_ENVIRONMENTS` (`docker` or `digitalocean`), `GEMBANI_ENVIRONMENTS_IDLE` and `GEMBANI_ENVIRONMENTS_MOST` (2.28) are read from the environment or `machine.env`; `GEMBANI_DIGITALOCEAN_TOKEN` only from `machine.env`, with `_REGION`, `_SIZE`, `_IMAGE` and `_MAX_AGE`.
 
 ## The old name
 
