@@ -1,0 +1,8 @@
+#!/bin/sh
+# make-gif IN.mp4 OUT.gif: a light gif of the recording (the mp4 stays the full one). 10 fps, 800 px wide, one palette made
+# for it, frames that repeat the one before dropped, and no still stretch longer than 2 s.
+set -eu
+[ $# -eq 2 ] || { echo "usage: make-gif IN.mp4 OUT.gif" >&2; exit 2; }
+ffmpeg -nostdin -v error -y -i "$1" -filter_complex \
+  "[0:v]fps=10,scale=800:-2:flags=lanczos,mpdecimate,setpts='if(eq(N,0),0,PREV_OUTPTS+min(PTS-PREV_INPTS,2/TB))',split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle" \
+  -fps_mode vfr -loop 0 "$2"

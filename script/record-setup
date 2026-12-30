@@ -43,6 +43,7 @@ image=gembani-record-machine
 recorder_image=gembani-record-vhs
 machine=gembani-record-$$
 recorder=gembani-recorder-$$
+finisher=gembani-finisher-$$
 claude=${WITH_CLAUDE:-1}
 tmp=$(mktemp -d)
 started=
@@ -52,7 +53,7 @@ tty_state=
 
 cleanup() {
   trap - EXIT INT TERM
-  docker rm -f "$recorder" >/dev/null 2>&1 || true
+  docker rm -f "$recorder" "$finisher" >/dev/null 2>&1 || true
   if [ -n "$started" ]; then
     if docker exec "$machine" test -f /home/tester/.config/gembani/machine.env 2>/dev/null; then
       echo "Signing the throwaway machine out (gembani logout)..."
@@ -257,8 +258,16 @@ else
   esac
 fi
 mkdir -p "$out"
-docker cp "$recorder:/vhs/out.mp4" "$out/$name.mp4"
-docker cp "$recorder:/vhs/out.gif" "$out/$name.gif"
+# The video is the full recording with its index moved to the front (it plays before it is all downloaded); the gif is
+# made from it, light (sandbox/make-gif), by the recorder image's ffmpeg. Files go in and out with docker cp.
+docker cp "$recorder:/vhs/out.mp4" "$tmp/raw.mp4"
+docker create --name "$finisher" --entrypoint sh "$recorder_image" -c \
+  'ffmpeg -nostdin -v error -y -i /vhs/raw.mp4 -c copy -movflags +faststart /vhs/out.mp4 && sh /vhs/make-gif /vhs/out.mp4 /vhs/out.gif' >/dev/null
+docker cp "$tmp/raw.mp4" "$finisher:/vhs/raw.mp4"
+docker cp "$sandbox/make-gif" "$finisher:/vhs/make-gif"
+docker start -a "$finisher" || fail "The video could not be finished (ffmpeg in the recorder image)."
+docker cp "$finisher:/vhs/out.mp4" "$out/$name.mp4"
+docker cp "$finisher:/vhs/out.gif" "$out/$name.gif"
 echo "Wrote $out/$name.mp4 and $out/$name.gif"
 case $(session) in
   *"Setup is not finished"*) echo "Note: signed in, but setup said some projects were not cloned ; the video shows which." ;;

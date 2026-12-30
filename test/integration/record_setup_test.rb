@@ -245,4 +245,32 @@ class RecordSetupTest < Minitest::Test
     assert_includes out, "ABCD-1234"
     refute_includes err, "step on the machine failed"
   end
+
+  def test_the_mp4_gets_its_index_in_front_and_the_gif_is_made_light_by_make_gif
+    refute_includes TAPE, "Output out.gif" # vhs's own gif is the full-size one
+    assert_includes SCRIPT, "-c copy -movflags +faststart"
+    assert_includes SCRIPT, "sh /vhs/make-gif"
+  end
+
+  def test_make_gif_makes_a_small_gif_with_short_still_stretches
+    skip "no ffmpeg" unless system("ffmpeg -version >/dev/null 2>&1")
+    Dir.mktmpdir do |dir|
+      mp4 = File.join(dir, "in.mp4")
+      # 3 s that change, 10 s of black, 2 s that change: 1200x720 at 25 fps, as the recording is
+      ok = system("ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1200x720:rate=25:duration=3",
+                  "-f", "lavfi", "-i", "color=c=black:size=1200x720:rate=25:duration=10",
+                  "-f", "lavfi", "-i", "testsrc2=size=1200x720:rate=25:duration=2",
+                  "-filter_complex", "[0][1][2]concat=n=3:v=1:a=0,format=yuv420p", "-c:v", "libx264", mp4)
+      assert ok
+      gif = File.join(dir, "out.gif")
+      assert system("sh", File.join(ROOT, "sandbox/make-gif"), mp4, gif)
+      probe, = Open3.capture2("ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0",
+                              "-show_entries", "stream=width,height,nb_read_frames", "-of", "csv=p=0", gif)
+      width, height, frames = probe.strip.split(",").map(&:to_i)
+      assert_equal [ 800, 480 ], [ width, height ]
+      assert_operator frames, :<, 75 # 125 frames in the mp4 per 5 s of change; 10 fps and the still 10 s kept to 2
+      duration, = Open3.capture2("ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", gif)
+      assert_in_delta 7.0, duration.to_f, 0.6 # 3 + 2 (the 10 s still stretch) + 2
+    end
+  end
 end
