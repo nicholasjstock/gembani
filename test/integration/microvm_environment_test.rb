@@ -299,7 +299,7 @@ class MicroVMEnvironmentTest < MachineEnvironmentsTest
     @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
     ended = settle(machine, "check-1")
     assert_equal "failed", ended["state"]
-    assert_match(/\Amicrovm: no checkpoint of this image yet \(a miss\).*\nhere\nexit status: 3\n\z/, ended["log"])
+    assert_match(/\Amicrovm: no checkpoint of this image yet \(a miss\).*\ntiming: staging: .*\nhere\n.*exit status: 3\n\z/m, ended["log"])
     first = ended["environment"]
     assert_equal [ "probe", "microvm" ], first.values_at("name", "provider")
     assert_kind_of Numeric, first["ready_seconds"]
@@ -312,6 +312,68 @@ class MicroVMEnvironmentTest < MachineEnvironmentsTest
     assert_equal 2, @api.calls("POST", %r{\A/v2/microvms\z}).size
     service.shutdown
     assert_empty @api.live
+  end
+
+  test "a check's box gets the commit's files and a .git of only that commit, not the history; git still answers there" do
+    File.binwrite(File.join(@checkout, "old.bin"), Random.new(2).bytes(2_000_000))
+    commit(@checkout, "old.bin" => File.binread(File.join(@checkout, "old.bin")))
+    git(@checkout, "rm", "--quiet", "old.bin")
+    git(@checkout, "commit", "--quiet", "-m", "gone")
+    head = commit(@checkout, "README.md" => "latest\n")
+    git(@checkout, "push", "--quiet", "origin", "main")
+    publish("environments" => { "probe" => { "image" => DOCKERFILE, "cpus" => 1, "memory" => 2 } },
+            "commands" => { "tests" => { "run" => "git rev-parse HEAD; git status --porcelain | wc -l; git rev-list --count HEAD; du -sk .git", "environment" => "probe" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(head, key: "check-1"))
+    ended = settle(machine, "check-1")
+    assert_equal "passed", ended["state"], ended["log"]
+    lines = ended["log"].lines.map(&:chomp)
+    at = lines.index(head)
+    assert at, ended["log"]
+    assert_equal [ "0", "1" ], lines[at + 1, 2], "git status is clean and HEAD is the only commit"
+    assert_operator lines[at + 3].to_i, :<, 1000, ".git holds no history"
+    sent = ended["log"][/timing: upload code: (\d+) bytes/, 1].to_i
+    assert_operator sent, :>, 0
+    assert_operator sent, :<, 500_000, "the 2 MB file of an old commit was not sent"
+    assert_operator @api.calls("PUT", /files/).map { |call| call[:body].bytesize }.max, :<, 500_000
+    service.shutdown
+  end
+
+  test "a file over the piece size goes in pieces of at most 8 MiB by default and is joined; a 503 on a piece is retried and the check goes on" do
+    assert_equal 8 * 1024 * 1024, Env::MicroVM::FILE_BYTES
+    assert_equal 8 * 1024 * 1024, build.file_bytes
+    provider = build(file_bytes: 4000)
+    box = provider.make(SPEC)
+    dir = box.start_check("k1", with: [])
+    local = File.join(@sandbox, "local")
+    FileUtils.mkdir_p(local)
+    File.binwrite(File.join(local, "big.bin"), Random.new(3).bytes(12_000))
+    @api.fail_puts = 2
+    box.put(local, "code")
+    assert_equal File.binread(File.join(local, "big.bin")), File.binread(File.join(dir, "code", "big.bin"))
+    puts_made = @api.calls("PUT", /files/)
+    assert_equal 2, puts_made.count { |call| call[:status] == 503 }, "two pieces were refused with a 503 and asked again"
+    assert_empty puts_made.select { |call| call[:body].bytesize > 4000 }
+    assert_match(/\Atiming: upload code: \d+ bytes in [\d.]+ s, \d+ pieces\z/, box.timings.find { |line| line.start_with?("timing: upload") })
+    @api.fail_puts = 100
+    error = assert_raises(Env::Failed) { box.put(local, "again") }
+    assert_match(/could not send again.tar.part.0000 into the MicroVM: .*503/, error.message)
+    box.destroy
+  end
+
+  test "the log of a check says how long each part took: staging, packing, upload, unpack, prepare, the command, fetching the out files" do
+    publish("environments" => { "probe" => { "image" => DOCKERFILE, "cpus" => 1, "memory" => 2, "prepare" => "echo preparing" } },
+            "commands" => { "tests" => { "run" => "echo here", "environment" => "probe" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(@start, key: "check-1"))
+    log = settle(machine, "check-1")["log"]
+    %w[staging packing\ code upload\ code unpack\ code prepare command fetching\ out].each do |part|
+      assert_match(/^timing: #{part}.* \d+\.\d s(, \d+ pieces?)?$/, log, "the log has a line for #{part}")
+    end
+    assert_match(/timing: upload code: \d+ bytes in [\d.]+ s, 1 piece$/, log)
+    service.shutdown
   end
 
   test "shards: N MicroVMs at once from one prepared state: one image, one checkpoint taken, the others started from it; every shard in a box of its own" do

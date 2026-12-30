@@ -5848,6 +5848,11 @@ module Gembani
           @notes ||= []
         end
 
+        # Lines about how long the parts of a put took, for a provider whose checks log them; the check writes them to its log.
+        def timings
+          @timings ||= []
+        end
+
         # What the check's event names the box by.
         def id
           raise NotImplementedError
@@ -7167,12 +7172,15 @@ module Gembani
         READY = 300
         CHECKPOINT_READY = 900
         KEEP = 2
-        FILE_BYTES = 64 * 1024 * 1024
+        # One PUT of the files API is sent in at most this many bytes: DigitalOcean's gateway answers 503 (its maintenance page)
+        # to one that takes about a minute, which 64 MiB does at 1.2 MB/s.
+        FILE_BYTES = 8 * 1024 * 1024
         CHUNK = 1024 * 1024
         ROOT = "/factory"
         NEEDED = %w[exec_pty file_transfer].freeze
         GIB = 1024 * 1024 * 1024
         TRANSIENT = [ 429, 500, 502, 503 ].freeze
+        PUT_TRANSIENT = [ 429, 500, 502, 503, 504 ].freeze
 
         attr_reader :owner, :file_bytes, :root
 
@@ -7309,10 +7317,25 @@ module Gembani
           end
         end
 
+        # A check's files are the commit's source, not its history (see Check#stage), and its log says how long each part took.
+        def shallow_source?
+          true
+        end
+
+        def timed?
+          true
+        end
+
+        # One piece of a file: a busy or briefly failing gateway (429, 500, 502, 503, 504) is asked again a few times, after a short wait.
         def put_file(id, path, data, mode: "0644")
           query = URI.encode_www_form(path: path, mode: mode, sha256: Digest::SHA256.hexdigest(data))
-          status, _, answer = @api.bytes(:put, "/v2/microvms/#{id}/files?#{query}", data)
-          raise Failed, "could not send #{File.basename(path)} into the MicroVM: #{@api.said(status, answer)}" unless [ 200, 201, 204 ].include?(status)
+          4.times do |attempt|
+            status, _, answer = @api.bytes(:put, "/v2/microvms/#{id}/files?#{query}", data)
+            return if [ 200, 201, 204 ].include?(status)
+            raise Failed, "could not send #{File.basename(path)} into the MicroVM: #{@api.said(status, answer)}" unless PUT_TRANSIENT.include?(status) && attempt < 3
+
+            sleep @poll * (2**attempt)
+          end
         end
 
         def get_file(id, path)
@@ -7682,12 +7705,19 @@ module Gembani
           target = "#{@dir}/#{name}"
           if File.directory?(local)
             Tempfile.create("gembani-put") do |tar|
+              began = now
               out, ok = Environments.capture([ "tar", "-C", local, "-cf", tar.path, "." ], timeout: 600)
               raise Failed, "could not pack #{name}: #{MachineRole.cut(out.strip, 300)}" unless ok
 
+              size = File.size(tar.path)
+              timings << "timing: packing #{name}: #{size} bytes in #{seconds(began)}"
               packed = "#{@dir}/.put/#{name.tr('/', '-')}.tar"
-              upload(tar.path, packed, "0600")
+              began = now
+              pieces = upload(tar.path, packed, "0600")
+              timings << "timing: upload #{name}: #{size} bytes in #{seconds(began)}, #{pieces} #{pieces == 1 ? 'piece' : 'pieces'}"
+              began = now
               sh!("could not unpack #{name} in the MicroVM", 'mkdir -p "$2" && tar -xf "$1" -C "$2" --no-same-owner && rm -f "$1"', packed, target)
+              timings << "timing: unpack #{name}: #{seconds(began)}"
             end
           else
             upload(local, target, File.executable?(local) ? "0755" : "0644")
@@ -7804,7 +7834,7 @@ module Gembani
           size = File.size(local)
           if size <= @provider.file_bytes
             @provider.put_file(@vm, path, File.binread(local), mode: mode)
-            return
+            return 1
           end
 
           File.open(local, "rb") do |file|
@@ -7813,8 +7843,18 @@ module Gembani
               @provider.put_file(@vm, format("%s.part.%04d", path, index), data, mode: "0600")
               index += 1
             end
+            index
+          end.tap do
+            sh!("could not join #{File.basename(path)} in the MicroVM", 'cat "$1".part.* > "$1" && rm -f "$1".part.* && chmod "$2" "$1"', path, mode)
           end
-          sh!("could not join #{File.basename(path)} in the MicroVM", 'cat "$1".part.* > "$1" && rm -f "$1".part.* && chmod "$2" "$1"', path, mode)
+        end
+
+        def now
+          Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        end
+
+        def seconds(began)
+          "#{(now - began).round(1)} s"
         end
 
         # A short shell line (its arguments as $1...): its stdout, or Failed with what it said.
@@ -7879,9 +7919,10 @@ module Gembani
 
           code = nil
           begin
-            stage
+            _, staged = timed { stage }
             @box, made = @service.boxes.acquire(@spec, cancelled: -> { @cancelled })
             note(@box.notes.shift) until @box.notes.empty?
+            report("staging", staged)
             began = Process.clock_gettime(Process::CLOCK_MONOTONIC)
             @in_box = @box.start_check(key, with: @spec.with)
             prepare!
@@ -7918,7 +7959,9 @@ module Gembani
             File.binwrite(file("#{stage}/#{name}"), text)
           end
           box.put(file(stage), "prepare")
-          code = guarded(box) { box.run(@spec.prepare, env: { "GIT_TERMINAL_PROMPT" => "0" }, chdir: "prepare", log: log) }
+          drain(box, log)
+          code, ran = timed { guarded(box) { box.run(@spec.prepare, env: { "GIT_TERMINAL_PROMPT" => "0" }, chdir: "prepare", log: log) } }
+          report("prepare", ran, log)
           halt!
           unless code.zero?
             @broken = true
@@ -7950,6 +7993,7 @@ module Gembani
           @box.put(file("command.sh"), "command.sh")
           FileUtils.mkdir_p(file("out"))
           @box.put(file("out"), "out")
+          drain(@box, file("log"))
           halt!
           env = { "BASE" => @base, "COMMIT" => @commit, "CODE_DIR" => "#{@in_box}/code", "FACTORY_OUT" => "#{@in_box}/out",
                   "FACTORY_IN" => (@inputs ? "#{@in_box}/in" : nil), "GIT_TERMINAL_PROMPT" => "0" }
@@ -7958,16 +8002,18 @@ module Gembani
             @timed_out = true
             @box.interrupt
           end
-          code = begin
+          code, ran = timed do
             @box.run("sh ../command.sh", env: env, chdir: "code", log: file("log"))
           ensure
             watchdog.kill
           end
+          report("command", ran)
           halt!
           code = 124 if @timed_out
           FileUtils.rm_rf(file("out"))
           FileUtils.mkdir_p(file("out"))
-          @box.fetch("out", file("out"))
+          _, fetched = timed { @box.fetch("out", file("out")) }
+          report("fetching out", fetched)
           code
         end
 
@@ -8072,6 +8118,7 @@ module Gembani
           box.put(@inputs, "in") if @inputs
           box.put(file("command.sh"), "command.sh")
           box.put(seed, "out")
+          drain(box, shard.log)
           halt!
           raise Cancelled, "another box was lost" if @lost
           env = { "BASE" => @base, "COMMIT" => @commit, "CODE_DIR" => "#{in_box}/code", "FACTORY_OUT" => "#{in_box}/out",
@@ -8083,18 +8130,20 @@ module Gembani
             timed_out = true
             box.interrupt
           end
-          code = begin
+          code, ran = timed do
             box.run("sh ../command.sh", env: env, chdir: "code", log: shard.log)
           ensure
             watchdog.kill
           end
+          report("command", ran, shard.log)
           halt!
           raise Cancelled, "another box was lost" if @lost
           shard.code = timed_out ? 124 : code
           shard.how = timed_out ? :timed_out : (shard.code.zero? ? :passed : :failed)
           where = file("out/shard-#{shard.number}")
           FileUtils.mkdir_p(where)
-          box.fetch("out", where)
+          _, fetched = timed { box.fetch("out", where) }
+          report("fetching out", fetched, shard.log)
         end
 
         def release_shard(shard, box)
@@ -8165,6 +8214,26 @@ module Gembani
           File.open(file("log"), "a") { |out| out.puts(text) }
         end
 
+        # [ the block's value, the seconds it took ].
+        def timed
+          began = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          value = yield
+          [ value, Process.clock_gettime(Process::CLOCK_MONOTONIC) - began ]
+        end
+
+        # One line of the log for a part of the check, for a provider that says how long its parts take (microvm).
+        def report(part, took, log = file("log"))
+          return unless @service.provider.respond_to?(:timed?)
+
+          File.open(log, "a") { |out| out.puts("timing: #{part}: #{took.round(1)} s") }
+        end
+
+        # The lines a box wrote of what its puts took.
+        def drain(box, log)
+          File.open(log, "a") { |out| out.puts(box.timings.shift) until box.timings.empty? } if @service.provider.respond_to?(:timed?)
+          box.timings.clear
+        end
+
         def record(more)
           marker = JSON.parse(File.read(file("environment")))
           Gembani.write_file(file("environment"), JSON.generate(marker.merge(more)))
@@ -8185,12 +8254,31 @@ module Gembani
           _, ok = Environments.capture([ "git", "-C", where, "checkout", "--quiet", "--detach", at ]) if ok
           raise Failed, said unless ok
 
+          return shallow(where, at, said) if @service.provider.respond_to?(:shallow_source?)
+
           Environments.capture([ "git", "-C", where, "fetch", "--quiet", "origin", "+refs/remotes/origin/*:refs/remotes/origin/*" ])
           Environments.capture([ "git", "-C", where, "update-ref", "-d", "refs/remotes/origin/HEAD" ])
           head, ok = Environments.capture([ "git", "--git-dir=#{from}", "symbolic-ref", "-q", "refs/remotes/origin/HEAD" ])
           return unless ok && Environments.capture([ "git", "-C", where, "rev-parse", "--verify", "--quiet", head.strip ]).last
 
           Environments.capture([ "git", "-C", where, "symbolic-ref", "refs/remotes/origin/HEAD", head.strip ])
+        end
+
+        # What goes into a box that is sent over a slow link: the commit's files and a .git of only that commit (a shallow one), so
+        # that `git rev-parse HEAD` and `git status` answer there as they do here, and no history is packed and uploaded.
+        def shallow(where, at, said)
+          slim = "#{where}.slim"
+          FileUtils.rm_rf(slim)
+          ok = Environments.capture([ "git", "init", "--quiet", slim ]).last &&
+               Environments.capture([ "git", "-C", slim, "fetch", "--quiet", "--depth", "1", "file://#{File.join(where, '.git')}", at ]).last
+          raise Failed, "#{said}: git could not make a shallow copy of it" unless ok
+
+          FileUtils.rm_rf(File.join(where, ".git"))
+          FileUtils.mv(File.join(slim, ".git"), File.join(where, ".git"))
+          FileUtils.rm_rf(slim)
+          ok = Environments.capture([ "git", "-C", where, "update-ref", "--no-deref", "HEAD", at ]).last &&
+               Environments.capture([ "git", "-C", where, "reset", "--quiet" ]).last
+          raise Failed, "#{said}: git could not make a shallow copy of it" unless ok
         end
       end
 
