@@ -4837,6 +4837,13 @@ module Gembani
         nil
       end
 
+      # A file of the repository at `commit` (the check's); nil when absent.
+      def file_at(name, commit, file)
+        git(path(name), "cat-file", "blob", "#{commit}:#{file}")
+      rescue Error
+        nil
+      end
+
       # What a repository's services are, from factory.yml on origin's base branch only (the
       # shape `gembani preview` reads, Gembani::Services). A machine reports them; it runs none.
       def services(name, base_branch)
@@ -5550,7 +5557,8 @@ module Gembani
     # factory.yml says what the command needs, and nothing of where it runs:
     #
     #   environments:
-    #     rails: { image: factory/environments/rails.Dockerfile, with: [ postgres:16 ], cpus: 8, memory: 16 }
+    #     rails: { image: factory/environments/rails.Dockerfile, with: [ postgres:16 ], cpus: 8, memory: 16,
+    #              prepare: bundle install, prepare_from: [ Gemfile, Gemfile.lock ] }
     #   commands:
     #     tests: { run: bin/rails test, environment: rails }
     #
@@ -5567,7 +5575,7 @@ module Gembani
       class Cancelled < Error; end
 
       COMMAND_KEYS = %w[run environment].freeze
-      KEYS = %w[image with cpus memory shards].freeze
+      KEYS = %w[image with cpus memory prepare prepare_from shards].freeze
       IMAGE_REFERENCE = %r{\A[A-Za-z0-9][A-Za-z0-9_.:/@-]{0,200}\z}.freeze
       DOCKERFILE_BYTES = 1024 * 1024
 
@@ -5590,7 +5598,9 @@ module Gembani
       end
 
       # What a box is made from.
-      Spec = Struct.new(:name, :dockerfile, :path, :with, :cpus, :memory, :repository, :context, :shards, keyword_init: true) do
+      # `prepare` is a command run once in a new box (before the commit's source is in it), `prepare_from` the files
+      # (path => text, at the check's commit) it may read: nothing else of the repository is in the box then.
+      Spec = Struct.new(:name, :dockerfile, :path, :with, :cpus, :memory, :repository, :context, :prepare, :prepare_from, :shards, keyword_init: true) do
         # How many boxes one check of this environment runs in at once (`shards:`, 1 when it says none).
         def shard_count
           shards || 1
@@ -5612,13 +5622,26 @@ module Gembani
 
         # Boxes with the same signature are interchangeable.
         def signature
-          [ sha256, cpus, memory ]
+          [ sha256, cpus, memory, prepare, prepare_digest ]
+        end
+
+        # The content of the files `prepare` may read.
+        def prepare_digest
+          Digest::SHA256.hexdigest(prepare_from.to_h.sort.map { |file, text| "#{file}\0#{Digest::SHA256.hexdigest(text)}" }.join("\0"))
+        end
+
+        # The key of the prepared state: the image's Dockerfile and context, the `with` images, `prepare`, the files it
+        # reads, cpus, memory and the provider's name. The same key is the same state; nil for no `prepare`.
+        def key(provider)
+          return nil if prepare.to_s.empty?
+
+          Digest::SHA256.hexdigest([ sha256, *with.to_a, "", prepare, prepare_digest, cpus.to_s, memory.to_s, provider.to_s ].join("\0"))
         end
       end
 
       # The environment `name` of a factory.yml's `environments:` (`declared`, as read), as a Spec. `read` gives the
       # text of a file of the repository, at the same commit as factory.yml was read from (nil: there is none).
-      def self.resolve(declared, name, read:, repository: nil)
+      def self.resolve(declared, name, read:, repository: nil, read_prepared: read)
         declared = {} unless declared.is_a?(Hash)
         entry = declared[name]
         if entry.nil?
@@ -5654,8 +5677,37 @@ module Gembani
         unless shards.nil? || (shards.is_a?(Integer) && shards >= 1)
           raise Refused, "`shards` of the environment #{name} must be a whole number, 1 or more (how many boxes one check runs in at once)"
         end
+        prepare, prepare_from = prepare_of(entry, name, read_prepared)
         Spec.new(name: name, dockerfile: text, path: path, with: with, cpus: entry["cpus"], memory: entry["memory"], repository: repository,
-                 context: context_of(text, read), shards: shards)
+                 context: context_of(text, read), prepare: prepare, prepare_from: prepare_from, shards: shards)
+      end
+
+      # `prepare` (a command) and `prepare_from` (paths of the repository it may read, read by `read`): [ command, { path => text } ].
+      def self.prepare_of(entry, name, read)
+        prepare = entry["prepare"]
+        unless prepare.nil? || (prepare.is_a?(String) && !MachineRole.blank?(prepare))
+          raise Refused, "the `prepare` of the environment #{name} is not a command (a string, like `run`)"
+        end
+        from = entry["prepare_from"]
+        unless from.nil? || (from.is_a?(Array) && from.all? { |file| file.is_a?(String) })
+          raise Refused, "the `prepare_from` of the environment #{name} is not a list of paths of the repository (Gemfile, say)"
+        end
+        return [ nil, {} ] if prepare.nil? && from.nil?
+        raise Refused, "the environment #{name} has `prepare_from` but no `prepare`" if prepare.nil?
+
+        files = {}
+        from.to_a.each do |file|
+          if file.empty? || file.start_with?("/") || file.split("/").any? { |part| part == ".." || part == "." || part.empty? } || file.match?(/[\0\n]/)
+            raise Refused, "the `prepare_from` of the environment #{name} names #{file.inspect}, which is not a path inside the repository"
+          end
+          text = read.call(file)
+          raise Refused, "the environment #{name}: `prepare_from` names #{file}, which is not in the repository at the check's commit" if text.nil?
+
+          files[file] = text
+        end
+        raise Refused, "the `prepare_from` files of the environment #{name} are over #{CONTEXT_BYTES} bytes" if files.sum { |_, text| text.bytesize } > CONTEXT_BYTES
+
+        [ prepare, files ]
       end
 
       CONTEXT_BYTES = 5 * 1024 * 1024
@@ -5757,6 +5809,12 @@ module Gembani
           raise NotImplementedError
         end
 
+        # Optional: keeps the prepared state of `box` (a box whose `prepare` just ran) under `spec.key(name)`, so that
+        # `make` starts the next box for that key from it (and sets `box.prepared`). A provider that does not define it
+        # keeps nothing, and `prepare` runs in every new box. True when something was kept.
+        #
+        # def keep(spec, box)
+
         # Removes the boxes and networks this machine made and has lost track of; how many.
         def sweep
           0
@@ -5781,6 +5839,9 @@ module Gembani
       class Box
         # What makes boxes interchangeable (Spec#signature): set by the provider that made it.
         attr_accessor :signature
+
+        # Whether the environment's `prepare` is done in it (it started from a kept state, or ran it).
+        attr_accessor :prepared
 
         # Lines for the output of the check the box is made for (a cache that could not be used).
         def notes
@@ -6066,7 +6127,8 @@ module Gembani
         end
 
         def make(spec)
-          tag = image_for(spec)
+          kept = kept_image(spec)
+          tag = kept || image_for(spec)
           idle = idle_network
           name = "gembani-box-#{@owner}-#{SecureRandom.hex(4)}"
           arguments = [ "run", "-d", "--init", "--name", name, "--label", "#{LABEL}=#{@owner}", "--label", "io.gembani.kind=box", "--network", idle, "--entrypoint", "tail" ]
@@ -6076,6 +6138,7 @@ module Gembani
 
           box = new_box(name, idle)
           box.signature = spec.signature
+          box.prepared = true if kept
           box.notes.concat(take_notes)
           box.wait_ready
           box
@@ -6083,6 +6146,23 @@ module Gembani
           call("rm", "-f", "-v", name) if name
           raise
         end
+
+        # Keeps the prepared state of the box (its container committed as an image tagged by the spec's key), and the newest
+        # PREPARED_KEEP of an environment's; true when it was kept. A state that cannot be kept is said, and the check goes on.
+        def keep(spec, box)
+          return false unless spec.key(name)
+
+          out, ok = box.commit_image(prepared_tag(spec), "#{LABEL}=#{@owner}", "io.gembani.environment=#{environment_label(spec)}")
+          unless ok
+            box.notes << "prepared state not kept: #{MachineRole.cut(out.strip, 200)}"
+            return false
+          end
+          prune_prepared(spec)
+          true
+        end
+
+        PREPARED = "gembani-prepared"
+        PREPARED_KEEP = 3
 
         def sweep
           found = 0
@@ -6127,6 +6207,31 @@ module Gembani
         end
 
         private
+
+        def prepared_tag(spec)
+          "#{PREPARED}:#{spec.key(name)}"
+        end
+
+        def environment_label(spec)
+          Digest::SHA256.hexdigest([ @owner, spec.repository.to_s, spec.name ].join("\0"))[0, 16]
+        end
+
+        # The tag of the prepared state this machine holds for the spec, if it does (and the spec has a `prepare`).
+        def kept_image(spec)
+          return nil unless spec.key(name)
+
+          tag = prepared_tag(spec)
+          call("image", "inspect", tag).last ? tag : nil
+        end
+
+        # Only the newest PREPARED_KEEP states of an environment stay (`docker image ls` lists newest first).
+        def prune_prepared(spec)
+          out, ok = call("image", "ls", PREPARED, "--filter", "label=io.gembani.environment=#{environment_label(spec)}", "--format", "{{.Repository}}:{{.Tag}}")
+          return unless ok
+
+          old = out.split.drop(PREPARED_KEEP)
+          call("image", "rm", *old) unless old.empty?
+        end
 
         # The cpus and memory a box is limited to.
         def limits(spec)
@@ -6208,6 +6313,13 @@ module Gembani
           @pid = Process.spawn(*@provider.command([ *argv, @name, "sh", "-c", text ]), in: File::NULL, out: [ log, "a" ], err: [ :child, :out ], pgroup: true)
           _, status = Process.wait2(@pid)
           status.exitstatus || 128 + status.termsig.to_i
+        end
+
+        # The container committed as an image: [ output, ok ]. What the check put in its own directory (the prepare_from
+        # files) is not in it.
+        def commit_image(tag, *labels)
+          docker("exec", "-u", "0", @name, "rm", "-rf", "#{@dir}/prepare") if @dir
+          docker("commit", *labels.flat_map { |label| [ "--change", "LABEL #{label}" ] }, @name, tag, timeout: 900)
         end
 
         # The container is killed, and with it whatever the check started.
@@ -6814,6 +6926,11 @@ module Gembani
           taken = @notes
           @notes = []
           taken
+        end
+
+        # A droplet is not kept (a snapshot is not worth it yet): `prepare` runs on each new one.
+        def kept_image(_spec)
+          nil
         end
 
         # A shell line run on the droplet.
@@ -7767,7 +7884,9 @@ module Gembani
             note(@box.notes.shift) until @box.notes.empty?
             began = Process.clock_gettime(Process::CLOCK_MONOTONIC)
             @in_box = @box.start_check(key, with: @spec.with)
-            # How long the box took to be ready: made (or found kept), and the check's own place and its `with` images up.
+            prepare!
+            # How long the box took to be ready: made (or found kept), the check's own place, its `with` images up and the
+            # environment's `prepare` done.
             record("box" => @box.id, "ready_seconds" => (made + Process.clock_gettime(Process::CLOCK_MONOTONIC) - began).round(3))
             code = execute
           rescue Cancelled
@@ -7784,6 +7903,43 @@ module Gembani
           Gembani.write_file(file("status"), "#{code}\n")
         ensure
           @service.forget(key)
+        end
+
+        # The environment's `prepare`, in a box that has not had it (new, not started from a kept state), after the `with`
+        # images answer and before the commit's source is in the box: only the `prepare_from` files are there, and no
+        # credential. Failing is the environment's problem: the check ends here, and the box is let go, keeping nothing.
+        def prepare!(box = @box, log = file("log"), stage = "stage/prepare")
+          return if @spec.prepare.to_s.empty? || box.prepared
+
+          halt!
+          FileUtils.mkdir_p(file(stage))
+          @spec.prepare_from.to_h.each do |name, text|
+            FileUtils.mkdir_p(File.dirname(file("#{stage}/#{name}")))
+            File.binwrite(file("#{stage}/#{name}"), text)
+          end
+          box.put(file(stage), "prepare")
+          code = guarded(box) { box.run(@spec.prepare, env: { "GIT_TERMINAL_PROMPT" => "0" }, chdir: "prepare", log: log) }
+          halt!
+          unless code.zero?
+            @broken = true
+            raise Failed, @timed_out ? "prepare failed: it did not end in time (the output is above); the environment #{@spec.name} could not be made ready, the check's command was not run" :
+                                       "prepare failed: its exit status was #{code} (the output is above); the environment #{@spec.name} could not be made ready, the check's command was not run"
+          end
+          box.prepared = true
+          @service.provider.keep(@spec, box) if @service.provider.respond_to?(:keep)
+          File.open(log, "a") { |out| out.puts(box.notes.shift) until box.notes.empty? }
+        end
+
+        # Runs the block (the box's run) under the check's time limit; its value.
+        def guarded(box = @box)
+          watchdog = Thread.new do
+            sleep @service.timeout || Checks::TIMEOUT
+            @timed_out = true
+            box.interrupt
+          end
+          yield
+        ensure
+          watchdog&.kill
         end
 
         def execute
@@ -7884,6 +8040,7 @@ module Gembani
             File.open(shard.log, "a") { |out| out.puts(box.notes.shift) until box.notes.empty? }
             began = Process.clock_gettime(Process::CLOCK_MONOTONIC)
             in_box = box.start_check("#{key}-#{shard.number}", with: @spec.with)
+            prepare!(box, shard.log, "stage/prepare-#{shard.number}")
             shard.box = box.id
             shard.ready = (made + Process.clock_gettime(Process::CLOCK_MONOTONIC) - began).round(3)
             record_boxes
@@ -9148,7 +9305,8 @@ module Gembani
         else # a trial's factory.yml is a copy of a file; the files it names are read where its commands' repository is read
           [ Trials.environments_in(@trials.text(arguments["trial"])), ->(path) { @repositories.file_at_base(repository, base, path) } ]
         end
-        spec = Environments.resolve(declared, wanted, read: read, repository: repository.to_s)
+        at_commit = ->(path) { @repositories.file_at(repository, arguments["commit"].to_s, path) }
+        spec = Environments.resolve(declared, wanted, read: read, repository: repository.to_s, read_prepared: at_commit)
         raise Environments::Refused, service.shards_problem(spec) if service.shards_problem(spec)
 
         spec

@@ -423,6 +423,179 @@ class MachineEnvironmentsTest < ClientTest
     ENV.delete("GEMBANI_ENV")
   end
 
+  PREPARED = { "rails" => ENVIRONMENTS["rails"].merge("prepare" => "ls -A > ../../seen; echo ran >> ../../prepared", "prepare_from" => [ "Gemfile", "Gemfile.lock" ]) }.freeze
+
+  test "the prepared state's key changes exactly when an input to it changes" do
+    files = { "Gemfile" => "g1\n", "Gemfile.lock" => "l1\n" }
+    base = lambda do |entry = {}, dockerfile: "FROM ruby:3\n", from: files|
+      declared = { "rails" => PREPARED["rails"].merge(entry) }
+      Env.resolve(declared, "rails", read: ->(path) { path == DOCKERFILE ? dockerfile : nil }, read_prepared: ->(path) { from[path] })
+    end
+    key = base.call.key("test")
+    assert_match(/\A\h{64}\z/, key)
+    assert_equal key, base.call.key("test"), "the same inputs, the same key"
+    assert_nil Env.resolve(ENVIRONMENTS, "rails", read: ->(_) { "FROM ruby:3\n" }).key("test"), "no prepare, no state"
+    {
+      "dockerfile" => base.call(dockerfile: "FROM ruby:3.1\n").key("test"),
+      "with" => base.call({ "with" => [ "postgres:17" ] }).key("test"),
+      "prepare" => base.call({ "prepare" => "bundle install" }).key("test"),
+      "prepare_from content" => base.call(from: files.merge("Gemfile.lock" => "l2\n")).key("test"),
+      "prepare_from names" => base.call({ "prepare_from" => [ "Gemfile" ] }).key("test"),
+      "cpus" => base.call({ "cpus" => 4 }).key("test"),
+      "memory" => base.call({ "memory" => 8 }).key("test"),
+      "provider" => base.call.key("digitalocean")
+    }.each { |input, changed| assert_not_equal key, changed, "#{input} changes the key" }
+    assert_equal key, base.call({ "cpus" => 2 }).key("test"), "an input said again the same way does not"
+    context = Env.resolve({ "rails" => PREPARED["rails"].merge("image" => "d") }, "rails", read: ->(path) { path == "d" ? "FROM ruby:3\nCOPY a /a\n" : path == "a" ? "1" : nil }, read_prepared: ->(path) { files[path] })
+    other = Env.resolve({ "rails" => PREPARED["rails"].merge("image" => "d") }, "rails", read: ->(path) { path == "d" ? "FROM ruby:3\nCOPY a /a\n" : path == "a" ? "2" : nil }, read_prepared: ->(path) { files[path] })
+    assert_not_equal context.key("test"), other.key("test"), "the image's build context changes it"
+  end
+
+  test "prepare and prepare_from are read whole or refused in plain words" do
+    read = ->(path) { path == DOCKERFILE ? "FROM ruby:3\n" : nil }
+    at_commit = ->(path) { path == "Gemfile" ? "g\n" : nil }
+    refused = lambda do |entry|
+      assert_raises(Env::Refused) { Env.resolve({ "rails" => ENVIRONMENTS["rails"].merge(entry) }, "rails", read: read, read_prepared: at_commit) }.message
+    end
+    assert_match(/`prepare` .* not a command/, refused.call("prepare" => [ "bundle" ]))
+    assert_match(/`prepare` .* not a command/, refused.call("prepare" => " "))
+    assert_match(/`prepare_from` .* not a list of paths/, refused.call("prepare" => "true", "prepare_from" => "Gemfile"))
+    assert_match(/`prepare_from` but no `prepare`/, refused.call("prepare_from" => [ "Gemfile" ]))
+    assert_match(/names "..\/x", which is not a path inside/, refused.call("prepare" => "true", "prepare_from" => [ "../x" ]))
+    assert_match(/names Gemfile.lock, which is not in the repository at the check's commit/, refused.call("prepare" => "true", "prepare_from" => [ "Gemfile.lock" ]))
+    spec = Env.resolve({ "rails" => ENVIRONMENTS["rails"].merge("prepare" => "true", "prepare_from" => [ "Gemfile" ]) }, "rails", read: read, read_prepared: at_commit)
+    assert_equal [ "true", { "Gemfile" => "g\n" } ], [ spec.prepare, spec.prepare_from ]
+  end
+
+  test "prepare runs in a new box before the source is in it, with only the prepare_from files, and a box kept for the next check is not prepared again" do
+    first = commit(@checkout, "Gemfile" => "g\n", "Gemfile.lock" => "l\n", "secret.txt" => "not for prepare\n")
+    publish("environments" => PREPARED, "commands" => { "tests" => { "run" => "test -f ../../prepared && test ! -e ../../leftover && echo suite-$BOX", "environment" => "rails" } })
+    git(@checkout, "push", "--quiet", "origin", "main")
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(first, key: "check-1"))
+    one = settle(machine, "check-1")
+    assert_equal "passed", one["state"], one["log"]
+    @server.add_command("c2", "run_check", check_arguments(first, key: "check-2"))
+    assert_equal "passed", settle(machine, "check-2")["state"]
+    box = File.join(@sandbox, "boxes", "box-1")
+    assert_equal 1, @provider.made
+    assert_equal "ran\n", File.read(File.join(box, "prepared")), "prepare ran once in the box, not for each check"
+    assert_equal %w[Gemfile Gemfile.lock], File.read(File.join(box, "seen")).split.sort, "the prepare_from files are the only repository files it could read"
+    assert_kind_of Numeric, one["environment"]["ready_seconds"]
+  end
+
+  test "prepare runs in every shard's box before its source is in it" do
+    @most = 3
+    first = commit(@checkout, "Gemfile" => "g\n", "Gemfile.lock" => "l\n")
+    git(@checkout, "push", "--quiet", "origin", "main")
+    sharded = { "rails" => PREPARED["rails"].merge("shards" => 3) }
+    publish("environments" => sharded, "commands" => { "tests" => { "run" => "test -f ../../prepared", "environment" => "rails" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(first, key: "check-1"))
+    ended = settle(machine, "check-1")
+    assert_equal "passed", ended["state"], ended["log"]
+    3.times { |i| assert_equal "ran\n", File.read(File.join(@sandbox, "boxes", "box-#{i + 1}", "prepared")) }
+  end
+
+  test "a prepare that fails in a sharded check ends it in plain words and the command never runs" do
+    @most = 3
+    first = commit(@checkout, "Gemfile" => "g\n", "Gemfile.lock" => "l\n")
+    failing = { "rails" => PREPARED["rails"].merge("prepare" => "echo bundle-said-no; exit 7", "shards" => 3) }
+    publish("environments" => failing, "commands" => { "tests" => { "run" => "echo suite-ran", "environment" => "rails" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(first, key: "check-1"))
+    ended = settle(machine, "check-1")
+    assert_equal "failed", ended["state"]
+    assert_includes ended["log"], "prepare failed: its exit status was 7"
+    refute_includes ended["log"], "suite-ran"
+  end
+
+  test "prepare_from is read at the check's commit, not at the base" do
+    reading = { "rails" => PREPARED["rails"].merge("prepare" => "cat Gemfile > ../../gemfile") }
+    publish("environments" => reading, "commands" => { "tests" => { "run" => "true", "environment" => "rails" } })
+    commit(@checkout, "Gemfile" => "base\n", "Gemfile.lock" => "base\n")
+    git(@checkout, "push", "--quiet", "origin", "main")
+    changed = commit_on(@checkout, "feature", "Gemfile" => "feature\n")
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(changed, key: "check-1"))
+    assert_equal "passed", settle(machine, "check-1")["state"]
+    assert_equal "feature\n", File.read(File.join(@sandbox, "boxes", "box-1", "gemfile"))
+  end
+
+  test "a prepare that fails ends the check in plain words with its output, keeps nothing, and the command never runs" do
+    @provider = KeepingDirectoryProvider.new(root: File.join(@sandbox, "boxes"))
+    first = commit(@checkout, "Gemfile" => "g\n", "Gemfile.lock" => "l\n")
+    failing = { "rails" => PREPARED["rails"].merge("prepare" => "echo bundle-said-no; exit 7") }
+    publish("environments" => failing, "commands" => { "tests" => { "run" => "echo suite-ran", "environment" => "rails" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(first, key: "check-1"))
+    ended = settle(machine, "check-1")
+    assert_equal "failed", ended["state"]
+    assert_match(/bundle-said-no\nprepare failed: its exit status was 7 .*the environment rails could not be made ready, the check's command was not run/m, ended["log"])
+    assert_no_match(/suite-ran/, ended["log"])
+    assert_empty @provider.kinds(:kept), "nothing kept"
+    assert_empty @provider.kept_keys
+    assert_equal [ [ :destroyed, "box-1" ] ], @provider.kinds(:destroyed), "the box is let go, not kept for the next check"
+    assert_equal 0, service.boxes.count
+  end
+
+  test "a provider that keeps a prepared state starts the next new box from it: prepare does not run again" do
+    @provider = KeepingDirectoryProvider.new(root: File.join(@sandbox, "boxes"))
+    @idle = 0 # no box is kept between checks, so the second is a new one
+    first = commit(@checkout, "Gemfile" => "g\n", "Gemfile.lock" => "l\n")
+    publish("environments" => { "rails" => PREPARED["rails"].merge("prepare" => "echo prepared-$BOX") }, "commands" => { "tests" => { "run" => "echo suite", "environment" => "rails" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(first, key: "check-1"))
+    one = settle(machine, "check-1")
+    @server.add_command("c2", "run_check", check_arguments(first, key: "check-2"))
+    two = settle(machine, "check-2")
+    assert_equal %w[passed passed], [ one["state"], two["state"] ]
+    assert_match(/prepared-box-1/, one["log"])
+    assert_no_match(/prepared-/, two["log"], "the second box started from the kept state")
+    assert_equal 2, @provider.made, "two boxes"
+    assert_equal 1, @provider.kinds(:kept).size
+    assert_equal [ [ :from_kept, "box-2" ] ], @provider.kinds(:from_kept)
+    changed = commit(@checkout, "Gemfile.lock" => "l-changed\n")
+    @server.add_command("c3", "run_check", check_arguments(changed, key: "check-3"))
+    assert_equal "passed", settle(machine, "check-3")["state"]
+    assert_equal 2, @provider.kinds(:kept).size, "another prepare_from content is another state"
+    assert_equal 2, @provider.kept_keys.uniq.size
+  end
+
+  test "a provider without a keep method runs prepare in every new box" do
+    @idle = 0
+    first = commit(@checkout, "Gemfile" => "g\n", "Gemfile.lock" => "l\n")
+    publish("environments" => { "rails" => PREPARED["rails"].merge("prepare" => "echo prepared-$BOX") }, "commands" => { "tests" => { "run" => "echo suite", "environment" => "rails" } })
+    assert_not @provider.respond_to?(:keep)
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(first, key: "check-1"))
+    one = settle(machine, "check-1")
+    @server.add_command("c2", "run_check", check_arguments(first, key: "check-2"))
+    two = settle(machine, "check-2")
+    assert_equal %w[passed passed], [ one["state"], two["state"] ]
+    assert_equal 2, @provider.made
+    assert_match(/prepared-box-1/, one["log"])
+    assert_match(/prepared-box-2/, two["log"])
+    assert_equal 2, @provider.kinds(:made).size
+    assert_equal %w[box-1 box-2], @provider.kinds(:destroyed).map(&:last).sort
+  end
+
+  test "an environment with no prepare is as it was: nothing is put in the box before the source" do
+    first = commit(@checkout, "Gemfile" => "g\n")
+    publish("environments" => ENVIRONMENTS, "commands" => { "tests" => { "run" => "test ! -e ../prepare", "environment" => "rails" } })
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(first, key: "check-1"))
+    assert_equal "passed", settle(machine, "check-1")["state"]
+  end
+
   private
 
   def service

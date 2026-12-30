@@ -475,10 +475,19 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
       cpus: 8
       memory: 16                                     # GB
       shards: 8                                      # optional, 1 by default: the check's command runs in this many boxes at once
+      prepare: bundle install                        # run once in a new box, after the image is up and `with` answers, before the commit's source is in it
+      prepare_from: [ Gemfile, Gemfile.lock ]        # the files it may read (at the check's commit): the only ones of the repository in the box then
   commands:
     tests: { run: bin/rails test, environment: rails }
     deploy: bin/deploy                               # a string, as ever: no environment, runs on the machine
   ```
+
+  **`prepare`** (a command, a string like `run`) is what a box needs done that does not depend on the commit under test: `bundle install` from the Gemfile.lock, warming caches. It runs in a
+  new box with the files `prepare_from` names (paths of the repository, read at the check's commit) and nothing else of the repository, before the source is put in and before any credential is on the box (the registry login is gone before anything of the
+  project runs); the check's command then no longer does it. Its output is the start of the check's log. A prepare that fails ends the check ("prepare failed: its exit status was N", with its output), keeps nothing and lets the box go: it is the
+  environment's problem, the check's command never ran. The key of a prepared state is a digest of the image's Dockerfile and build context, the `with:` images, `prepare`, the content of the `prepare_from` files, `cpus`, `memory` and the provider's name.
+  A provider that can keep a prepared state (the optional `keep(spec, box)` of `Provider`; `make` then starts a new box for the same key from it) reuses it, so `prepare` is not run again: the `docker` provider commits the prepared container as a local image
+  `gembani-prepared:<key>` (the newest 3 of an environment are kept) and the `digitalocean` provider keeps none, running `prepare` on each new droplet (a box kept idle for the same key is reused as before). The `check` event is unchanged: `ready_seconds` includes the prepare.
 
   A command is a string or a map with `run` and `environment`. An environment the file does not declare, a key it does not know or a missing Dockerfile refuses that check in plain
   words, and nothing is started. The file names no provider, price, token or host: the machine does. It is only for a machine that switches it on, `GEMBANI_ENVIRONMENTS=docker` in
