@@ -5590,9 +5590,19 @@ module Gembani
       end
 
       # What a box is made from.
-      Spec = Struct.new(:name, :dockerfile, :path, :with, :cpus, :memory, keyword_init: true) do
+      Spec = Struct.new(:name, :dockerfile, :path, :with, :cpus, :memory, :repository, :context, keyword_init: true) do
+        # The Dockerfile's digest, and with a build context (the files it COPYs) that too: an unchanged one is the same image.
         def sha256
-          Digest::SHA256.hexdigest(dockerfile)
+          return Digest::SHA256.hexdigest(dockerfile) if context.to_h.empty?
+
+          Digest::SHA256.hexdigest([ dockerfile, *context.sort.map { |file, text| "#{file}\0#{Digest::SHA256.hexdigest(text)}" } ].join("\0"))
+        end
+
+        # What `docker build -` is given: the Dockerfile alone, or a tar of it and its context.
+        def build_input
+          return dockerfile if context.to_h.empty?
+
+          Environments.tar({ "Dockerfile" => dockerfile }.merge(context))
         end
 
         # Boxes with the same signature are interchangeable.
@@ -5603,7 +5613,7 @@ module Gembani
 
       # The environment `name` of a factory.yml's `environments:` (`declared`, as read), as a Spec. `read` gives the
       # text of a file of the repository, at the same commit as factory.yml was read from (nil: there is none).
-      def self.resolve(declared, name, read:)
+      def self.resolve(declared, name, read:, repository: nil)
         declared = {} unless declared.is_a?(Hash)
         entry = declared[name]
         if entry.nil?
@@ -5635,7 +5645,45 @@ module Gembani
 
           raise Refused, "`#{key}` of the environment #{name} must be a number above 0 and at most #{most}#{' (GB)' if key == 'memory'}"
         end
-        Spec.new(name: name, dockerfile: text, path: path, with: with, cpus: entry["cpus"], memory: entry["memory"])
+        Spec.new(name: name, dockerfile: text, path: path, with: with, cpus: entry["cpus"], memory: entry["memory"], repository: repository,
+                 context: context_of(text, read))
+      end
+
+      CONTEXT_BYTES = 5 * 1024 * 1024
+
+      # The build context: only the files of the repository the Dockerfile COPYs or ADDs by name (a Gemfile, say), never
+      # the source tree and nothing that is not named. A source that is not a plain file of the repository is left out.
+      def self.context_of(dockerfile, read)
+        files = {}
+        dockerfile.gsub(/\\\s*\n/, " ").each_line do |line|
+          next unless (rest = line[/\A\s*(?:COPY|ADD)\s+(.*)/i, 1])
+
+          words = begin
+            rest.strip.start_with?("[") ? JSON.parse(rest) : rest.split
+          rescue JSON::ParserError
+            rest.split
+          end
+          words.reject { |word| word.to_s.start_with?("--") }[0..-2].to_a.each do |source|
+            next if source.empty? || source.bytesize > 100 || source.start_with?("/") || source.match?(/[*?\[\0]|\A[a-z]+:\/\//) || source.split("/").any? { |part| part == ".." || part == "." || part.empty? }
+            next if files.key?(source) || (text = read.call(source)).nil?
+
+            files[source] = text
+          end
+        end
+        files.sum { |_, text| text.bytesize } > CONTEXT_BYTES ? {} : files
+      end
+
+      # A tar (ustar) of the files, in a fixed order with no times or owners, so the same files are the same bytes.
+      def self.tar(files)
+        out = "".b
+        files.sort.each do |name, text|
+          text = text.b
+          raw = (name.b[0, 100].ljust(100, "\0") + "0000644\0" + "0000000\0" + "0000000\0" + format("%011o\0", text.bytesize) + "00000000000\0" +
+                 "        " + "0" + "".ljust(100, "\0") + "ustar\0" + "00").b.ljust(512, "\0")
+          raw[148, 8] = format("%06o\0 ", raw.bytes.sum)
+          out << raw << text << ("\0" * ((512 - text.bytesize % 512) % 512))
+        end
+        out << ("\0" * 1024)
       end
 
       # The name a `with` image is reached by from the box: postgres:16 is `postgres`.
@@ -5707,6 +5755,11 @@ module Gembani
       class Box
         # What makes boxes interchangeable (Spec#signature): set by the provider that made it.
         attr_accessor :signature
+
+        # Lines for the output of the check the box is made for (a cache that could not be used).
+        def notes
+          @notes ||= []
+        end
 
         # What the check's event names the box by.
         def id
@@ -5970,6 +6023,7 @@ module Gembani
 
           box = new_box(name, idle)
           box.signature = spec.signature
+          box.notes.concat(take_notes)
           box.wait_ready
           box
         rescue Failed
@@ -6014,6 +6068,11 @@ module Gembani
           name
         end
 
+        # What was to be said of making the box (a cache that could not be used): taken once, for the check's output.
+        def take_notes
+          []
+        end
+
         private
 
         # The cpus and memory a box is limited to.
@@ -6035,7 +6094,7 @@ module Gembani
           @building.synchronize do
             _, there = call("image", "inspect", tag)
             unless there
-              out, ok = call("build", "--tag", tag, "--label", "#{LABEL}=#{@owner}", "-", input: spec.dockerfile, timeout: 3600)
+              out, ok = call("build", "--tag", tag, "--label", "#{LABEL}=#{@owner}", "-", input: spec.build_input, timeout: 3600)
               raise Failed, "docker could not build #{spec.path}: #{MachineRole.cut(out.lines.last(12).join.strip, 1200)}" unless ok
             end
           end
@@ -6231,6 +6290,91 @@ module Gembani
         end
       end
 
+      # DigitalOcean's Container Registry as the cache of built images: the names, the credential and the pruning. What
+      # goes over ssh to the droplet (login, pull, buildx, push) is RemoteDocker's. The credential is the machine's own
+      # API token (the registry takes it as both user and password): it is held here, handed to `docker login` over ssh's
+      # stdin only, and scrubbed from every message that leaves this class.
+      class RegistryCache
+        HOST = "registry.digitalocean.com"
+        NAME = /\A[a-z0-9][a-z0-9-]{0,62}\z/.freeze
+        CACHE_TAG = "cache"
+        KEEP = 3
+        GC_EVERY = 86_400
+        TAG = /\Asha-\h{16}\z/.freeze
+
+        attr_reader :registry
+
+        def initialize(registry:, token:, api:, state:, keep: KEEP, clock: -> { Time.now }, say: ->(_) {})
+          @registry = registry
+          @token = token.to_s
+          @api = api
+          @state = state
+          @keep = keep
+          @clock = clock
+          @say = say
+        end
+
+        # For `docker login`'s stdin, nowhere else.
+        def secret
+          @token
+        end
+
+        # The repository of an environment: made of the repository and the environment, so two projects or two
+        # environments never share one (a short digest of the exact pair keeps what sanitising makes alike apart).
+        def repository(spec)
+          raw = [ spec.repository.to_s, spec.name.to_s ]
+          slug = raw.join("-").downcase.gsub(/[^a-z0-9._-]+/, "-").gsub(/-{2,}/, "-").gsub(/\A[^a-z0-9]+|[^a-z0-9]+\z/, "")
+          "#{slug[0, 60]}-#{Digest::SHA256.hexdigest(raw.join("\0"))[0, 8]}"
+        end
+
+        def reference(spec)
+          "#{HOST}/#{@registry}/#{repository(spec)}"
+        end
+
+        # The tag of the built image: of the Dockerfile's and build context's digest.
+        def tag(spec)
+          "sha-#{spec.sha256[0, 16]}"
+        end
+
+        def scrub(text)
+          @token.empty? ? text.to_s : text.to_s.gsub(@token, "[token]")
+        end
+
+        # Keeps the newest `keep` image tags of this environment's repository (never the cache's tag), deleting the rest
+        # through the API, and starts garbage collection at most once a day (what was deleted is only freed by it).
+        def prune(spec)
+          name = repository(spec)
+          base = "/v2/registry/#{@registry}/repositories/#{name}"
+          tags = @api.all("#{base}/tags", "tags").select { |each| each["tag"].to_s.match?(TAG) }
+          old = tags.sort_by { |each| each["updated_at"].to_s }.reverse.drop(@keep)
+          old.each do |each|
+            status, body = @api.request(:delete, "#{base}/tags/#{each['tag']}")
+            yield "registry cache not pruned: #{@api.said(status, body)}" unless [ 204, 404 ].include?(status)
+          end
+          collect unless old.empty? || collected_lately?
+        rescue Failed => error
+          yield scrub("registry cache not pruned: #{error.message}")
+        end
+
+        private
+
+        def collected_lately?
+          File.file?(marker) && @clock.call.to_i - File.read(marker).to_i < GC_EVERY
+        end
+
+        def collect
+          status, body = @api.request(:post, "/v2/registry/#{@registry}/garbage-collection", {})
+          return @say.call(scrub("digitalocean: registry garbage collection did not start: #{@api.said(status, body)}")) unless [ 200, 201, 202 ].include?(status)
+
+          FileUtils.mkdir_p(File.dirname(marker), mode: 0o700)
+          File.write(marker, @clock.call.to_i.to_s)
+        end
+
+        def marker
+          File.join(@state, "registry-gc-#{@registry}")
+        end
+      end
+
       # The second provider: a droplet per box, on DigitalOcean. A droplet is made from DigitalOcean's Docker image,
       # tagged `gembani` and `gembani-owner-<owner>`, with an ssh key this machine made for itself; once it answers over
       # ssh, what happens in it is Docker's own (RemoteDocker is Docker with every docker call made over ssh), so the
@@ -6255,7 +6399,8 @@ module Gembani
         TRANSIENT = /ssh: connect to host|Connection (refused|reset|closed|timed out)|kex_exchange_identification|Broken pipe|mux_client_/
 
         def initialize(owner:, token:, state:, api: nil, region: "fra1", size: nil, image: nil, max_age: 7200, idle: 300, ssh: "ssh",
-                       keygen: "ssh-keygen", clock: -> { Time.now }, sweep_every: 300, check_every: 60, poll: 3, ready: READY, say: ->(_) {})
+                       keygen: "ssh-keygen", clock: -> { Time.now }, sweep_every: 300, check_every: 60, poll: 3, ready: READY, say: ->(_) {},
+                       registry: "", registry_keep: RegistryCache::KEEP)
           @owner = owner
           @token = token.to_s
           @state = state
@@ -6273,6 +6418,7 @@ module Gembani
           @poll = poll
           @ready = ready
           @say = say
+          @cache = registry.to_s.empty? ? nil : RegistryCache.new(registry: registry, token: @token, api: @api, state: @state, keep: registry_keep, clock: clock, say: say)
           @held = {}
           @masters = {}
           @lock = Mutex.new
@@ -6309,7 +6455,7 @@ module Gembani
           begin
             ip = wait_active(id)
             droplet = Droplet.new(id, name, ip, began)
-            remote = RemoteDocker.new(owner: @owner, ssh: ssh_argv(ip), droplet: droplet, digitalocean: self)
+            remote = RemoteDocker.new(owner: @owner, ssh: ssh_argv(ip), droplet: droplet, digitalocean: self, cache: @cache)
             @masters[id] = control_path(ip)
             wait_ready(remote, name, began)
             box = remote.make(spec)
@@ -6375,6 +6521,11 @@ module Gembani
 
         def idle
           @idle
+        end
+
+        # A line for the machine's log (what a cache problem says).
+        def say(text)
+          @say.call(text)
         end
 
         # How long to wait before trying an ssh connection again (`attempt` from 0): longer each time.
@@ -6565,8 +6716,10 @@ module Gembani
 
         attr_reader :droplet, :digitalocean
 
-        def initialize(owner:, ssh:, droplet:, digitalocean:)
+        def initialize(owner:, ssh:, droplet:, digitalocean:, cache: nil)
           super(owner: owner)
+          @cache = cache
+          @notes = []
           @ssh = ssh
           @droplet = droplet
           @digitalocean = digitalocean
@@ -6582,8 +6735,14 @@ module Gembani
         end
 
         # A shell line run on the droplet, the same way.
-        def shell(text, timeout: 60, retries: RETRIES)
-          attempt(retries) { Environments.capture(remote(text), timeout: timeout) }
+        def shell(text, timeout: 60, retries: RETRIES, input: nil)
+          attempt(retries) { Environments.capture(remote(text), input: input, timeout: timeout) }
+        end
+
+        def take_notes
+          taken = @notes
+          @notes = []
+          taken
         end
 
         # A shell line run on the droplet.
@@ -6606,6 +6765,101 @@ module Gembani
 
         def limits(_spec)
           []
+        end
+
+        # With a registry: the image pulled when the registry has this Dockerfile's and context's digest, else built with
+        # BuildKit's registry cache and pushed. The credential is on the droplet only while this runs.
+        def image_for(spec)
+          return super unless @cache
+
+          tag = "#{IMAGE}:#{spec.sha256}"
+          @building.synchronize do
+            _, there = call("image", "inspect", tag)
+            build_with_cache(spec, tag) unless there
+          end
+          tag
+        end
+
+        def note(text)
+          line = @cache.scrub(text).gsub(/\s+/, " ").strip
+          @notes << line
+          @digitalocean.say(line)
+        end
+
+        def build_with_cache(spec, tag)
+          reference = @cache.reference(spec)
+          digest = "#{reference}:#{@cache.tag(spec)}"
+          logged = false
+          begin
+            logged = login
+            done = logged && pull(digest, tag)
+            unless done
+              cached = logged && builder && build_cached(spec, tag, reference, digest)
+              build_plain(spec, tag) unless cached
+              push(spec, digest) if cached
+            end
+          ensure
+            logout if logged
+          end
+        end
+
+        def login
+          out, ok = shell("IFS= read -r u && docker login #{RegistryCache::HOST} --username \"$u\" --password-stdin", input: "#{@cache.secret}\n#{@cache.secret}\n", timeout: 60)
+          return true if ok
+
+          note("registry cache not used: could not log in to #{RegistryCache::HOST}: #{MachineRole.cut(out.strip, 200)}; building without it")
+          false
+        end
+
+        # The credential does not stay on the droplet: a check's command never sees it.
+        def logout
+          out, ok = shell("docker logout #{RegistryCache::HOST}", timeout: 60)
+          raise Failed, @cache.scrub("could not remove the registry login from the droplet: #{MachineRole.cut(out.strip, 200)}") unless ok
+        end
+
+        def pull(digest, tag)
+          out, ok = call("pull", digest, timeout: 1800)
+          if ok
+            _, ok = call("tag", digest, tag)
+            return ok
+          end
+          note("registry cache not read: #{MachineRole.cut(out.strip, 200)}; building without it") unless out.match?(/manifest unknown|not found|name unknown|no such manifest/i)
+          false
+        end
+
+        BUILDER = "gembani-cache"
+
+        # The docker driver cannot export a registry cache: a builder of the docker-container driver is made once on the droplet.
+        def builder
+          _, there = call("buildx", "inspect", BUILDER)
+          return true if there
+
+          out, ok = call("buildx", "create", "--name", BUILDER, "--driver", "docker-container", timeout: 600)
+          note("registry cache not used: no BuildKit builder: #{MachineRole.cut(out.strip, 200)}; building without it") unless ok
+          ok
+        end
+
+        def build_cached(spec, tag, reference, digest)
+          cache = "#{reference}:#{RegistryCache::CACHE_TAG}"
+          out, ok = call("buildx", "build", "--builder", BUILDER, "--load", "--tag", tag, "--tag", digest, "--label", "#{LABEL}=#{@owner}",
+                         "--cache-from", "type=registry,ref=#{cache}", "--cache-to", "type=registry,ref=#{cache},mode=max", "-",
+                         input: spec.build_input, timeout: 3600)
+          return true if ok
+
+          note("registry cache not used: the build with it failed (#{MachineRole.cut(out.lines.last(3).join.strip, 200)}); building without it")
+          false
+        end
+
+        def build_plain(spec, tag)
+          out, ok = call("build", "--tag", tag, "--label", "#{LABEL}=#{@owner}", "-", input: spec.build_input, timeout: 3600)
+          raise Failed, @cache.scrub("docker could not build #{spec.path}: #{MachineRole.cut(out.lines.last(12).join.strip, 1200)}") unless ok
+        end
+
+        def push(spec, digest)
+          out, ok = call("push", digest, timeout: 1800)
+          return note("registry cache not written: could not push the image: #{MachineRole.cut(out.strip, 200)}") unless ok
+
+          @cache.prune(spec) { |text| note(text) }
         end
 
         def new_box(name, idle)
@@ -6743,6 +6997,7 @@ module Gembani
           begin
             stage
             @box, made = @service.boxes.acquire(@spec, cancelled: -> { @cancelled })
+            note(@box.notes.shift) until @box.notes.empty?
             began = Process.clock_gettime(Process::CLOCK_MONOTONIC)
             @in_box = @box.start_check(key, with: @spec.with)
             # How long the box took to be ready: made (or found kept), and the check's own place and its `with` images up.
@@ -6859,7 +7114,13 @@ module Gembani
           Docker.new(owner: owner)
         else
           # The token is the machine's own credential: read from machine.env only, never from the environment of a process.
+          registry = settings.value("DIGITALOCEAN_REGISTRY").to_s.strip
+          unless registry.empty? || registry.match?(RegistryCache::NAME)
+            say.call("GEMBANI_DIGITALOCEAN_REGISTRY=#{registry} is not a registry name (lowercase letters, digits and dashes): images are built on the box without a cache")
+            registry = ""
+          end
           DigitalOcean.new(owner: owner, token: settings.read["GEMBANI_DIGITALOCEAN_TOKEN"], state: File.join(state, "digitalocean"),
+                           registry: registry, registry_keep: [ whole.call("DIGITALOCEAN_REGISTRY_KEEP", RegistryCache::KEEP), 1 ].max,
                            region: settings.value("DIGITALOCEAN_REGION") || "fra1", size: settings.value("DIGITALOCEAN_SIZE"),
                            image: settings.value("DIGITALOCEAN_IMAGE"), max_age: [ whole.call("DIGITALOCEAN_MAX_AGE", 7200), 60 ].max,
                            idle: idle, say: say)
@@ -7942,7 +8203,7 @@ module Gembani
         else # a trial's factory.yml is a copy of a file; the files it names are read where its commands' repository is read
           [ Trials.environments_in(@trials.text(arguments["trial"])), ->(path) { @repositories.file_at_base(repository, base, path) } ]
         end
-        Environments.resolve(declared, wanted, read: read)
+        Environments.resolve(declared, wanted, read: read, repository: repository.to_s)
       rescue Environments::Refused => error
         raise Refused, "command #{name}: #{error.message}; the check was not run"
       end

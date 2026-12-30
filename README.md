@@ -488,7 +488,7 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
   **`GEMBANI_ENVIRONMENTS=digitalocean`** runs each box on a DigitalOcean droplet instead of on this machine (checks off a busy agent machine). `machine.env` also holds
   `GEMBANI_DIGITALOCEAN_TOKEN` (an API token; read from `machine.env` only, never from the environment, never logged, never in an event, an argument, a droplet's user data or anything
   sent to the server), `GEMBANI_DIGITALOCEAN_REGION` (`fra1`), optionally `GEMBANI_DIGITALOCEAN_SIZE` (forces a size), `GEMBANI_DIGITALOCEAN_IMAGE` (a droplet image slug, instead of
-  DigitalOcean's `docker-24-04`) and `GEMBANI_DIGITALOCEAN_MAX_AGE` (seconds a droplet may live at most, 7200); `GEMBANI_ENVIRONMENTS_IDLE` and `_MOST` mean what they mean for docker.
+  DigitalOcean's `docker-24-04`) and `GEMBANI_DIGITALOCEAN_MAX_AGE` (seconds a droplet may live at most, 7200); optionally `GEMBANI_DIGITALOCEAN_REGISTRY` (the name of your DigitalOcean Container Registry; see "A registry cache for built images" below) and `GEMBANI_DIGITALOCEAN_REGISTRY_KEEP` (image tags kept per environment, 3); `GEMBANI_ENVIRONMENTS_IDLE` and `_MOST` mean what they mean for docker.
   The size is the smallest CPU-Optimized (`c-*`) size in the region, read from `/v2/sizes`, with at least the environment's `cpus` vCPUs and `memory` GB (8 and 16 gives `c-8`); when
   none has, the check says so and nothing is made (with no c-* size in the region at all, it names the regions where the account has them). A droplet carries the tags `gembani` and `gembani-owner-<owner>`, is made with an ssh key this machine generated for itself
   (`digitalocean/digitalocean_ed25519` beside its state file, mode 0600, registered once with the account and found again by its public key), and once it answers over ssh Docker
@@ -496,6 +496,17 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
   as tar over ssh, all through one multiplexed ssh connection per droplet (a control socket in `digitalocean/ctl`, closed with `ssh -O exit` when the droplet is deleted); the droplet's first-boot
   user data lifts DigitalOcean's `ufw limit ssh` (`ufw allow 22/tcp`, nothing else opened), and the box is made only after Docker answers, cloud-init is done and Docker answers again; ssh does not check the droplet's host key (its address is new each time). It is reported as `{provider: "digitalocean"}` while the token and region work, and each
   check's `environment.box` is the droplet's id.
+
+  **A registry cache for built images** (optional). Every droplet is new, so every box would build its environment's image from nothing. With `GEMBANI_DIGITALOCEAN_REGISTRY=<name>`
+  in `machine.env`, the droplet builds with BuildKit's registry cache (`docker buildx build --load --cache-from type=registry,ref=... --cache-to type=registry,ref=...,mode=max`) against
+  `registry.digitalocean.com/<name>/<repository>-<environment>-<hash>` (sanitised, with a digest of the exact pair, so two projects or two environments never share one), and pushes the built
+  image under a tag of the digest of the Dockerfile and its build context, so an unchanged one is only pulled by the next droplet. The build context is only the files the Dockerfile
+  `COPY`s or `ADD`s by name (a Gemfile, say), never the source tree; put the slow, rarely changing steps before them, and only a change to those files rebuilds what follows. The `with:` images are pulled as always.
+  Unset, an image is built on the box as before. The droplet logs in with the machine's own `GEMBANI_DIGITALOCEAN_TOKEN` (the registry takes it as user and password), passed over ssh's stdin to
+  `docker login --password-stdin`, never as an argument of the ssh command; it is `docker logout`-ed before the check's command runs, and every message that could hold it is scrubbed. A cache that cannot be read or
+  written (no registry, refused, full) is one line in the machine's log and in the check's output, and the build goes on without it: it never fails a check. After a push, the newest
+  `GEMBANI_DIGITALOCEAN_REGISTRY_KEEP` (3) tags of that environment are kept and older ones deleted through the API, and DigitalOcean's garbage collection is started at most once a day.
+
 
   **Cost.** A droplet is billed by the second from its creation until it is deleted (a powered-off one too). What keeps that bounded: a box is deleted `GEMBANI_ENVIRONMENTS_IDLE`
   seconds after its last check; no droplet is given another check near the age limit and none lives past `GEMBANI_DIGITALOCEAN_MAX_AGE`; and a sweep deletes every droplet tagged with
@@ -771,7 +782,7 @@ this way.
 
 `GEMBANI_URL` and `GEMBANI_TOKEN` override the machine's file; `GEMBANI_ENV`, `GEMBANI_SOURCE`,
 `GEMBANI_PREVIEWS` and `GEMBANI_CHECKOUTS` name other places for the file, the source copies, the previews and the
-checkouts. `GEMBANI_ENVIRONMENTS` (`docker` or `digitalocean`), `GEMBANI_ENVIRONMENTS_IDLE` and `GEMBANI_ENVIRONMENTS_MOST` (2.28) are read from the environment or `machine.env`; `GEMBANI_DIGITALOCEAN_TOKEN` only from `machine.env`, with `_REGION`, `_SIZE`, `_IMAGE` and `_MAX_AGE`.
+checkouts. `GEMBANI_ENVIRONMENTS` (`docker` or `digitalocean`), `GEMBANI_ENVIRONMENTS_IDLE` and `GEMBANI_ENVIRONMENTS_MOST` (2.28) are read from the environment or `machine.env`; `GEMBANI_DIGITALOCEAN_TOKEN` only from `machine.env`, with `_REGION`, `_SIZE`, `_IMAGE`, `_MAX_AGE`, `_REGISTRY` and `_REGISTRY_KEEP`.
 
 ## The old name
 

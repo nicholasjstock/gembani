@@ -349,9 +349,151 @@ class DigitalOceanEnvironmentTest < MachineEnvironmentsTest
     droplet["networks"]["v4"].first["ip_address"]
   end
 
-  def build(token: FakeDigitalOcean::TOKEN, region: "fra1", size: nil, poll: 0.01)
+  # --- the registry cache ---
+
+  RSPEC = Env::Spec.new(name: "rails", repository: "acme/lab", dockerfile: "FROM ruby:3\nCOPY Gemfile Gemfile.lock ./\n", path: "x.Dockerfile", with: [ "postgres:16" ], cpus: 8, memory: 16,
+                        context: { "Gemfile" => "source 'x'\n", "Gemfile.lock" => "GEM\n" })
+
+  def docker_lines
+    File.readlines(File.join(@ssh_root, "ssh.log")).map { |line| line.strip.delete("\\") }.select { |line| line.include?("docker ") }
+  end
+
+  def secret_everywhere
+    files = Dir[File.join(@ssh_root, "**", "*")].select { |file| File.file?(file) && !file.end_with?("credential") }
+    files.select { |file| File.binread(file).include?(FakeDigitalOcean::TOKEN) }
+  end
+
+  test "without the setting an image is built on the box as before: no registry, no buildx, no login" do
+    @provider.make(SPEC).destroy
+    assert_empty docker_lines.grep(/buildx|login|logout|push|pull/)
+    assert_equal 1, docker_lines.grep(/docker build /).size
+    assert_empty @api.calls(nil, %r{/v2/registry})
+  end
+
+  test "with the setting the image is built with BuildKit's registry cache, loaded, tagged with the digest and pushed; login is over stdin and gone before the check" do
+    provider = build(registry: "acme")
+    box = provider.make(RSPEC)
+    ref = "registry.digitalocean.com/acme/#{provider.instance_variable_get(:@cache).repository(RSPEC)}"
+    line = docker_lines.grep(/buildx build/).first
+    assert_includes line, "--cache-from type=registry,ref=#{ref}:cache"
+    assert_includes line, "--cache-to type=registry,ref=#{ref}:cache,mode=max"
+    assert_includes line, "--load"
+    assert_match(/--tag #{Regexp.escape(ref)}:sha-\h{16}/, line)
+    assert_match(%r{docker push #{Regexp.escape(ref)}:sha-\h{16}}, docker_lines.grep(/docker push/).first)
+    assert_equal 1, docker_lines.grep(/docker login/).size
+    assert_equal 1, docker_lines.grep(/docker logout/).size
+    assert_operator docker_lines.index { |each| each.include?("docker logout") }, :<, docker_lines.index { |each| each.include?("docker run") }, "logged out before any box runs"
+    refute File.exist?(File.join(@ssh_root, Dir.children(@ssh_root).find { |each| each.start_with?("203.") }, "credential")), "no credential left on the droplet"
+    assert_empty @said.grep(/registry cache not/)
+    box.destroy
+  end
+
+  test "the token is on no argv, no environment, no log, no output, no file of the droplet, and no message" do
+    provider = build(registry: "acme")
+    ENV["FAKE_REGISTRY_FAIL"] = "push"
+    box = provider.make(RSPEC)
+    box.start_check("k1", with: [])
+    local = File.join(@sandbox, "log")
+    box.run("env", env: {}, chdir: ".", log: local) rescue nil
+    [ File.read(File.join(@ssh_root, "ssh.log")), @said.join("\n"), box.notes.join("\n") ].each { |text| refute_includes text, FakeDigitalOcean::TOKEN }
+    assert_empty secret_everywhere
+    refute_includes provider.instance_variable_get(:@cache).scrub("x #{FakeDigitalOcean::TOKEN} y"), FakeDigitalOcean::TOKEN
+    box.destroy
+  ensure
+    ENV.delete("FAKE_REGISTRY_FAIL")
+  end
+
+  test "an image the registry has is only pulled: no build, and the second droplet reuses the first's" do
+    build(registry: "acme").make(RSPEC).destroy
+    File.delete(File.join(@ssh_root, "ssh.log"))
+    FileUtils.rm_rf(Dir[File.join(@ssh_root, "203.*")])
+    build(registry: "acme").make(RSPEC).destroy
+    assert_equal 1, docker_lines.grep(/docker pull/).size
+    assert_empty docker_lines.grep(/buildx build|docker build/)
+    assert_equal 1, docker_lines.grep(/docker logout/).size
+  end
+
+  test "a changed context is another digest, so a changed Gemfile.lock rebuilds, with the old cache read" do
+    build(registry: "acme").make(RSPEC).destroy
+    changed = RSPEC.dup
+    changed.context = RSPEC.context.merge("Gemfile.lock" => "GEM\n  new\n")
+    refute_equal RSPEC.sha256, changed.sha256
+    FileUtils.rm_rf(Dir[File.join(@ssh_root, "203.*")])
+    build(registry: "acme").make(changed).destroy
+    assert_equal 2, docker_lines.grep(/buildx build/).size
+    assert_match(/\Ahit /, File.readlines(File.join(@ssh_root, "cache.log")).last)
+  end
+
+  test "a cache that cannot be read, written or logged into is said in one line, on the machine log and the check's output, and the build goes on" do
+    { "login" => /could not log in/, "pull" => /registry cache not read/, "cache" => /the build with it failed/, "push" => /registry cache not written/ }.each do |failing, words|
+      FileUtils.rm_rf(Dir[File.join(@ssh_root, "*")])
+      @said.clear
+      ENV["FAKE_REGISTRY_FAIL"] = failing
+      box = build(registry: "acme").make(RSPEC)
+      assert_equal 1, box.notes.grep(words).size, failing
+      assert_equal 1, @said.grep(words).size, failing
+      assert_equal 1, box.notes.size, "one line: #{box.notes.inspect}"
+      assert docker_lines.grep(/docker (buildx )?build/).any?, "an image was built: #{failing}"
+      box.destroy
+    end
+  ensure
+    ENV.delete("FAKE_REGISTRY_FAIL")
+  end
+
+  test "a cache problem shows on the check's own output and never fails the check" do
+    ENV["FAKE_REGISTRY_FAIL"] = "pull,cache"
+    service = Env::Service.new(build(registry: "acme"), idle: 60, most: 1)
+    box, = service.boxes.acquire(RSPEC, cancelled: -> { false })
+    assert_operator box.notes.size, :>=, 1
+    box.destroy
+  ensure
+    ENV.delete("FAKE_REGISTRY_FAIL")
+  end
+
+  test "names: two repositories or two environments never share a repository of the registry, and the name is a safe one" do
+    cache = build(registry: "acme").instance_variable_get(:@cache)
+    names = [ [ "acme/lab", "rails" ], [ "acme/lab", "probe" ], [ "other/lab", "rails" ], [ "acme-lab", "rails" ], [ "acme/lab-rails", "x" ], [ "acme/lab", "Rails!" ] ].map do |repository, environment|
+      cache.repository(Env::Spec.new(name: environment, repository: repository, dockerfile: ""))
+    end
+    assert_equal names.uniq, names
+    names.each { |name| assert_match(/\A[a-z0-9][a-z0-9._-]{0,80}\z/, name) }
+  end
+
+  test "pruning keeps the newest tags of the environment's repository, not the cache's tag, and starts garbage collection once a day" do
+    provider = build(registry: "acme", keep: 2)
+    name = provider.instance_variable_get(:@cache).repository(RSPEC)
+    5.times { |each| @api.registry_tag(name, "sha-#{format('%016x', each)}", @now - (5 - each) * 3600) }
+    @api.registry_tag(name, "cache", @now - 99 * 3600)
+    provider.make(RSPEC).destroy
+    assert_equal [ "#{name}:sha-0000000000000000", "#{name}:sha-0000000000000001", "#{name}:sha-0000000000000002" ].sort, @api.deleted_tags.sort
+    assert_equal 1, @api.calls("POST", /garbage-collection/).size
+    FileUtils.rm_rf(Dir[File.join(@ssh_root, "203.*")])
+    @api.registry_tag(name, "sha-00000000000000ff", @now - 3600)
+    provider.make(RSPEC.dup.tap { |each| each.context = { "Gemfile" => "other" } }).destroy
+    assert_equal 1, @api.calls("POST", /garbage-collection/).size, "not again within a day"
+    @now += 90_000
+    @api.registry_tag(name, "sha-00000000000000fe", @now - 100)
+    build(registry: "acme", keep: 1).make(RSPEC.dup.tap { |each| each.context = { "Gemfile" => "third" } }).destroy
+    assert_equal 2, @api.calls("POST", /garbage-collection/).size
+  end
+
+  test "the build context is the files the Dockerfile COPYs, tarred the same way every time, and nothing else" do
+    files = { "Gemfile" => "a", "Gemfile.lock" => "b" }
+    read = ->(path) { files[path] }
+    context = Env.context_of("FROM x\nCOPY --chown=1:1 Gemfile Gemfile.lock ./\nCOPY . /src\nCOPY ../x /y\nADD https://e/x.tgz /z\nCOPY nothing /n\n", read)
+    assert_equal files, context
+    assert_empty Env.context_of("FROM x\nRUN true\n", read)
+    tar = Env.tar(context.merge("Dockerfile" => "FROM x\n"))
+    assert_equal tar, Env.tar(context.merge("Dockerfile" => "FROM x\n"))
+    out, ok = Env.capture([ "tar", "-tf", "-" ], input: tar)
+    assert ok, out
+    assert_equal %w[Dockerfile Gemfile Gemfile.lock], out.split.sort
+  end
+
+  def build(token: FakeDigitalOcean::TOKEN, region: "fra1", size: nil, poll: 0.01, registry: "", keep: 3)
     @state = File.join(@sandbox, "state", "digitalocean")
     Droplet.new(owner: "o1", token: token, state: @state, api: Env::DigitalOceanAPI.new(token: token, base: @api.url), region: region, size: size, idle: 60,
-                ssh: File.expand_path("../support/fake_ssh", __dir__), clock: -> { @now }, poll: poll, say: ->(line) { @said << line })
+                ssh: File.expand_path("../support/fake_ssh", __dir__), clock: -> { @now }, poll: poll, say: ->(line) { @said << line },
+                registry: registry, registry_keep: keep)
   end
 end
