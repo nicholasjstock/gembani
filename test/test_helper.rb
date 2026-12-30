@@ -6,6 +6,7 @@ require "open3"
 require "rbconfig"
 require "socket"
 require "tmpdir"
+require_relative "support/test_report" # tells bin/test how each test ended (only when bin/test asked)
 
 ROOT = File.expand_path("..", __dir__)
 PROGRAM = File.join(ROOT, "bin/gembani")

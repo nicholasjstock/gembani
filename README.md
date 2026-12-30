@@ -867,7 +867,24 @@ bin/test test/integration/factory_preview_test.rb # only these files (or directo
 GEMBANI_TEST_WORKERS=1 bin/test                   # one after another
 GEMBANI_TEST_WORKERS=4 bin/test                   # four at a time
 ruby test/integration/factory_preview_test.rb     # one file, as plain minitest
+FACTORY_SHARD=2 FACTORY_SHARDS=4 bin/test         # only the second of four shares of the files, balanced by test/shard-times.json
+FACTORY_SHARD=2 FACTORY_SHARDS=4 bin/test --list  # which files that is
+bin/test --write-times shard1/test-report.json shard2/test-report.json ...   # rewrite test/shard-times.json from one run's reports
 ```
+
+Workers default to the box's cpus (the cgroup's `cpu.max` quota where there is one, else the processors). With
+`FACTORY_SHARD` and `FACTORY_SHARDS` and no file named, a shard holds each file once: longest first, each to the shard with
+the fewest seconds so far, by the seconds in `test/shard-times.json` (a file it lacks counts as the median); a test file that
+loads another (`require_relative "machine_environments_test"`) goes in the same shard as it. A shard given no file reports
+no tests and exits 0.
+
+Every run writes `test-report.json` and `test-report.md` into `$FACTORY_OUT/test-report/` when `FACTORY_OUT` is set, else
+`tmp/test-report/` (git-ignored): the commit, when, command, seed, workers, totals (runs, assertions, failures, errors,
+skips, seconds), the seconds of each file, and every test (class, name, file, line, seconds, result `pass`, `fail`, `error`
+or `skip`, and for the last three the whole message, with the backtrace of a failure or error). A file that dies without a
+result is an error in it. The `.md` has the totals in one line, every failure and error whole with the command that runs it
+alone, and the slowest tests and files. Each test file writes its own tests (`test/support/test_report.rb`, loaded by
+test_helper.rb, where `bin/test` says by `GEMBANI_TEST_REPORT_FILE`); `bin/test` gathers them.
 
 Each file's output is printed whole when it ends, in file order, then one summary line and the slowest files; the exit
 status is non-zero if any file failed or crashed. The slowest files start first, by the times of the last full run
