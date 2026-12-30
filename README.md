@@ -538,7 +538,8 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
   - *Files.* The scratch clones go in as a tar unpacked by an exec, `$FACTORY_OUT` comes back as a tar, both in parts of at most 8 MiB (a setting of the provider, not of the project:
     DigitalOcean's gateway answers 503 to a single upload that takes about a minute). Each part is sent again, after a short wait, on a 429, 500, 502, 503 or 504; the parts are joined in the box.
   - *Source, not history.* A box gets each clone's files and a shallow `.git` of only that commit (the clone is made as for the other providers, then its `.git` is replaced by a depth-1 fetch of the
-    commit), so `git rev-parse HEAD` and `git status` answer in the box as they do here, but there are no other commits and no `origin` branches to diff against. This is for the microvm provider only: docker and
+    commit), so `git rev-parse HEAD` and `git status` answer in the box as they do here, but there are no other commits to diff against. A commit on origin's base branch (read in the machine's
+    clone) has that branch, and `origin/HEAD`, at the commit itself, so `git merge-base --is-ancestor HEAD origin/HEAD` answers as it does here; any other has no `origin` branch. This is for the microvm provider only: docker and
     digitalocean boxes keep the whole clone.
   - *Timing.* The check's log has a `timing:` line for each part: `staging`, `packing`, `upload` (bytes, seconds, pieces) and `unpack` of each directory put in the box, `prepare` when it ran,
     `command` and `fetching out`, beside the line that says whether the box was made or started from a checkpoint (a hit or a miss).
@@ -547,6 +548,12 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
   - *Running vCPUs.* An account runs at most so many vCPUs at once (10 on a new one; DigitalOcean says it only when it refuses a create), set by
     `GEMBANI_MICROVM_VCPUS` (10): a check's shards run in waves that fit (8 shards of 2 vCPUs are 5, then 3), and a create refused for that limit (another check's boxes, another
     machine's) waits and is asked again. An answer of 429 (too many requests) is waited out (its `Retry-After`, else 1, 2, 4... seconds) and asked again, for two minutes at most.
+  - *The queue.* The machine counts the vCPUs of its own MicroVMs: a box that would pass the most waits its turn, with no deadline (stopping the check stops the wait), until a box of
+    this machine ends; a box kept idle for another environment is let go to make room. So a second check that finds the account full waits for the first instead of failing.
+  - *Droplets beside them.* `GEMBANI_MICROVM_OVERFLOW=digitalocean` makes a box a droplet (the `digitalocean` provider, with its `GEMBANI_DIGITALOCEAN_*` settings) when it finds
+    the queue full: `GEMBANI_MICROVM_QUEUE` boxes already waiting (default one wave, as many as the account runs at once), or DigitalOcean refusing a MicroVM for the limit
+    (another machine's boxes). The box's log says so. Measured with Lab's suite in 5 shards of 2 vCPU/4 GB: about 200 s a shard in a MicroVM, 230-330 s on a `c-4` droplet,
+    435-785 s on a `c-2` (a droplet the box's own size leaves the box and its `with` images no room): set `GEMBANI_DIGITALOCEAN_SIZE=c-4` for such boxes.
   - *Limits.* The token is in the Authorization header and nowhere else: not in an exec, a file of the box, the box's environment or a log. MicroVMs carry the tags `gembani` and
     `gembani-owner-<owner>` and are swept like droplets. They have no public address (`ingress: false`) and reach out through DigitalOcean's NAT. Not measured against DigitalOcean yet: how
     long a box takes from a hit and from a miss (the check's `ready_seconds` and log say it).
@@ -836,7 +843,7 @@ this way.
 
 `GEMBANI_URL` and `GEMBANI_TOKEN` override the machine's file; `GEMBANI_ENV`, `GEMBANI_SOURCE`,
 `GEMBANI_PREVIEWS` and `GEMBANI_CHECKOUTS` name other places for the file, the source copies, the previews and the
-checkouts. `GEMBANI_ENVIRONMENTS` (`docker`, `digitalocean` or `microvm`), `GEMBANI_ENVIRONMENTS_IDLE` and `GEMBANI_ENVIRONMENTS_MOST` (2.28) are read from the environment or `machine.env`; `GEMBANI_DIGITALOCEAN_TOKEN` only from `machine.env`, with `_REGION`, `_SIZE`, `_IMAGE`, `_MAX_AGE`, `_REGISTRY` and `_REGISTRY_KEEP`; `GEMBANI_MICROVM_REGION` and `GEMBANI_MICROVM_CHECKPOINTS_KEEP`.
+checkouts. `GEMBANI_ENVIRONMENTS` (`docker`, `digitalocean` or `microvm`), `GEMBANI_ENVIRONMENTS_IDLE` and `GEMBANI_ENVIRONMENTS_MOST` (2.28) are read from the environment or `machine.env`; `GEMBANI_DIGITALOCEAN_TOKEN` only from `machine.env`, with `_REGION`, `_SIZE`, `_IMAGE`, `_MAX_AGE`, `_REGISTRY` and `_REGISTRY_KEEP`; `GEMBANI_MICROVM_REGION`, `GEMBANI_MICROVM_CHECKPOINTS_KEEP`, `GEMBANI_MICROVM_VCPUS`, `GEMBANI_MICROVM_OVERFLOW` and `GEMBANI_MICROVM_QUEUE`.
 
 ## The old name
 
