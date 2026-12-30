@@ -839,11 +839,62 @@ this way.
 | `the disk is low` | Free space: clones, worktrees, installed dependencies and `gembani checkout remove` copies. |
 | `checkout` says the commit was not pushed in time | Check `work` runs on the machine that holds it, then ask again (`GEMBANI_PUSH_WAIT` waits longer). |
 
+## Agents in boxes (2.30)
+
+With `GEMBANI_AGENT_BOXES` set, `gembani work` runs each job's agent CLI (`claude`) in a box it makes for that job, not on the machine itself: a DigitalOcean droplet or a local Docker container.
+The machine stays the standing machine. It keeps the clones, the `gh` login and the machine token, and does every fetch, push and PR write as before. Lab and the wire do not change, except that
+the machine reports `agent_boxes` (the provider's name) among its capabilities. With the setting unset, agents run on the machine exactly as before.
+
+**Settings** (in `machine.env`, and only there, as the DigitalOcean token is):
+
+| Setting | |
+| --- | --- |
+| `GEMBANI_AGENT_BOXES` | `digitalocean` or `docker`. `microvm` is refused in words: a MicroVM's exec is cut at 40 seconds and does not stream. |
+| `GEMBANI_CLAUDE_TOKEN` | the one credential the box gets: a token from `claude setup-token`. |
+| `GEMBANI_AGENT_ENVIRONMENT` | the name of an environment of the job's repository's `factory.yml` (`environments:`, read from origin's base in the machine's clone, as a check's is). Default `agent`. |
+| `GEMBANI_AGENT_BOXES_MAX_AGE` | seconds after which a box is removed whatever its wrapper does (default 21600). |
+
+A droplet is made with the `GEMBANI_DIGITALOCEAN_*` settings of checks (token, region, size, registry); a box's droplets carry an owner tag of their own, so the sweep of checks never takes one.
+
+**The token, once.** On a machine where you are signed in to Claude, run `claude setup-token`, copy the token it prints and put `GEMBANI_CLAUDE_TOKEN=<it>` in this machine's `machine.env`
+(`~/.config/gembani/machine.env`, which gembani keeps readable by you alone), then restart `gembani work`.
+
+**The image.** If the repository declares the environment (`environments: agent: { image: <Dockerfile>, with: [postgres:16] }`) that Dockerfile is the box, with its `with` images beside it;
+else gembani's own image (`sandbox/agent/Dockerfile`: Ubuntu, ruby, git, Claude Code, an unprivileged user) is used, and the session's log says which. Either way the image must have `claude`,
+`git`, `ruby` and `tar`: that is checked in the box before anything is copied, and the job fails naming what is missing.
+
+**How it works.** Paneyard's process backend starts a script of gembani's state directory (`PANEYARD_PROCESS_AGENT`) in place of `claude`; it runs `gembani agent-box`, which makes the box, copies in
+the job's worktree (without `.git`), its scratch and brief folders at the same paths, and makes a repository there from a bundle of the worktree's branch, with the machine's git identity. Paneyard's
+address in the job's MCP config becomes a listener on 127.0.0.1 in the box; each request it hears is carried back over that listener's own `docker exec -i` and made of Paneyard on the machine, so the
+box needs no network path to the machine. `request_operator` (a command of the machine) is carried the same way: it runs on the machine and its stdio is joined to a small stdio server of the same name
+in the box. Before every `tools/call` that is not `permission_prompt`, the box's new commits, changed, untracked and deleted files and small files git ignores are brought into the worktree on the
+machine, then the scratch and brief folders, so the handoff reads the worktree as if the agent had worked in it. `claude` runs in the box with stdin and stdout passed through.
+
+**What the box holds, and does not.** One credential: `CLAUDE_CODE_OAUTH_TOKEN`, in a mode 0600 file of the box's user, written from stdin (never an argument or a log). No GitHub login or token, no machine
+token, no DigitalOcean token, and no network path to the machine. The box's repository has no remote. A new box has no way out until a check starts in it; the agent needs Claude's API, so it is started
+as a check is.
+
+**Removal.** A separate reaper process (clean environment, directory `/`, so Paneyard does not take it for something the job left running) waits for the wrapper to be gone and removes the box. Each box has
+a record in the state directory (`agent-boxes/`: the droplet or container, the wrapper's pid, when); the machine agent's tidy removes boxes whose wrapper is gone or that are past the age limit, by owner tag
+(droplets) or label (containers). The last copy-out is skipped when the worktree no longer exists.
+
+**Problems.** With boxes switched on and no token, a provider that does not answer, or a name this version does not have, `gembani work` and `gembani status` say so in words, and a job's session fails with
+those words. It never falls back to running on the machine.
+
+**Limits.**
+
+- MicroVMs cannot do this (their exec is cut at 40 seconds and does not stream): `GEMBANI_AGENT_BOXES=microvm` is refused.
+- A reopened session starts fresh: `--resume` has no conversation once the box is gone.
+- Ignored files over 64 MiB stay in the box; the session's log says how many bytes.
+- The account's running-vCPU limit is shared with checks and is not counted here.
+- Only `claude` jobs are put in a box. A job whose agent is codex or opencode is refused in words (it is not run on the machine either): that is the honest and simple choice.
+- Only `paneyard` and `request_operator` are carried into the box; any other MCP server of the job is left out, and the session's log says so.
+
 ## Settings
 
 `GEMBANI_URL` and `GEMBANI_TOKEN` override the machine's file; `GEMBANI_ENV`, `GEMBANI_SOURCE`,
 `GEMBANI_PREVIEWS` and `GEMBANI_CHECKOUTS` name other places for the file, the source copies, the previews and the
-checkouts. `GEMBANI_ENVIRONMENTS` (`docker`, `digitalocean` or `microvm`), `GEMBANI_ENVIRONMENTS_IDLE` and `GEMBANI_ENVIRONMENTS_MOST` (2.28) are read from the environment or `machine.env`; `GEMBANI_DIGITALOCEAN_TOKEN` only from `machine.env`, with `_REGION`, `_SIZE`, `_IMAGE`, `_MAX_AGE`, `_REGISTRY` and `_REGISTRY_KEEP`; `GEMBANI_MICROVM_REGION`, `GEMBANI_MICROVM_CHECKPOINTS_KEEP`, `GEMBANI_MICROVM_VCPUS`, `GEMBANI_MICROVM_OVERFLOW` and `GEMBANI_MICROVM_QUEUE`.
+checkouts. `GEMBANI_ENVIRONMENTS` (`docker`, `digitalocean` or `microvm`), `GEMBANI_ENVIRONMENTS_IDLE` and `GEMBANI_ENVIRONMENTS_MOST` (2.28) are read from the environment or `machine.env`; `GEMBANI_DIGITALOCEAN_TOKEN` only from `machine.env`, with `_REGION`, `_SIZE`, `_IMAGE`, `_MAX_AGE`, `_REGISTRY` and `_REGISTRY_KEEP`; `GEMBANI_AGENT_BOXES`, `GEMBANI_CLAUDE_TOKEN`, `GEMBANI_AGENT_ENVIRONMENT` and `GEMBANI_AGENT_BOXES_MAX_AGE` (2.30, `machine.env` only; see Agents in boxes); `GEMBANI_MICROVM_REGION`, `GEMBANI_MICROVM_CHECKPOINTS_KEEP`, `GEMBANI_MICROVM_VCPUS`, `GEMBANI_MICROVM_OVERFLOW` and `GEMBANI_MICROVM_QUEUE`.
 
 ## The old name
 
