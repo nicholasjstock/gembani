@@ -5573,6 +5573,9 @@ module Gembani
       # Something went wrong while a check was in a box: it fails, with this in its log.
       class Failed < Error; end
       class Cancelled < Error; end
+      # A provider that keeps count of what its account holds (MicroVM#reserve) has no room for one more box now and the box
+      # may go elsewhere (a Service with an overflow provider): Boxes makes it there instead.
+      class Full < Error; end
 
       COMMAND_KEYS = %w[run environment].freeze
       KEYS = %w[image with cpus memory prepare prepare_from shards].freeze
@@ -5896,13 +5899,22 @@ module Gembani
 
       # The boxes of one provider: at most `most` at once (checks wait their turn), kept `idle` seconds after a check
       # for the next one of the same environment.
+      #
+      # A provider that keeps count of what its account holds (one with `reserve`, the microvm provider's running vCPUs) is
+      # asked for room before a box is made: with none, a kept box of another environment is let go, else the box waits its
+      # turn in the queue, with no deadline, until a box of this machine ends (or the check is stopped). With an `overflow`
+      # provider (GEMBANI_MICROVM_OVERFLOW), a box that finds `queue` boxes already waiting (one wave of its size: as many as
+      # the account runs at once, unless GEMBANI_MICROVM_QUEUE says) is made there instead, and so is one the account itself
+      # refuses for room (Full: another machine's boxes).
       class Boxes
         Entry = Struct.new(:box, :signature, :since)
 
-        attr_reader :most
+        attr_reader :most, :overflow
 
-        def initialize(provider, idle:, most:, clock: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) })
+        def initialize(provider, idle:, most:, overflow: nil, queue: nil, clock: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) })
           @provider = provider
+          @overflow = overflow
+          @queue = queue
           @idle = idle
           @most = [ most, 1 ].max
           @clock = clock
@@ -5911,7 +5923,13 @@ module Gembani
           @free = []
           @busy = []
           @making = 0
+          @waiting = 0
           @closed = false
+        end
+
+        # How many boxes wait for room now.
+        def waiting
+          @lock.synchronize { @waiting }
         end
 
         def count
@@ -5921,9 +5939,12 @@ module Gembani
         # A box for the spec: one kept for it, a new one while there is room, else it waits (and raises Cancelled when
         # `cancelled` says so). [ box, seconds it took to make it (0 for one kept) ].
         def acquire(spec, cancelled: -> { false }, room: nil)
+          waited = false
+          counts = @provider.respond_to?(:reserve)
           loop do
             gone = []
-            made = false
+            made = nil
+            spill = @overflow && counts && overflow_ready?
             found = @lock.synchronize do
               raise Cancelled, "the machine is stopping" if @closed
               raise Cancelled, "the check was stopped" if cancelled.call
@@ -5935,8 +5956,26 @@ module Gembani
                 @busy << entry.box
                 entry.box
               elsif @free.size + @busy.size + @making < (room || @most)
-                @making += 1
-                made = true
+                if !counts || @provider.reserve(spec)
+                  made = @provider
+                elsif (other = @free.shift)
+                  gone << other.box
+                elsif spill && !waited && @waiting >= queue_for(spec)
+                  made = @overflow
+                else
+                  unless waited
+                    waited = true
+                    @waiting += 1
+                  end
+                  @wake.wait(@lock, 0.5)
+                end
+                if made
+                  @making += 1
+                  if waited
+                    waited = false
+                    @waiting -= 1
+                  end
+                end
                 nil
               elsif (other = @free.shift)
                 gone << other.box
@@ -5952,7 +5991,19 @@ module Gembani
 
             began = @clock.call
             begin
-              box = @provider.make(spec)
+              box = if made.equal?(@provider) && counts
+                      begin
+                        @provider.make(spec, reserved: true, spill: spill)
+                      rescue Full => full
+                        raise unless spill
+
+                        spilled(@overflow.make(spec), full.message)
+                      end
+                    elsif made.equal?(@overflow)
+                      spilled(@overflow.make(spec), "#{@waiting} boxes already wait for the #{@provider.name} provider's room")
+                    else
+                      @provider.make(spec)
+                    end
             rescue StandardError
               @lock.synchronize { @making -= 1; @wake.broadcast }
               raise
@@ -5963,6 +6014,8 @@ module Gembani
             end
             return [ box, @clock.call - began ]
           end
+        ensure
+          @lock.synchronize { @waiting -= 1 } if waited
         end
 
         # The check is over with the box: kept for the next one (`keep`, and only for the idle window), or let go.
@@ -5998,6 +6051,26 @@ module Gembani
 
         private
 
+        # The boxes that may wait for room before one goes to the overflow provider: GEMBANI_MICROVM_QUEUE, else one wave.
+        def queue_for(spec)
+          return @queue if @queue
+
+          wave = @provider.respond_to?(:boxes_at_once) ? @provider.boxes_at_once(spec) : nil
+          [ wave || 1, 1 ].max
+        end
+
+        # Whether the overflow provider can make a box now (it says so itself, and looks again at most once a minute).
+        def overflow_ready?
+          @overflow.unavailable.nil?
+        rescue StandardError
+          false
+        end
+
+        def spilled(box, why)
+          box.notes << "#{@provider.name}: #{why}; this box is a #{@overflow.name} one instead (GEMBANI_MICROVM_OVERFLOW)"
+          box
+        end
+
         # Called with the lock held: takes out of @free what has waited too long.
         def expired
           now = @clock.call
@@ -6018,9 +6091,10 @@ module Gembani
       class Service
         attr_reader :provider, :timeout
 
-        def initialize(provider, idle: 300, most: 2, timeout: nil)
+        def initialize(provider, idle: 300, most: 2, timeout: nil, overflow: nil, queue: nil)
           @provider = provider
-          @boxes = Boxes.new(provider, idle: idle, most: most)
+          @overflow = overflow
+          @boxes = Boxes.new(provider, idle: idle, most: most, overflow: overflow, queue: queue)
           @timeout = timeout
           @running = {}
           @lock = Mutex.new
@@ -6037,7 +6111,7 @@ module Gembani
         end
 
         def sweep
-          provider.sweep
+          provider.sweep + (@overflow ? @overflow.sweep : 0)
         end
 
         # Why the environment asks for more shards than the provider allows at once, in plain words; nil when it does not.
@@ -6062,6 +6136,7 @@ module Gembani
         def tidy
           @boxes.tidy
           provider.tidy
+          @overflow&.tidy
         end
 
         def running?(key)
@@ -7204,6 +7279,24 @@ module Gembani
         rescue StandardError
           nil
         end
+
+        # Room for one more box of the spec among the account's running vCPUs, as this machine counts them (its own MicroVMs and
+        # those being made): true, and they are held for it, until the MicroVM it becomes is deleted or the make fails. Boxes
+        # asks it under its lock, so a box waits its turn instead of being refused.
+        def reserve(spec)
+          cpus = cpus_for(spec)
+          @lock.synchronize do
+            return false if @counted + cpus > @vcpus && @counted.positive?
+
+            @counted += cpus
+            true
+          end
+        end
+
+        # The vCPUs this machine counts as running or being made.
+        def counted
+          @lock.synchronize { @counted }
+        end
         READY = 300
         CHECKPOINT_READY = 900
         KEEP = 2
@@ -7243,6 +7336,8 @@ module Gembani
           @root = root
           @say = say
           @held = {}
+          @cpus_of = {}
+          @counted = 0
           @images = {}
           @lock = Mutex.new
           @building = Mutex.new
@@ -7265,23 +7360,38 @@ module Gembani
           @why = look
         end
 
-        def make(spec)
-          why = unavailable
-          raise Refused, why if why
+        # `reserved`: Boxes held the vCPUs for it (reserve); else it waits for them here. `spill`: a refusal for the account's
+        # running vCPUs (another machine's boxes) raises Full at once, for the box to go elsewhere, instead of being asked again.
+        def make(spec, reserved: false, spill: false)
+          cpus = cpus_for(spec)
+          sleep @poll until reserve(spec) unless reserved
+          box = begin
+            why = unavailable
+            raise Refused, why if why
 
-          refuse_with(spec)
-          size = size_for(spec)
-          image = image_for(spec)
-          key = checkpoint_key(spec, image, size)
-          kept = known(key)
-          box = kept && from_checkpoint(spec, kept, key)
-          return box if box
-
-          # One miss per key at a time: a second check of the same image waits, then starts from the first one's checkpoint.
-          @keys[key].synchronize do
+            refuse_with(spec)
+            size = size_for(spec)
+            image = image_for(spec)
+            key = checkpoint_key(spec, image, size)
             kept = known(key)
-            (kept && from_checkpoint(spec, kept, key)) || from_image(spec, image, size, key)
+            (kept && from_checkpoint(spec, kept, key, spill: spill)) ||
+              # One miss per key at a time: a second check of the same image waits, then starts from the first one's checkpoint.
+              @keys[key].synchronize do
+                kept = known(key)
+                (kept && from_checkpoint(spec, kept, key, spill: spill)) || from_image(spec, image, size, key, spill: spill)
+              end
+          rescue StandardError
+            @lock.synchronize { @counted -= cpus }
+            raise
           end
+          @lock.synchronize { @cpus_of[box.id] = cpus }
+          box
+        end
+
+        def cpus_for(spec)
+          (size_for(spec) || {})["cpu"].to_i.then { |cpus| cpus.positive? ? cpus : (spec.cpus || 1) }
+        rescue StandardError
+          spec.cpus || 1
         end
 
         # What a prepare step adds to a checkpoint's key: nil while there is none. The one place it goes in.
@@ -7325,13 +7435,19 @@ module Gembani
           5.times do |attempt|
             status, = @api.request(:delete, "/v2/microvms/#{id}")
             if [ 204, 404 ].include?(status)
-              @lock.synchronize { @held.delete(id) }
+              @lock.synchronize do
+                @held.delete(id)
+                @counted -= @cpus_of.delete(id).to_i
+              end
               return true
             end
             sleep @poll * (2**attempt) if attempt < 4
           rescue Failed
             sleep @poll * (2**attempt) if attempt < 4
           end
+          # Not deleted: the sweep deletes it later. Its vCPUs are counted free all the same, so nothing waits on them for good
+          # (DigitalOcean refusing a create for room is asked again).
+          @lock.synchronize { @counted -= @cpus_of.delete(id).to_i }
           false
         end
 
@@ -7572,7 +7688,7 @@ module Gembani
         end
 
         # The MicroVM is held from the moment it is asked for, under the lock the sweep takes.
-        def create(spec, source, size: nil)
+        def create(spec, source, size: nil, spill: false)
           name = "gembani-#{@owner}-#{SecureRandom.hex(4)}".downcase.gsub(/[^a-z0-9-]/, "-")[0, 63]
           body = { "name" => name, "source" => source, "tags" => [ TAG, owner_tag ], "auto_pause" => { "idle_timeout" => "#{idle_timeout}s" }, "ingress" => false }
           if source.key?("oci_ref")
@@ -7590,6 +7706,7 @@ module Gembani
             return answer.dig("microvm", "id") if [ 200, 201, 202 ].include?(status)
             # The account's running vCPUs are taken (by other checks, or another machine's): wait for one to end.
             busy = status == 400 && answer["message"].to_s.match?(/running vCPU limit/i)
+            raise Full, "DigitalOcean has no room for another MicroVM (#{@api.said(status, answer)})" if busy && spill
             raise Failed, "DigitalOcean would not make a MicroVM for #{spec.name}: #{@api.said(status, answer)}" unless busy && @clock.call < deadline
 
             sleep wait
@@ -7623,7 +7740,7 @@ module Gembani
           box
         end
 
-        def from_checkpoint(spec, kept, key)
+        def from_checkpoint(spec, kept, key, spill: false)
           status, body = @api.request(:get, "/v2/microvms/checkpoints/#{kept['id']}")
           raise Failed, "DigitalOcean could not say how checkpoint #{kept['id']} is: #{@api.said(status, body)}" unless [ 200, 404 ].include?(status)
           unless status == 200 && body.dig("checkpoint", "status") == "CHECKPOINT_AVAILABLE"
@@ -7632,7 +7749,7 @@ module Gembani
           end
 
           began = @clock.call
-          id = create(spec, { "checkpoint_id" => kept["id"] })
+          id = create(spec, { "checkpoint_id" => kept["id"] }, spill: spill)
           begin
             box = wait_box(id, spec)
           rescue StandardError
@@ -7645,9 +7762,9 @@ module Gembani
           box
         end
 
-        def from_image(spec, image, size, key)
+        def from_image(spec, image, size, key, spill: false)
           began = @clock.call
-          id = create(spec, { "oci_ref" => image }, size: size)
+          id = create(spec, { "oci_ref" => image }, size: size, spill: spill)
           begin
             box = wait_box(id, spec)
             prepare(box, spec)
@@ -8307,7 +8424,7 @@ module Gembani
           _, ok = Environments.capture([ "git", "-C", where, "checkout", "--quiet", "--detach", at ]) if ok
           raise Failed, said unless ok
 
-          return shallow(where, at, said) if @service.provider.respond_to?(:shallow_source?)
+          return shallow(where, at, said, from) if @service.provider.respond_to?(:shallow_source?)
 
           Environments.capture([ "git", "-C", where, "fetch", "--quiet", "origin", "+refs/remotes/origin/*:refs/remotes/origin/*" ])
           Environments.capture([ "git", "-C", where, "update-ref", "-d", "refs/remotes/origin/HEAD" ])
@@ -8319,7 +8436,7 @@ module Gembani
 
         # What goes into a box that is sent over a slow link: the commit's files and a .git of only that commit (a shallow one), so
         # that `git rev-parse HEAD` and `git status` answer there as they do here, and no history is packed and uploaded.
-        def shallow(where, at, said)
+        def shallow(where, at, said, from = nil)
           slim = "#{where}.slim"
           FileUtils.rm_rf(slim)
           ok = Environments.capture([ "git", "init", "--quiet", slim ]).last &&
@@ -8332,6 +8449,21 @@ module Gembani
           ok = Environments.capture([ "git", "-C", where, "update-ref", "--no-deref", "HEAD", at ]).last &&
                Environments.capture([ "git", "-C", where, "reset", "--quiet" ]).last
           raise Failed, "#{said}: git could not make a shallow copy of it" unless ok
+
+          on_base(where, at, from) if from
+        end
+
+        # When the commit is on origin's base branch (read here, in the machine's clone, which has the history), the shallow copy says so:
+        # origin's base branch is there at the commit itself (refs/remotes/origin/<base> and origin/HEAD), so `git merge-base --is-ancestor HEAD
+        # origin/HEAD` answers yes in the box as it does here. A commit that is not on it gets no origin branch, as before.
+        def on_base(where, at, from)
+          head, ok = Environments.capture([ "git", "--git-dir=#{from}", "symbolic-ref", "-q", "refs/remotes/origin/HEAD" ])
+          base = ok ? head.strip : "refs/remotes/origin/main"
+          return unless base.start_with?("refs/remotes/origin/")
+          return unless Environments.capture([ "git", "--git-dir=#{from}", "merge-base", "--is-ancestor", at, base ]).last
+
+          Environments.capture([ "git", "-C", where, "update-ref", base, at ])
+          Environments.capture([ "git", "-C", where, "symbolic-ref", "refs/remotes/origin/HEAD", base ])
         end
       end
 
@@ -8362,14 +8494,32 @@ module Gembani
                       region: settings.value("MICROVM_REGION") || MicroVM::REGION, keep: [ whole.call("MICROVM_CHECKPOINTS_KEEP", MicroVM::KEEP), 1 ].max,
                       vcpus: [ whole.call("MICROVM_VCPUS", MicroVM::VCPUS), 1 ].max, say: say)
         else
-          # The token is the machine's own credential: read from machine.env only, never from the environment of a process.
-          DigitalOcean.new(owner: owner, token: settings.read["GEMBANI_DIGITALOCEAN_TOKEN"], state: File.join(state, "digitalocean"),
-                           registry: registry, registry_keep: [ whole.call("DIGITALOCEAN_REGISTRY_KEEP", RegistryCache::KEEP), 1 ].max,
-                           region: settings.value("DIGITALOCEAN_REGION") || "fra1", size: settings.value("DIGITALOCEAN_SIZE"),
-                           image: settings.value("DIGITALOCEAN_IMAGE"), max_age: [ whole.call("DIGITALOCEAN_MAX_AGE", 7200), 60 ].max,
-                           idle: idle, say: say)
+          droplets(settings, owner, state, registry, idle, say, whole)
         end
-        Service.new(provider, idle: idle, most: [ whole.call("ENVIRONMENTS_MOST", 2), 1 ].max)
+        # Droplets beside MicroVMs (GEMBANI_MICROVM_OVERFLOW=digitalocean): a box that finds the queue for the account's vCPUs full
+        # (GEMBANI_MICROVM_QUEUE boxes waiting, one wave by default) is a droplet instead.
+        overflow = nil
+        queue = nil
+        if wanted == "microvm"
+          spill = settings.value("MICROVM_OVERFLOW").to_s.strip.downcase
+          if spill == "digitalocean"
+            overflow = droplets(settings, owner, state, registry, idle, say, whole)
+            queue = Integer(settings.value("MICROVM_QUEUE").to_s, exception: false)&.then { |count| [ count, 0 ].max }
+          elsif !spill.empty? && !%w[off none false no 0].include?(spill)
+            say.call("GEMBANI_MICROVM_OVERFLOW=#{spill} names no provider boxes may go to (digitalocean is the one): boxes wait for the account's vCPUs")
+          end
+        end
+        Service.new(provider, idle: idle, most: [ whole.call("ENVIRONMENTS_MOST", 2), 1 ].max, overflow: overflow, queue: queue)
+      end
+
+      # The digitalocean provider (droplets) as the machine's settings say it.
+      def self.droplets(settings, owner, state, registry, idle, say, whole)
+        # The token is the machine's own credential: read from machine.env only, never from the environment of a process.
+        DigitalOcean.new(owner: owner, token: settings.read["GEMBANI_DIGITALOCEAN_TOKEN"], state: File.join(state, "digitalocean"),
+                         registry: registry, registry_keep: [ whole.call("DIGITALOCEAN_REGISTRY_KEEP", RegistryCache::KEEP), 1 ].max,
+                         region: settings.value("DIGITALOCEAN_REGION") || "fra1", size: settings.value("DIGITALOCEAN_SIZE"),
+                         image: settings.value("DIGITALOCEAN_IMAGE"), max_age: [ whole.call("DIGITALOCEAN_MAX_AGE", 7200), 60 ].max,
+                         idle: idle, say: say)
       end
     end
 

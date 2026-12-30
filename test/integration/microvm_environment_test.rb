@@ -487,6 +487,25 @@ class MicroVMEnvironmentTest < MachineEnvironmentsTest
     ENV.delete("GEMBANI_DIGITALOCEAN_TOKEN")
   end
 
+  test "source, not history: a commit on origin's base has that branch at itself in the box, so is-ancestor answers there as here; one off it has none" do
+    publish("environments" => { "probe" => { "image" => DOCKERFILE, "cpus" => 1, "memory" => 2 } },
+            "commands" => { "tests" => { "run" => "git merge-base --is-ancestor HEAD origin/HEAD 2>/dev/null && echo on-base || echo off-base; git branch -r | wc -l", "environment" => "probe" } })
+    on = git(@checkout, "rev-parse", "HEAD")
+    off = commit_on(@checkout, "feature", "README.md" => "elsewhere\n")
+    git(@checkout, "push", "--quiet", "origin", "feature")
+    machine = agent
+    machine.turn
+    @server.add_command("c1", "run_check", check_arguments(on, key: "check-1"))
+    ended = settle(machine, "check-1")
+    assert_equal "passed", ended["state"], ended["log"]
+    assert_match(/^on-base$/, ended["log"])
+    @server.add_command("c2", "run_check", check_arguments(off, key: "check-2"))
+    ended = settle(machine, "check-2")
+    assert_equal "passed", ended["state"], ended["log"]
+    assert_match(/^off-base\n\s*0$/, ended["log"], "no origin branch at all for a commit off the base")
+    service.shutdown
+  end
+
   private
 
   def alive?(pgid)
