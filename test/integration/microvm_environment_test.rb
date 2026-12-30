@@ -88,10 +88,31 @@ class MicroVMEnvironmentTest < MachineEnvironmentsTest
     assert_not body.key?("entrypoint"), "the image starts what it runs"
     box.start_check("k1", with: inside.with)
     assert_includes File.read(File.join(@api.directory(box.id), "etc", "hosts")), "127.0.0.1 postgres\n"
+    assert_empty box.notes.grep(/could not be given/), "named: nothing new in the log"
     box.destroy
     plain = @provider.make(SPEC)
     assert_equal [ [ "tail" ], [ "-f", "/dev/null" ] ], JSON.parse(@api.calls("POST", %r{\A/v2/microvms\z}).last[:body]).values_at("entrypoint", "command")
     plain.destroy
+  end
+
+  test "with: a /etc/hosts that cannot be written does not fail the box; it is said once in the notes" do
+    inside = Env::Spec.new(name: "rails", repository: "acme/lab", dockerfile: "FROM ruby:4\nLABEL io.gembani.with=\"postgres:16\"\n", path: "x", with: [ "postgres:16" ])
+    box = @provider.make(inside)
+    hosts = File.join(@api.directory(box.id), "etc", "hosts")
+    File.chmod(0o444, hosts)
+    File.chmod(0o555, File.dirname(hosts))
+    begin
+      skip "root can write a read-only file" if File.writable?(hosts)
+      box.start_check("k1", with: inside.with)
+      box.start_check("k2", with: inside.with)
+    ensure
+      File.chmod(0o755, File.dirname(hosts))
+    end
+    said = box.notes.grep(/could not be given/)
+    assert_equal 1, said.size
+    assert_match(/the name postgres could not be given in the MicroVM \(its \/etc\/hosts is read-only.*127\.0\.0\.1/, said.first)
+    assert_not_includes File.read(hosts), "postgres"
+    box.destroy
   end
 
   test "a miss makes the box from the image by digest, takes a checkpoint and waits for it; a hit starts from it; a box ends by deleting its MicroVM, not the checkpoint" do
