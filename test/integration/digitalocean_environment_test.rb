@@ -38,10 +38,95 @@ class DigitalOceanEnvironmentTest < MachineEnvironmentsTest
     end
     assert_equal({ [ 8, 16 ] => "c-8", [ 1, 1 ] => "c-4", [ 5, 4 ] => "c-8", [ 2, 16 ] => "c-8", [ nil, nil ] => "c-4" }, sizes)
     error = assert_raises(Env::Refused) { @provider.send(:size_for, Env::Spec.new(name: "x", dockerfile: "", cpus: 64, memory: 16)) }
-    assert_match(/no CPU-Optimized \(c-\*\) size in fra1 has 64 vCPUs and 16 GB.*largest is c-16: 16 vCPUs, 32 GB/, error.message)
+    assert_match(/no CPU-Optimized \(c-\*\) size in fra1 has 64 vCPUs and 16 GB of memory.*largest is c-16: 16 vCPUs, 32 GB/, error.message)
     assert_equal "c-32", build(region: "nyc1").send(:size_for, Env::Spec.new(name: "x", dockerfile: "", cpus: 20, memory: 8))
     assert_equal "s-8vcpu-16gb", build(size: "s-8vcpu-16gb").send(:size_for, SPEC), "a forced size is used as it is"
     assert_match(/size nope .* is not one DigitalOcean offers in fra1/, assert_raises(Env::Refused) { build(size: "nope").send(:size_for, SPEC) }.message)
+  end
+
+  test "size words: no c-* size in the region names where the account has them; no cpus or memory is not '1 vCPUs and 0 GB'; too small names the largest and what to do" do
+    none = assert_raises(Env::Refused) { build(region: "lon1").send(:size_for, SPEC) }
+    assert_equal "DigitalOcean offers no CPU-Optimized (c-*) size in lon1 to this account; it has them in fra1, nyc1 (GEMBANI_DIGITALOCEAN_REGION), or set GEMBANI_DIGITALOCEAN_SIZE", none.message
+    large = assert_raises(Env::Refused) { @provider.send(:size_for, Env::Spec.new(name: "x", dockerfile: "", cpus: 64)) }
+    assert_match(/has 64 vCPUs \(the largest is c-16: 16 vCPUs, 32 GB\)\. New DigitalOcean accounts are limited.*larger one is asked for from DigitalOcean/, large.message)
+    assert_no_match(/0 GB|1 vCPUs/, large.message)
+    plain = assert_raises(Env::Refused) { @provider.send(:size_for, Env::Spec.new(name: "x", dockerfile: "", memory: 512)) }
+    assert_no_match(/vCPUs and|0 GB/, plain.message)
+    nothing = Env::Spec.new(name: "x", dockerfile: "")
+    api = Env::DigitalOceanAPI.new(token: FakeDigitalOcean::TOKEN, base: @api.url)
+    api.define_singleton_method(:all) { |path, key| super(path, key).reject { |each| each["slug"].to_s.start_with?("c-") } }
+    bare = Droplet.new(owner: "o1", token: FakeDigitalOcean::TOKEN, state: @state, api: api)
+    assert_match(/offers no CPU-Optimized \(c-\*\) size in fra1 to this account; it has none in any region, or set GEMBANI_DIGITALOCEAN_SIZE/, assert_raises(Env::Refused) { bare.send(:size_for, nothing) }.message)
+  end
+
+  test "the droplet's user data lifts the ufw ssh limit and opens nothing but ssh" do
+    @provider.make(SPEC).destroy
+    data = @api.requests.find { |request| request[:method] == "POST" && request[:path] == "/v2/droplets" }[:body]
+    commands = JSON.parse(data)["user_data"].lines.grep(/\A  - /).map { |line| line.sub("  - ", "").strip }
+    assert_equal [ "shutdown -P +120", "ufw --force delete limit 22/tcp || true", "ufw allow 22/tcp || true" ], commands
+  end
+
+  test "one ssh connection per droplet: past ufw's limit of new connections nothing is refused, and destroy closes the master and its socket" do
+    ENV["FAKE_SSH_LIMIT"] = "6/30"
+    box = @provider.make(SPEC)
+    box.start_check("k1", with: SPEC.with)
+    local = File.join(@sandbox, "local")
+    FileUtils.mkdir_p(local)
+    File.write(File.join(local, "a"), "x")
+    box.put(local, "code")
+    assert_equal 0, box.run("true", env: {}, chdir: ".", log: File.join(@sandbox, "log"))
+    out = File.join(@sandbox, "fetched")
+    FileUtils.mkdir_p(out)
+    box.fetch("code", out)
+    connections = File.read(File.join(@ssh_root, "connections.log")).lines
+    assert_equal 1, connections.size, "every call rode the one connection"
+    assert_operator File.read(File.join(@ssh_root, "ssh.log")).lines.size, :>, 12
+    socket = @provider.instance_variable_get(:@masters).values.first
+    assert_operator File.stat(File.dirname(socket)).mode & 0o777, :==, 0o700
+    assert File.exist?(socket)
+    box.destroy
+    assert_not File.exist?(socket), "the master's socket is gone"
+    assert_match(/ -O exit/, File.read(File.join(@ssh_root, "ssh.log")))
+    assert_empty @provider.instance_variable_get(:@masters)
+  ensure
+    ENV.delete("FAKE_SSH_LIMIT")
+  end
+
+  test "without a master the fake's limit refuses: the old one-connection-per-call way fails" do
+    ENV["FAKE_SSH_LIMIT"] = "6/30"
+    plain = [ File.expand_path("../support/fake_ssh", __dir__), "-T", "root@203.0.113.7" ]
+    results = 8.times.map { Env.capture([ *plain, "docker version" ]).last }
+    assert_equal [ true ] * 6 + [ false ] * 2, results
+  ensure
+    ENV.delete("FAKE_SSH_LIMIT")
+  end
+
+  test "a refused or reset connection is tried again with a pause; a command's own failure is not" do
+    ENV["FAKE_SSH_REFUSE"] = "3"
+    box = @provider.make(SPEC)
+    assert File.exist?(@provider.instance_variable_get(:@masters).values.first)
+    box.destroy
+    remote = Env::RemoteDocker.new(owner: "o1", ssh: [ "x" ], droplet: nil, digitalocean: @provider)
+    tries = 0
+    remote.define_singleton_method(:remote) { |_text| [ "sh", "-c", (tries += 1) < 3 ? "echo 'ssh: connect to host h port 22: Connection reset by peer' >&2; exit 255" : "echo ok" ] }
+    assert_equal [ "ok\n", true ], remote.shell("x")
+    assert_equal 3, tries
+    tries = 0
+    remote.define_singleton_method(:remote) { |_text| tries += 1; [ "sh", "-c", "echo 'no such container' >&2; exit 1" ] }
+    assert_equal [ "no such container\n", false ], remote.shell("x")
+    assert_equal 1, tries, "a command's own failure is returned at once"
+    tries = 0
+    remote.define_singleton_method(:remote) { |_text| tries += 1; [ "sh", "-c", "echo 'ssh: connect to host h port 22: Connection refused' >&2; exit 255" ] }
+    assert_equal false, remote.shell("x").last
+    assert_equal Env::RemoteDocker::RETRIES + 1, tries, "a few times, then it says so"
+  ensure
+    ENV.delete("FAKE_SSH_REFUSE")
+  end
+
+  test "the droplet is waited for until cloud-init is done, then Docker must answer again" do
+    @provider.make(SPEC).destroy
+    lines = File.read(File.join(@ssh_root, "ssh.log")).lines.map { |line| line[/(docker version|cloud-init)/, 1] }.compact
+    assert_equal [ "docker version", "cloud-init", "docker version" ], lines.first(3)
   end
 
   test "unavailable says why in plain words: no token, a token DigitalOcean refuses, an unknown region, a region not taking droplets, an API that does not answer" do

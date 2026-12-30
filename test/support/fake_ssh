@@ -8,9 +8,15 @@ require "shellwords"
 
 args = ARGV.dup
 host = nil
+options = {}
+control = nil
 until args.empty?
   arg = args.shift
-  if %w[-i -o].include?(arg) then args.shift
+  if arg == "-o"
+    key, value = args.shift.split("=", 2)
+    options[key] = value
+  elsif arg == "-O" then control = args.shift
+  elsif arg == "-i" then args.shift
   elsif arg == "-T" then next
   else
     host = arg.sub(/\Aroot@/, "")
@@ -18,11 +24,37 @@ until args.empty?
   end
 end
 remote = args.join(" ")
-root = File.join(ENV.fetch("FAKE_SSH_ROOT"), host)
+base = ENV.fetch("FAKE_SSH_ROOT")
+root = File.join(base, host)
 FileUtils.mkdir_p(File.join(root, "images"))
-File.open(File.join(ENV.fetch("FAKE_SSH_ROOT"), "ssh.log"), "a") { |log| log.puts("#{host} #{remote}") }
+File.open(File.join(base, "ssh.log"), "a") { |log| log.puts("#{host} #{control ? "-O #{control} " : ''}#{remote}") }
+socket = options["ControlPath"]
+if control == "exit"
+  File.delete(socket) if socket && File.exist?(socket)
+  exit 0
+end
+# A multiplexed call rides the master's connection; anything else is a new connection to the droplet's sshd, which
+# is refused past FAKE_SSH_LIMIT="count/seconds" (like ufw's `limit`), or for the first FAKE_SSH_REFUSE of them.
+unless socket && File.exist?(socket)
+  File.open(File.join(base, "connections.log"), "a") { |log| log.puts(host) }
+  now = Time.now.to_f
+  times = File.exist?(File.join(root, "connections")) ? File.read(File.join(root, "connections")).split.map(&:to_f) : []
+  count, window = ENV.fetch("FAKE_SSH_LIMIT", "").split("/").map(&:to_f)
+  refused = ENV["FAKE_SSH_REFUSE"].to_i
+  seen = File.exist?(File.join(root, "refused")) ? File.read(File.join(root, "refused")).to_i : 0
+  limited = count && count.positive? && times.count { |time| now - time < window } >= count
+  if limited || seen < refused
+    File.write(File.join(root, "refused"), (seen + 1).to_s) unless limited
+    File.write(File.join(root, "connections"), (times + [ now ]).join(" "))
+    warn "ssh: connect to host #{host} port 22: Connection refused"
+    exit 255
+  end
+  File.write(File.join(root, "connections"), (times + [ now ]).join(" "))
+  File.write(socket, "") if socket && options["ControlMaster"] == "auto"
+end
 exit 255 if File.exist?(File.join(root, "down"))
 argv = Shellwords.split(remote)
+exit 0 if remote.include?("cloud-init")
 abort "fake ssh: only docker" unless argv.shift == "docker"
 verb = argv.shift
 box_root = ->(name) { File.join(root, "containers", name, "root") }

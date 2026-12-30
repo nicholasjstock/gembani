@@ -490,10 +490,11 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
   sent to the server), `GEMBANI_DIGITALOCEAN_REGION` (`fra1`), optionally `GEMBANI_DIGITALOCEAN_SIZE` (forces a size), `GEMBANI_DIGITALOCEAN_IMAGE` (a droplet image slug, instead of
   DigitalOcean's `docker-24-04`) and `GEMBANI_DIGITALOCEAN_MAX_AGE` (seconds a droplet may live at most, 7200); `GEMBANI_ENVIRONMENTS_IDLE` and `_MOST` mean what they mean for docker.
   The size is the smallest CPU-Optimized (`c-*`) size in the region, read from `/v2/sizes`, with at least the environment's `cpus` vCPUs and `memory` GB (8 and 16 gives `c-8`); when
-  none has, the check says so and nothing is made. A droplet carries the tags `gembani` and `gembani-owner-<owner>`, is made with an ssh key this machine generated for itself
+  none has, the check says so and nothing is made (with no c-* size in the region at all, it names the regions where the account has them). A droplet carries the tags `gembani` and `gembani-owner-<owner>`, is made with an ssh key this machine generated for itself
   (`digitalocean/digitalocean_ed25519` beside its state file, mode 0600, registered once with the account and found again by its public key), and once it answers over ssh Docker
   runs in it as for the docker provider (the same image build keyed by the Dockerfile's SHA-256, `with` images, a network per check), every docker call made over ssh and files copied
-  as tar over ssh; ssh does not check the droplet's host key (its address is new each time). It is reported as `{provider: "digitalocean"}` while the token and region work, and each
+  as tar over ssh, all through one multiplexed ssh connection per droplet (a control socket in `digitalocean/ctl`, closed with `ssh -O exit` when the droplet is deleted); the droplet's first-boot
+  user data lifts DigitalOcean's `ufw limit ssh` (`ufw allow 22/tcp`, nothing else opened), and the box is made only after Docker answers, cloud-init is done and Docker answers again; ssh does not check the droplet's host key (its address is new each time). It is reported as `{provider: "digitalocean"}` while the token and region work, and each
   check's `environment.box` is the droplet's id.
 
   **Cost.** A droplet is billed by the second from its creation until it is deleted (a powered-off one too). What keeps that bounded: a box is deleted `GEMBANI_ENVIRONMENTS_IDLE`

@@ -6251,6 +6251,9 @@ module Gembani
 
         attr_reader :owner, :max_age
 
+        # Transient ssh failures (the droplet's sshd or firewall not taking a connection yet), never a command's own failure.
+        TRANSIENT = /ssh: connect to host|Connection (refused|reset|closed|timed out)|kex_exchange_identification|Broken pipe|mux_client_/
+
         def initialize(owner:, token:, state:, api: nil, region: "fra1", size: nil, image: nil, max_age: 7200, idle: 300, ssh: "ssh",
                        keygen: "ssh-keygen", clock: -> { Time.now }, sweep_every: 300, check_every: 60, poll: 3, ready: READY, say: ->(_) {})
           @owner = owner
@@ -6271,6 +6274,7 @@ module Gembani
           @ready = ready
           @say = say
           @held = {}
+          @masters = {}
           @lock = Mutex.new
           @key_lock = Mutex.new
         end
@@ -6306,7 +6310,8 @@ module Gembani
             ip = wait_active(id)
             droplet = Droplet.new(id, name, ip, began)
             remote = RemoteDocker.new(owner: @owner, ssh: ssh_argv(ip), droplet: droplet, digitalocean: self)
-            wait_answering(remote, name)
+            @masters[id] = control_path(ip)
+            wait_ready(remote, name, began)
             box = remote.make(spec)
             box
           rescue StandardError
@@ -6330,6 +6335,7 @@ module Gembani
               status, body = @api.request(:delete, "/v2/droplets/#{id}")
               if [ 204, 404 ].include?(status)
                 @held.delete(id)
+                close_master(id)
                 found += 1
               else
                 @say.call("digitalocean: could not delete droplet #{id}: #{@api.said(status, body)}")
@@ -6352,6 +6358,7 @@ module Gembani
             status, = @api.request(:delete, "/v2/droplets/#{id}")
             if [ 204, 404 ].include?(status)
               @lock.synchronize { @held.delete(id) }
+              close_master(id)
               return true
             end
             sleep @poll if attempt < 2
@@ -6368,6 +6375,23 @@ module Gembani
 
         def idle
           @idle
+        end
+
+        # How long to wait before trying an ssh connection again (`attempt` from 0): longer each time.
+        def pause(attempt)
+          @poll * (2**attempt)
+        end
+
+        # The shared ssh connection to a droplet is ended, and its socket is gone.
+        def close_master(id)
+          path = @masters.delete(id)
+          return unless path
+
+          if File.exist?(path)
+            ip = File.basename(path)
+            Environments.capture([ @ssh, "-o", "ControlPath=#{path}", "-O", "exit", "root@#{ip}" ], timeout: 15)
+          end
+          FileUtils.rm_f(path)
         end
 
         Droplet = Struct.new(:id, :name, :ip, :born)
@@ -6403,13 +6427,26 @@ module Gembani
           cpus = spec.cpus || 1
           megabytes = (spec.memory || 0) * 1024
           optimized = sizes.select { |each| each["slug"].to_s.start_with?("c-") }
+          if optimized.empty?
+            raise Refused, no_optimized_size
+          end
           fit = optimized.select { |each| each["vcpus"].to_i >= cpus && each["memory"].to_i >= megabytes }
           if fit.empty?
             largest = optimized.max_by { |each| [ each["vcpus"].to_i, each["memory"].to_i ] }
-            raise Refused, "no CPU-Optimized (c-*) size in #{@region} has #{cpus} vCPUs and #{spec.memory || 0} GB of memory" \
-                           "#{" (the largest is #{largest['slug']}: #{largest['vcpus']} vCPUs, #{largest['memory'].to_i / 1024} GB)" if largest}"
+            need = [ ("#{spec.cpus} vCPUs" if spec.cpus), ("#{spec.memory} GB of memory" if spec.memory) ].compact.join(" and ")
+            raise Refused, "no CPU-Optimized (c-*) size in #{@region} has #{need.empty? ? 'the smallest size asked for' : need}" \
+                           " (the largest is #{largest['slug']}: #{largest['vcpus']} vCPUs, #{largest['memory'].to_i / 1024} GB). " \
+                           "New DigitalOcean accounts are limited to small sizes: a larger one is asked for from DigitalOcean, or set GEMBANI_DIGITALOCEAN_SIZE"
           end
           fit.min_by { |each| [ each["price_hourly"].to_f, each["vcpus"].to_i, each["memory"].to_i, each["slug"] ] }["slug"]
+        end
+
+        # No c-* size in the region: where the account does have them, from the same list.
+        def no_optimized_size
+          elsewhere = @api.all("/v2/sizes", "sizes").select { |each| each["available"] != false && each["slug"].to_s.start_with?("c-") }
+                          .flat_map { |each| Array(each["regions"]) }.uniq.sort - [ @region ]
+          where = elsewhere.empty? ? "it has none in any region" : "it has them in #{elsewhere.join(', ')} (GEMBANI_DIGITALOCEAN_REGION)"
+          "DigitalOcean offers no CPU-Optimized (c-*) size in #{@region} to this account; #{where}, or set GEMBANI_DIGITALOCEAN_SIZE"
         end
 
         # DigitalOcean's Docker image on Ubuntu 24.04 (or the newest Docker one it lists).
@@ -6451,7 +6488,19 @@ module Gembani
         def ssh_argv(ip)
           [ @ssh, "-i", File.join(@state, KEY_FILE), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
             "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=4", "-T", "root@#{ip}" ]
+            "-o", "ServerAliveCountMax=4", "-o", "ControlMaster=auto", "-o", "ControlPath=#{control_path(ip)}", "-o", "ControlPersist=yes",
+            "-T", "root@#{ip}" ]
+        end
+
+        # One ssh connection per droplet: the socket is named by the droplet's address, in a directory of the owner's only.
+        # A unix socket's path is short (about 100 bytes, and ssh adds a suffix while it makes it), so a long state
+        # directory is not used for it.
+        def control_path(ip)
+          dir = File.join(@state, "ctl")
+          dir = File.join(Dir.tmpdir, "gembani-ctl-#{Process.uid}-#{Digest::SHA256.hexdigest(@state)[0, 8]}") if File.join(dir, ip).bytesize > 80
+          FileUtils.mkdir_p(dir, mode: 0o700)
+          File.chmod(0o700, dir)
+          File.join(dir, ip)
         end
 
         # The droplet is held from the moment it is asked for, under the lock the sweep takes, so a sweep never takes a
@@ -6463,7 +6512,8 @@ module Gembani
             minutes = [ @max_age / 60, 1 ].max
             body = { "name" => name, "region" => @region, "size" => size, "image" => image, "ssh_keys" => [ key ], "tags" => [ TAG, owner_tag ],
                      "ipv6" => false, "monitoring" => false,
-                     "user_data" => "#cloud-config\nruncmd:\n  - shutdown -P +#{minutes}\n" }
+                     "user_data" => "#cloud-config\nruncmd:\n  - shutdown -P +#{minutes}\n" \
+                                   "  - ufw --force delete limit 22/tcp || true\n  - ufw allow 22/tcp || true\n" }
             status, answer = @api.request(:post, "/v2/droplets", body)
             raise Failed, "DigitalOcean would not make a droplet: #{@api.said(status, answer)}" unless [ 200, 201, 202 ].include?(status)
 
@@ -6488,9 +6538,19 @@ module Gembani
           end
         end
 
-        def wait_answering(remote, name)
-          deadline = @clock.call + @ready
-          until remote.call("version", "--format", "{{.Server.Version}}", timeout: 30).last
+        # Docker answers; then cloud-init is done (it may restart sshd, or change the firewall, after the first answer),
+        # and Docker answers again.
+        def wait_ready(remote, name, began)
+          deadline = began + @ready
+          wait_answering(remote, name, deadline)
+          left = [ (deadline - @clock.call).to_i, 1 ].max
+          remote.shell("command -v cloud-init >/dev/null 2>&1 || exit 0; timeout #{left} cloud-init status --wait >/dev/null 2>&1; exit 0",
+                       timeout: left + 15)
+          wait_answering(remote, name, deadline)
+        end
+
+        def wait_answering(remote, name, deadline)
+          until remote.call("version", "--format", "{{.Server.Version}}", timeout: 30, retries: 0).last
             raise Failed, "the droplet #{name} did not answer over ssh with Docker in #{@ready} seconds" if @clock.call > deadline
 
             sleep @poll
@@ -6501,6 +6561,8 @@ module Gembani
       # Docker, on another host: every docker call is made over ssh (the command line is `ssh ... docker ...`, quoted
       # for the remote shell). The droplet is the box's limit, so the container has none of its own.
       class RemoteDocker < Docker
+        RETRIES = 4
+
         attr_reader :droplet, :digitalocean
 
         def initialize(owner:, ssh:, droplet:, digitalocean:)
@@ -6514,12 +6576,33 @@ module Gembani
           remote("docker #{arguments.shelljoin}")
         end
 
+        # A docker call; a refused or reset ssh connection (not a command's own failure) is tried again a few times.
+        def call(*arguments, input: nil, timeout: 120, retries: RETRIES)
+          attempt(retries) { super(*arguments, input: input, timeout: timeout) }
+        end
+
+        # A shell line run on the droplet, the same way.
+        def shell(text, timeout: 60, retries: RETRIES)
+          attempt(retries) { Environments.capture(remote(text), timeout: timeout) }
+        end
+
         # A shell line run on the droplet.
         def remote(text)
           [ *@ssh, text ]
         end
 
         private
+
+        def attempt(retries)
+          tries = 0
+          loop do
+            out, ok = yield
+            return [ out, ok ] if ok || tries >= retries || !out.to_s.match?(DigitalOcean::TRANSIENT)
+
+            sleep @digitalocean.pause(tries)
+            tries += 1
+          end
+        end
 
         def limits(_spec)
           []
