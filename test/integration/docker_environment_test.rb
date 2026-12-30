@@ -30,6 +30,48 @@ class DockerEnvironmentTest < ClientTest
     docker("rm", "-f", "-v", @decoy)
     docker("network", "rm", "gembani-idle-decoy#{@owner}")
     docker("image", "rm", "gembani-environment:#{Digest::SHA256.hexdigest(@dockerfile)}")
+    docker("image", "rm", *docker("image", "ls", "gembani-prepared", "--filter", "label=io.gembani.machine=#{@owner}", "--format", "{{.Repository}}:{{.Tag}}").split)
+  end
+
+  test "a prepared state is the prepared box committed as an image tagged by its key: the next box starts from it, with nothing of the prepare files in it; only the newest few are kept" do
+    prepared = ->(text) do
+      Env::Spec.new(name: "rails", repository: "t/#{@owner}", dockerfile: @dockerfile, path: "x.Dockerfile", with: [], cpus: 1, memory: 0.5,
+                    prepare: "echo prepared > /tmp/state; ls -A", prepare_from: { "Gemfile" => text })
+    end
+    spec = prepared.call("one\n")
+    box = @provider.make(spec)
+    assert_not box.prepared
+    dir = box.start_check("k1", with: [])
+    local = File.join(@sandbox, "prepare")
+    FileUtils.mkdir_p(local)
+    File.write(File.join(local, "Gemfile"), "one\n")
+    box.put(local, "prepare")
+    log = File.join(@sandbox, "log")
+    assert_equal 0, box.run(spec.prepare, env: {}, chdir: "prepare", log: log)
+    assert_equal "Gemfile\n", File.read(log)
+    assert @provider.keep(spec, box)
+    box.end_check
+    box.destroy
+    tag = "gembani-prepared:#{spec.key('docker')}"
+    assert_equal 1, docker("image", "ls", tag, "-q").split.size
+    again = @provider.make(spec)
+    assert again.prepared, "started from the kept state"
+    again.start_check("k2", with: [])
+    assert_equal 0, again.run("test \"$(cat /tmp/state)\" = prepared && test ! -e prepare", env: {}, chdir: ".", log: log), File.read(log)
+    again.end_check
+    again.destroy
+    assert_not @provider.make(prepared.call("two\n")).tap(&:destroy).prepared, "another prepare_from content is another state"
+    4.times do |each|
+      other = prepared.call("n#{each}\n")
+      kept = @provider.make(other)
+      kept.start_check("k#{each}", with: [])
+      kept.put(local, "prepare")
+      @provider.keep(other, kept)
+      kept.end_check
+      kept.destroy
+      sleep 1.1 # images are ordered by their creation second
+    end
+    assert_operator docker("image", "ls", "gembani-prepared", "--filter", "label=io.gembani.machine=#{@owner}", "-q").split.size, :<=, Env::Docker::PREPARED_KEEP
   end
 
   test "a box is a container with limits, no published ports, no host namespace, no socket, no host directory; the with image is beside it by name" do

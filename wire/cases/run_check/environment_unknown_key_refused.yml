@@ -26,7 +26,7 @@ then:
       key: cmd-1
       ok: false
       class: refused
-      error: 'command tests: the environment rails has a key factory.yml does not know: gpus (it takes image, with, cpus, memory); the check was not run'
+      error: 'command tests: the environment rails has a key factory.yml does not know: gpus (it takes image, with, cpus, memory, prepare, prepare_from); the check was not run'
 leaves:
   origin: {}
   github: []
