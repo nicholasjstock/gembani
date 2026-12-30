@@ -7696,7 +7696,16 @@ module Gembani
           # What the image runs itself is reached by the name it has beside a docker box (postgres:16 is postgres).
           with.each do |image|
             name = Environments.alias_of(image)
-            sh!("could not name #{image} in the MicroVM", 'grep -qs " $1$" /etc/hosts || echo "127.0.0.1 $1" >> /etc/hosts', name)
+            # Best-effort: a MicroVM mounts /etc/hosts read-only, so the name cannot always be given.
+            _, err, code = @provider.exec(@vm, [ "sh", "-c", 'grep -qs " $1$" /etc/hosts || echo "127.0.0.1 $1" >> /etc/hosts', "sh", name ])
+            next if code.zero?
+
+            @unnamed ||= []
+            next if @unnamed.include?(name)
+
+            @unnamed << name
+            notes << "microvm: the name #{name} could not be given in the MicroVM (its /etc/hosts is read-only: #{MachineRole.cut(err.to_s.strip, 200)}); " \
+                     "the project should reach what its image runs on 127.0.0.1 when the name does not resolve"
           end
           @dir
         end
