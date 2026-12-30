@@ -544,6 +544,9 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
     `command` and `fetching out`, beside the line that says whether the box was made or started from a checkpoint (a hit or a miss).
   - *Size.* The smallest size `GET /v2/microvms/options` says is available with the environment's `cpus` and `memory` (and within the account's most memory a MicroVM); when none has, the check says what the
     account offers and that DigitalOcean raises it when asked. A new account offers 1 vCPU/2 GB and 2 vCPU/4 GB.
+  - *Running vCPUs.* An account runs at most so many vCPUs at once (10 on a new one; DigitalOcean says it only when it refuses a create), set by
+    `GEMBANI_MICROVM_VCPUS` (10): a check's shards run in waves that fit (8 shards of 2 vCPUs are 5, then 3), and a create refused for that limit (another check's boxes, another
+    machine's) waits and is asked again. An answer of 429 (too many requests) is waited out (its `Retry-After`, else 1, 2, 4... seconds) and asked again, for two minutes at most.
   - *Limits.* The token is in the Authorization header and nowhere else: not in an exec, a file of the box, the box's environment or a log. MicroVMs carry the tags `gembani` and
     `gembani-owner-<owner>` and are swept like droplets. They have no public address (`ingress: false`) and reach out through DigitalOcean's NAT. Not measured against DigitalOcean yet: how
     long a box takes from a hit and from a miss (the check's `ready_seconds` and log say it).
