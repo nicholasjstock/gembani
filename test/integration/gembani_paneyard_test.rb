@@ -345,8 +345,9 @@ class GembaniPaneyardTest < ClientTest
     File.readlines(File.join(@state, "storage", "calls.jsonl")).map { |line| JSON.parse(line) }
   end
 
-  test "the pinned Paneyard is one that takes PANEYARD_EXTRA_MCP_SERVERS (run 713), not an older one" do
+  test "the pinned Paneyard is one that takes queue_run's sessionTools and extraMcpServers, not the one before (b65eb7db, which only had PANEYARD_EXTRA_MCP_SERVERS)" do
     pinned = File.read(PROGRAM)[/^\s*PANEYARD_COMMIT = "([^"]+)"/, 1]
-    assert_equal "b65eb7dbb8507bb77d63974e7491fee105379681", pinned, "a commit of Paneyard's main that holds the change (2661532, PR 102, or after); an older pin would ignore the variable, so the tool would not reach claude jobs"
+    assert_match(/\A\h{40}\z/, pinned)
+    refute_equal "b65eb7dbb8507bb77d63974e7491fee105379681", pinned, "every job asks for sessionTools report and extraMcpServers [request_operator]; an older Paneyard would ignore both arguments"
   end
 end

@@ -44,6 +44,12 @@ then:                    # the events and uploads the agent sent, in the order i
 leaves: { origin: {}, github: [], paneyard: [], machine: {} }   # what differs in the world afterwards
 ```
 
+### A job's session on gembani's own Paneyard (2.31)
+
+With gembani's own Paneyard (`bundled`) the agent adds `sessionTools: report` and `extraMcpServers: [request_operator]` to the `queue_run` of every `queue_job`, replacing
+whatever `queue_arguments` said of either: the job's session has only `report_idle`, `job_finished` and the permission prompt, and `request_operator` as its only extra MCP
+server. A machine on another Paneyard (not `bundled`) queues exactly the arguments it was sent. No capability: `needs: [paneyard.bundled]` says which.
+
 ### Several repositories (2.19, capability `repository_sets`)
 
 `queue_job` may carry `repositories` (every repository of the project, the primary first: `{ name, base_branch, base_commit }`; `repository` and `base_commit` stay

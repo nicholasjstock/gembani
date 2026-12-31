@@ -48,11 +48,11 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.30"
+  VERSION = "2.31"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
-  PANEYARD_COMMIT = "b65eb7dbb8507bb77d63974e7491fee105379681"
+  PANEYARD_COMMIT = "ade435711e6b6401dd5736beb816cddfcb690c0d"
 
   USAGE = <<~TEXT
     #{PROGRAM} #{VERSION}: use Factory from this machine.
@@ -8616,10 +8616,16 @@ module Gembani
 
       private
 
+      # What every job queued in gembani's own Paneyard asks for, whatever the server sent in queue_arguments: a session
+      # with only what it needs to report (no queueing, listing or reading of jobs, no messages to other sessions), and
+      # `request_operator` as its only extra MCP server (OwnPaneyard#write_extra_mcp_servers!).
+      BUNDLED_JOB_TOOLS = { "sessionTools" => "report", "extraMcpServers" => [ "request_operator" ].freeze }.freeze
+
       def queue_job(arguments)
         key = arguments.fetch("launch").to_s
         # With the brief files where this machine's Paneyard takes them.
         queue_arguments = @paneyard.with_brief(arguments.fetch("queue_arguments").to_h, arguments["brief"]).merge("clientKey" => key)
+        queue_arguments.merge!(BUNDLED_JOB_TOOLS) if bundled?
         if (inputs = arguments["inputs"]) # after the brief, whose instructions name the checkouts too
           directory = reference_checkouts(inputs.to_h)
           input_files(inputs.to_h, directory) # all of them, or nothing is queued

@@ -120,6 +120,9 @@ leaves:
         lib: main
         tool: main
       clientKey: lab-1
+      sessionTools: report
+      extraMcpServers:
+      - request_operator
   origins:
     lib: {}
     tool: {}

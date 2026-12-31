@@ -450,6 +450,23 @@ class MachineAgentTest < ClientTest
     assert_empty JSON.parse(File.read(@state_file))["watching"]
   end
 
+  test "every job queued in gembani's own Paneyard asks for the small set, whatever the server sent; another Paneyard is sent what it was" do
+    workspaces = Object.new
+    workspaces.define_singleton_method(:prepare!) { |_paneyard, **_given| nil }
+    bundled = Role::Worker.new(paneyard: paneyard_client, workspaces: workspaces)
+    wanted = { "sessionTools" => "all", "extraMcpServers" => [ "anything", "request_operator" ] }
+    [ command_arguments("lab-1"), command_arguments("lab-2").tap { |each| each["queue_arguments"].merge!(wanted) } ].each do |arguments|
+      bundled.execute("queue_job", arguments.merge("repository" => "sim", "base_commit" => "b" * 40))
+    end
+    assert_equal [ [ "report", [ "request_operator" ] ] ] * 2, @paneyard.queued.map { |sent| sent.values_at("sessionTools", "extraMcpServers") }
+
+    plain = Role::Worker.new(paneyard: paneyard_client)
+    plain.execute("queue_job", command_arguments("lab-3"))
+    sent = @paneyard.queued.last
+    assert_equal "lab-3", sent["clientKey"]
+    assert_equal [ nil, nil ], sent.values_at("sessionTools", "extraMcpServers"), "a machine on another Paneyard is unchanged"
+  end
+
   test "with gembani's own Paneyard a herdr job is refused; runs queued in the one used before are followed and called off there" do
     before = FakeMachinePaneyard.new(File.join(@sandbox, "before"))
     before.runs["run-old"] = { "runId" => "run-old", "status" => "running", "session" => { "live" => true }, "arguments" => { "workspace" => "sim" } }
