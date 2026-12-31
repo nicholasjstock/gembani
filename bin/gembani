@@ -48,7 +48,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.30"
+  VERSION = "2.31"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -4279,9 +4279,12 @@ module Gembani
       # `looked`: when each of its clones was last in step with origin. `disk`: how much room
       # it has ({ "free", "size" } in bytes), when it knows.
       # `host`: its CPUs, load, memory and swap (Host.load_report), only the keys it could read.
-      def claim(looked: {}, disk: nil, host: nil, environment_status: nil)
+      # `waits`: set while the machine waits to move to a newer gembani ({ "moving_to", "jobs", "checks" }): the server hands it
+      # no queue_job and no run_check then, and every other command as before.
+      def claim(looked: {}, disk: nil, host: nil, environment_status: nil, waits: nil)
         post("/machine/commands", JSON.generate({ "looked" => looked, "disk" => disk, "host" => (host unless host.nil? || host.empty?),
-                                                  "environment_status" => (environment_status unless environment_status.nil? || environment_status.empty?) }.reject { |_, value| value.nil? }), "application/json")
+                                                  "environment_status" => (environment_status unless environment_status.nil? || environment_status.empty?),
+                                                  "waits" => waits }.reject { |_, value| value.nil? }), "application/json")
       end
 
       # Returns the event numbers the server now holds.
@@ -9016,14 +9019,14 @@ module Gembani
         @checks&.tidy
         flush
         @operator&.collect # before the commands: an answer may be handed out for a request just made
-        unless @moving # once it will move, it takes nothing new: what is queued waits for the new version
-          asked = @server.claim(looked: (@repositories && @repositories.looked) || {}, disk: disk, host: host, environment_status: @environment_status.call)
-          take_commands(asked.fetch("commands"))
-          flush if started_check?(asked.fetch("commands"))
-          report_budget(asked["budget_drivers"])
-          sync_repositories(asked["repositories"])
-          sweep_trials
-        end
+        # Once it will move it still calls in every turn (a cancel, an answer for a job that waits, a stop for a check are
+        # what ends what it waits for), says that it waits, and takes no new job or check: what is queued waits for the new version.
+        asked = @server.claim(looked: (@repositories && @repositories.looked) || {}, disk: disk, host: host, environment_status: @environment_status.call, waits: waits)
+        take_commands(asked.fetch("commands"))
+        flush if started_check?(asked.fetch("commands"))
+        report_budget(asked["budget_drivers"])
+        sync_repositories(asked["repositories"])
+        sweep_trials
         watch
         watch_checks
         @operator&.settle
@@ -9159,9 +9162,25 @@ module Gembani
         commands.any? && commands.all? { |command| command["op"] == "run_check" }
       end
 
+      NEW_WORK = %w[queue_job run_check].freeze
+
+      # What this machine says in its call in while it waits to move: the version, and what it waits for.
+      def waits
+        return unless @moving
+
+        { "moving_to" => @moving, "jobs" => @state.watching.size, "checks" => (@state["checks"] || {}).size }
+      end
+
       def take_commands(commands)
         commands.each do |command|
           key = command.fetch("key")
+          # An older server hands out new work to a machine that waits: it stays queued there (no answer, so it is handed out
+          # again to the new version), never failed. A command already answered is said again, as ever.
+          if @moving && NEW_WORK.include?(command["op"]) && !@state.done[key]
+            say("#{command['op']} #{key} waits: moving to gembani #{@moving}") unless (@kept_back ||= {})[key]
+            @kept_back[key] = true
+            next
+          end
           # Handed out again: the server never got the answer. Say it again; do not do it again.
           payload = @state.done[key] || perform(command)
           emit("command_result", payload)

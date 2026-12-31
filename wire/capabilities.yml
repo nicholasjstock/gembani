@@ -22,7 +22,7 @@ capabilities:
   trials:               { since: "2.9",  says: "start_run may name a factory.yml, whose check command is read from a copy kept here" }
   gembani:              { since: "2.14", says: "the gembani this machine runs" }
   gembani.version:      { since: "2.14", says: "its version" }
-  gembani.moving_to:    { since: "2.14", says: "the newer version it will move to once nothing runs; taking no new work meanwhile", optional: true }
+  gembani.moving_to:    { since: "2.14", says: "the newer version it will move to once nothing runs; taking no new work meanwhile. From 2.31 it keeps calling in while it waits, and says so in the call (`waits`: `moving_to`, `jobs`, `checks`; wire/README.md, 'A machine that waits to move')", optional: true }
   work_refs:            { since: "2.10", says: "push_branch and add_to_branch take `work_ref`: the work kept on origin beside the branches" }
   input_files:          { since: "2.12", says: "queue_job's and run_check's `inputs` take `files`, fetched here from the server" }
   check_output:         { since: "2.16", says: "a check's whole output goes up as a file before its `check` event, which names it as `output_file`" }

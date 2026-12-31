@@ -1,0 +1,60 @@
+says: a machine that waits to move to a newer gembani calls in and says so (the version, the jobs and checks it waits for); the server hands it the cancel of the job it waits for and no queue_job
+since: "2.31"
+needs: [gembani.moving_to]
+world:
+  moving_to: "9.9"
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  paneyard:
+    runs: { run-1: { status: running, session: { live: true, agentStatus: working } } }
+  operator: { running: { run-1: lab-1 } }
+commands:
+- op: queue_job
+  arguments:
+    launch: lab-2
+    repository: sim
+    base_commit: base
+    queue_arguments: { workspace: sim, task: "Build: lab-2", instructions: Write one line., driver: claude, backend: process, baseBranch: main }
+- op: cancel_job
+  arguments: { run_id: run-1, workspace: sim }
+then:
+- claim:
+    waits:
+      moving_to: '9.9'
+      jobs: 1
+      checks: 0
+- event:
+    kind: command_result
+    payload:
+      key: cmd-2
+      ok: true
+      result:
+        said: 'Its session was closed: the agent quit and its worktree was kept.'
+- event:
+    kind: job
+    payload:
+      run:
+        runId: run-1
+        status: failed
+        backend: process
+        session:
+          live: false
+          agentStatus: working
+          outcome: failed
+          status: failed
+        checkpoints: []
+- claim:
+    waits:
+      moving_to: '9.9'
+      jobs: 0
+      checks: 0
+leaves:
+  origin: {}
+  github: []
+  paneyard:
+  - call: close_session
+    arguments:
+      runId: run-1
+      workspace: sim

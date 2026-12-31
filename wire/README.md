@@ -162,6 +162,16 @@ files that were written (`mode`, `text`). Cases: `cases/deliver_operator_secret/
 * `agent: fresh`: the agent has not run before the case, so what it says on starting (its
   capabilities, where origin stands) is in `then`. Otherwise it has run one turn with no commands.
 
+### A machine that waits to move (2.31)
+
+Once the agent sees a newer gembani it waits to move (exit 75, the supervisor starts the new one) until nothing it started runs. Meanwhile it **keeps calling in every
+turn** (disk, host and environment_status as ever) and the call says it waits: `waits: { moving_to, jobs, checks }`, the version it moves to and how many jobs and checks it
+still follows. The commands that end what it waits for (`cancel_job`, `stop_check`, `answer_operator_request`, `deliver_operator_secret`, the PR operations of running work) are
+therefore handed out as ever. It takes no new work, enforced in both places: the **server** hands a call that says `waits` no `queue_job` and no `run_check` (and every other command), and the
+**agent** leaves a `queue_job` or `run_check` that a server hands it anyway (an older one, which ignores `waits`) unanswered: it stays queued there, is not failed, and is handed out to the new version.
+A server that does not know `waits` still works. `world.moving_to` makes a case's agent wait for that version; `server: { older: true }` makes the stand-in server ignore `waits`.
+Cases: `cases/waits_to_move/`.
+
 ### What a case checks
 
 The agent takes turns until one sends nothing and no check is still running. Then:
@@ -170,8 +180,8 @@ The agent takes turns until one sends nothing and no check is still running. The
    `{ kind, payload }` (its sequence number is only checked to count up by one). An upload is
    `{ launch, path, content }` for a job's file and `{ check, path, content }` for a check's. A
    `{ fetch: <path> }` is a file of a result it fetched from the server for `inputs`, and a
-   `{ claim: { disk, host } }` is a call in that told the server how much room the disk has and what the machine
-   reads of its load, memory and swap (each only when it can say).
+   `{ claim: { disk, host, environment_status, waits } }` is a call in that told the server how much room the disk has, what the machine
+   reads of its load, memory and swap, what its environments hold, and that it waits to move (each only when it can say).
 2. **`leaves`** is exactly what differs from `world`: `origin` maps a ref to the commit it is now
    at (`null` when it is gone; a commit no label names is `{ is, parents, files }`, the files
    being those it changes against its first parent); `github` lists the PR rows that changed (`number` and the

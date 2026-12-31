@@ -194,6 +194,12 @@ class WirePaneyard < FakeMachinePaneyard
   end
 end
 
+# What Movement is to the agent when a newer gembani is there and nothing else runs in Paneyard.
+WaitingMovement = Struct.new(:found) do
+  def newer = found
+  def busy = 0
+end
+
 class WireCasesTest < ClientTest
   Role = Gembani::MachineRole
   IDENTITY = { "GIT_AUTHOR_NAME" => "t", "GIT_AUTHOR_EMAIL" => "t@example.com", "GIT_COMMITTER_NAME" => "t", "GIT_COMMITTER_EMAIL" => "t@example.com",
@@ -427,6 +433,8 @@ class WireCasesTest < ClientTest
     @server.repositories = [ { "name" => "sim", "origin" => @origin, "base_branch" => "main", "branches" => wanted } ] +
                            @others.map { |name, path| { "name" => name, "origin" => path, "base_branch" => "main", "branches" => server["branches"] || world["origin"][name].keys.grep(%r{\Alab/pr-}) } }
     @server.budget_drivers = server["budget_drivers"] || []
+    @server.hands_new_work_to_waiting = server["older"] # a server that does not know `waits`
+    @moving_to = world["moving_to"] # a newer gembani is there: the agent waits to move to it
     @paneyard = WirePaneyard.new(File.join(@sandbox, "paneyard"))
     @servers << @paneyard
     @paneyard.workspaces.first["repositoryPath"] = @workspace
@@ -479,7 +487,7 @@ class WireCasesTest < ClientTest
     (@running || {}).each { |run, launch| state.watching[run] = { "workspace" => "sim", "launch" => launch } } # runs the agent follows, as queue_job made it
     own = @bundled ? { workspaces: Role::Workspaces.new(root: File.join(@sandbox, "workspaces"), repositories: kept) } : {}
     Role::Agent.new(server: server, state: state, worker: Role::Worker.new(paneyard: paneyard, repositories: kept, checks: checks, server: server, trials: Gembani::Trials.new(root: File.join(@sandbox, "trials")), operator: operator, **own),
-                    repositories: kept, checks: checks, operator: operator, capabilities: -> { Role::Capabilities.discover(paneyard: paneyard, environments: @service) }, disk: -> { @disk }, host: -> { @host || {} }, environment_status: -> { @service&.status? ? @service.status_now : nil }, log: ->(line) { @said << line })
+                    repositories: kept, checks: checks, operator: operator, capabilities: -> { Role::Capabilities.discover(paneyard: paneyard, environments: @service) }, disk: -> { @disk }, host: -> { @host || {} }, movement: (WaitingMovement.new(@moving_to) if @moving_to), environment_status: -> { @service&.status? ? @service.status_now : nil }, log: ->(line) { @said << line })
   end
 
   # Turns until one says nothing new and no check is running.
@@ -523,7 +531,7 @@ class WireCasesTest < ClientTest
         [ { "upload" => own.merge("path" => upload["path"], "content" => upload["bytes"].dup.force_encoding("UTF-8").scrub) } ]
       elsif request["method"] == "GET" && route.start_with?("/machine/results/")
         [ { "fetch" => request["path"] } ]
-      elsif route == "/machine/commands" && (told = JSON.parse(request["body"]).slice("disk", "host", "environment_status")).any?
+      elsif route == "/machine/commands" && (told = JSON.parse(request["body"]).slice("disk", "host", "environment_status", "waits")).any?
         [ { "claim" => told } ]
       else
         []

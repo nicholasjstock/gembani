@@ -38,10 +38,9 @@ class MachineAgentTest < ClientTest
   test "a newer gembani found while gembani's own Paneyard has a job queued or running, one this agent does not follow, waits until it has none" do
     newer = Newer.new("9.9", 1)
     moving = agent(movement: newer)
-    claims = @server.claims.size
     moving.turn
     moving.turn
-    assert_equal claims, @server.claims.size, "it takes nothing new meanwhile"
+    assert_equal({ "moving_to" => "9.9", "jobs" => 0, "checks" => 0 }, @server.claims.last["waits"], "it keeps calling in, and says it waits")
     assert_nil moving.instance_variable_get(:@move_ready), "a job is in Paneyard: moving would restart it"
     assert_equal 1, @said.count { |line| line.include?("1 job queued or running in Paneyard: it moves once they have ended") }, "said once"
 
@@ -60,8 +59,10 @@ class MachineAgentTest < ClientTest
     queue_command("queue-lab-2")
     moving.turn
     moving.turn
-    assert_equal claims, @server.claims.size, "it asks for no work once it will move"
+    assert_operator @server.claims.size, :>, claims, "it keeps calling in once it will move"
+    assert_equal({ "moving_to" => "9.9", "jobs" => 1, "checks" => 0 }, @server.claims.last["waits"], "and says what it waits for")
     assert_equal 1, @paneyard.queued.size, "what was queued meanwhile waits"
+    assert_empty @server.results.select { |result| result["key"] == "queue-lab-2" }, "a queue_job an older server hands it is left queued, not answered, not failed"
     assert_nil moving.instance_variable_get(:@move_ready), "the job still runs"
     assert(@said.any? { |line| line.include?("gembani 9.9 is there") && line.include?("taking no new work") })
     assert_equal "9.9", @server.events.select { |event| event["kind"] == "machine" }.last.dig("payload", "capabilities", "gembani", "moving_to")
@@ -72,12 +73,34 @@ class MachineAgentTest < ClientTest
     assert_equal 1, @paneyard.queued.size
 
     idle = agent(state: Role::State.new(File.join(@sandbox, "idle.json"), log: ->(line) { @said << line }), movement: Newer.new("9.9"))
-    before = @server.claims.size
     assert_equal :move, idle.run(interval: 0)
-    assert_equal before, @server.claims.size, "it took nothing on the way out"
+    before = @server.claims.size
     nothing = agent(state: Role::State.new(File.join(@sandbox, "none.json"), log: ->(line) { @said << line }), movement: Newer.new(nil))
     nothing.turn
     assert_operator @server.claims.size, :>, before, "no newer one: it works as before"
+  end
+
+  test "a machine that waits to move calls in every turn, takes a cancel, takes no new job or check, and moves once nothing runs" do
+    queue_command("queue-lab-1")
+    agent.turn
+    run_id = only(@server.results).dig("result", "run_id")
+    @paneyard.update(run_id, "status" => "running", "session" => { "live" => true })
+
+    moving = agent(state: Role::State.new(@state_file, log: ->(line) { @said << line }), movement: Newer.new("9.9"))
+    queue_command("queue-lab-2")
+    @server.add_command("check-1", "run_check", { "key" => "check-1" })
+    @server.add_command("cancel-1", "cancel_job", { "run_id" => run_id, "workspace" => "sim" })
+    claims = @server.claims.size
+    queued = @paneyard.queued.size
+    moving.turn
+    assert_equal claims + 1, @server.claims.size, "it called in"
+    assert_equal({ "moving_to" => "9.9", "jobs" => 1, "checks" => 0 }, @server.claims.last["waits"])
+    assert(@server.results.any? { |result| result["key"] == "cancel-1" && result["ok"] }, "the cancel of what it waits for was taken")
+    assert_equal %w[cancel-1 queue-lab-1], @server.results.map { |result| result["key"] }.sort, "no new job and no check was taken or answered"
+    assert_equal queued, @paneyard.queued.size, "nothing was queued in Paneyard"
+
+    assert_equal :move, moving.run(interval: 0)
+    assert_equal({ "moving_to" => "9.9", "jobs" => 0, "checks" => 0 }, @server.claims.last["waits"])
   end
 
   test "a job is queued once from its command, and its end and its files come back as numbered events; what the session shows stays here" do

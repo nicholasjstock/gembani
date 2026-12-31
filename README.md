@@ -416,7 +416,8 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
   server's `/client/gembani`; Lab's `bin/gembani`: what it runs after fetching), and once found it takes no new work, waits until no job or check it started runs
   and no job is queued or running in gembani's own Paneyard (which the move restarts, as `update` waits for),
   then replaces the file (installed copy) and starts `work` again in the same process (same pid, lock, pid file; Paneyard's runs are followed as after any restart).
-  Capabilities say `gembani.version` and, while waiting, `gembani.moving_to`.
+  Capabilities say `gembani.version` and, while waiting, `gembani.moving_to`. (2.31) While it waits it keeps calling in every turn, and the call says `waits` (the version, and how many jobs and checks it still follows),
+  so a cancel, an answer or a stop that ends what it waits for still reaches it; the server hands it no new job or check, and the agent leaves one an older server hands it queued (wire/README.md).
 - **A check's whole output** (2.16). Whenever a check ends (passed, failed, stopped, or one that serves), the machine uploads its whole log, streamed from disk, to
   `POST /machine/check_artifacts` at the reserved path `.gembani/check-output.log` (with `X-Sha256`), before the `check` event. The event keeps its 4,000-character
   `log` and adds `output_file: {path, bytes, sha256}` (absent if the upload failed, which is said in the machine's log); `files` still counts only $FACTORY_OUT's.
