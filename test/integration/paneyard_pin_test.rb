@@ -27,10 +27,14 @@ class PaneyardPinTest < ClientTest
   end
 
   # The branches (local and remote-tracking, not HEAD) holding `commit`, or nil when the
-  # repository has no branch at all to say anything from.
+  # repository has no branch at all to say anything from, or is a shallow clone without the commit: a box's check has
+  # only the one commit of each repository beside it (Environments' shallow copy), so a pin behind that commit is not
+  # in it, and that says nothing about where the pin is. A full clone without the commit has it on none of its branches.
   def branches_holding(directory, commit)
     any, = git(directory, "for-each-ref", "--count=1", "refs/heads", "refs/remotes")
     return nil if any.empty?
+    return nil if git(directory, "rev-parse", "--is-shallow-repository").first == "true" &&
+                  !git(directory, "cat-file", "-e", "#{commit}^{commit}").last
 
     held, = git(directory, "for-each-ref", "--contains", commit, "--format=%(refname:short)", "refs/heads", "refs/remotes")
     held.lines.map(&:strip).reject { |name| name.empty? || name.end_with?("/HEAD") }
@@ -71,6 +75,26 @@ class PaneyardPinTest < ClientTest
       system(*commit.("the set's own"), chdir: beside, exception: true)
       refute on_base?(beside), "a commit of the set's own, on no base"
       refute on_base?(File.join(dir, "nowhere")), "a checkout git cannot answer for is still checked"
+    end
+  end
+
+  test "a shallow clone without the commit cannot say where it is; a full clone without it has it on no branch" do
+    Dir.mktmpdir do |dir|
+      origin = File.join(dir, "origin")
+      commit = ->(message) { [ "git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", message ] }
+      system("git", "init", "-q", "-b", "main", origin, exception: true)
+      system(*commit.("pinned"), chdir: origin, exception: true)
+      pinned, = git(origin, "rev-parse", "HEAD")
+      system(*commit.("base moves"), chdir: origin, exception: true)
+
+      shallow = File.join(dir, "shallow")
+      system("git", "clone", "-q", "--depth", "1", "file://#{origin}", shallow, exception: true)
+      assert_nil branches_holding(shallow, pinned), "a shallow clone that lacks the commit cannot say"
+
+      full = File.join(dir, "full")
+      system("git", "clone", "-q", origin, full, exception: true)
+      assert_includes branches_holding(full, pinned), "origin/main"
+      assert_equal [], branches_holding(full, "0" * 40), "a commit a full clone has not got is on none of its branches"
     end
   end
 
