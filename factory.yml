@@ -2,17 +2,33 @@
 # --help gets a HOME of its own, since every command first moves what an older client kept.
 # tests also run in a set's check, with the other repositories of the set beside them at ../<name>.
 cross_checks: [ tests ]
+# A command may name an environment: a box a machine's provider makes for it (README, "A check in a box").
+environments:
+  # Ruby 4.0.1 and git (factory/environments/tests.Dockerfile). A MicroVM here is at most 2 vCPU / 4 GB, so the suite is cut into 3 shards (bin/test,
+  # FACTORY_SHARD and FACTORY_SHARDS), each box leaving its report in shard-<i>/test-report/. Three, because the account runs at most 10 vCPUs at once
+  # and other checks need room beside these 6; one box of 2 CPUs runs the suite without Docker in 225 s (444 s of files, the longest file 97 s).
+  tests:
+    image: factory/environments/tests.Dockerfile
+    cpus: 2
+    memory: 4
+    shards: 3
 commands:
-  tests: >-
-    ruby -c bin/gembani && ruby -c bin/factory && ruby -c bin/factory-mcp &&
-    HOME="$(mktemp -d)" "$(ruby -rrbconfig -e 'print RbConfig.ruby')" bin/gembani --help &&
-    "$(ruby -rrbconfig -e 'print RbConfig.ruby')" bin/test
+  tests:
+    run: >-
+      ruby -c bin/gembani && ruby -c bin/factory && ruby -c bin/factory-mcp &&
+      HOME="$(mktemp -d)" "$(ruby -rrbconfig -e 'print RbConfig.ruby')" bin/gembani --help &&
+      "$(ruby -rrbconfig -e 'print RbConfig.ruby')" bin/test
+    environment: tests
+  # Runs on the machine: a box has no Docker daemon, and this one file needs a real one (5 tests, about 212 s). With GEMBANI_TEST_DOCKER=1 a machine
+  # without Docker fails instead of skipping. Run after `test` in the workflows that check a change.
+  docker_tests: GEMBANI_TEST_DOCKER=1 bin/test test/integration/docker_environment_test.rb
 
 # These are the workflows Factory runs this project's work through, each naming commands from `commands:` above.
 workflows:
   default:
     then:
     - test
+    - { command: docker_tests, level: pr }
   # record-setup makes no change and queues no make job: it takes the code to record as one work input and its one
   # step is the record-setup agent on exactly that. Start it with start_run, workflow record-setup, inputs
   # { work: [ { branch: "main" } ] }. The agent runs script/record-setup and asks the operator for each sign-in;
@@ -29,8 +45,8 @@ workflows:
   # once merged, so it starts from main as it then is), combines them, tests, proposes and merges.
   dangerous-merge:
     description: "DANGEROUS, only on the operator's word: takes finished results, combines them, tests, proposes and merges on GitHub without asking."
-    then: [combine, test, propose, merge]
+    then: [combine, test, { command: docker_tests, level: pr }, propose, merge]
   # dangerous-make makes the change it is asked for, tests it, proposes and merges it without asking.
   dangerous-make:
     description: "DANGEROUS, only on the operator's word: makes the change, tests it, proposes and merges it on GitHub without asking."
-    then: [test, propose, merge]
+    then: [test, { command: docker_tests, level: pr }, propose, merge]
