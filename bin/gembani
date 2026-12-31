@@ -48,7 +48,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.31"
+  VERSION = "2.32"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -147,6 +147,40 @@ module Gembani
 
   class Problem < StandardError; end
 
+  # An instance: a named set of everything `work`, `mcp` and the rest keep on this computer (the
+  # README's "Two instances on one computer"). GEMBANI_INSTANCE (or the global `--instance NAME`)
+  # names it; unset or empty is the unnamed one, whose places, names and ports are exactly what
+  # they were before instances existed.
+  INSTANCE_NAME = /\A[A-Za-z0-9_-]+\z/.freeze
+
+  # The instance the environment names: nil for the unnamed one. Anything but letters, digits,
+  # `-` and `_` is refused in words (the name is part of file names, a unit name and a label).
+  def self.instance(env = ENV)
+    name = (env["GEMBANI_INSTANCE"] || "").strip
+    return nil if name.empty?
+    raise Problem, "The instance name #{name.inspect} is not allowed: use letters, digits, - and _ (GEMBANI_INSTANCE or --instance)." unless name.match?(INSTANCE_NAME)
+
+    name
+  end
+
+  # Where an instance keeps what a default path names: the directory `gembani` or `factory`
+  # right under ~/.config, ~/.local/share or ~/.local/state becomes `gembani-<name>` or
+  # `factory-<name>`, beside the unnamed one's. Any other path, and every path of the unnamed
+  # instance, is as given.
+  PLACE_ROOTS = %r{\A(~/\.(?:config|local/share|local/state))/(gembani|factory)(?=/|\z)}.freeze
+
+  def self.place(path, instance = self.instance)
+    instance ? path.sub(PLACE_ROOTS) { "#{$1}/#{$2}-#{instance}" } : path
+  end
+
+  # The name Claude Code knows this instance's MCP server by: gembani, or gembani-<instance>.
+  def self.entry_name(instance = self.instance) = suffixed(PROGRAM, instance)
+
+  # The unit, label and log names of the service of `instance` (nil: today's names).
+  def self.suffixed(name, instance, separator = "-")
+    instance ? "#{name}#{separator}#{instance}" : name
+  end
+
   # A file another process or turn may read at any moment: written whole to a temporary file
   # beside it, then renamed into place (atomic on one filesystem), so a reader sees the old
   # file or the new one, never an empty or half-written one.
@@ -177,6 +211,8 @@ module Gembani
 
     # What it did or could not do, each in a line (said on stderr: stdout may be MCP's).
     def self.run
+      return [] if Gembani.instance # an instance made after the move: it has nothing of an older version to move
+
       PLACES.map do |setting, old, new|
         next if Gembani.env(setting)
 
@@ -209,7 +245,7 @@ module Gembani
     attr_reader :file, :url, :token
 
     def initialize
-      @file = File.expand_path(Gembani.env("ENV") || "~/.config/gembani/machine.env")
+      @file = File.expand_path(Gembani.env("ENV") || Gembani.place("~/.config/gembani/machine.env"))
       saved = read
       @url = (Gembani.env("URL") || saved["GEMBANI_URL"] || saved["FACTORY_URL"]).to_s.chomp("/")
       @token = (Gembani.env("TOKEN") || saved["GEMBANI_TOKEN"] || saved["FACTORY_TOKEN"]).to_s
@@ -366,7 +402,7 @@ module Gembani
 
     def initialize(server)
       @server = server
-      @root = File.expand_path(Gembani.env("SOURCE") || "~/.local/share/gembani/source")
+      @root = File.expand_path(Gembani.env("SOURCE") || Gembani.place("~/.local/share/gembani/source"))
     end
 
     # The projects this machine's person works on, as the server says; when it cannot be
@@ -607,7 +643,7 @@ module Gembani
       @source = source
       @settings = settings
       @factory = factory
-      @root = File.expand_path(Gembani.env("PREVIEWS") || "~/.local/share/gembani/previews")
+      @root = File.expand_path(Gembani.env("PREVIEWS") || Gembani.place("~/.local/share/gembani/previews"))
     end
 
     # Starts it, or says it is already up at the PR's head; a preview of the same PR or
@@ -977,7 +1013,7 @@ module Gembani
       @source = source
       @factory = factory
       @said = said
-      @root = File.expand_path(Gembani.env("CHECKOUTS") || "~/.local/share/gembani/checkouts")
+      @root = File.expand_path(Gembani.env("CHECKOUTS") || Gembani.place("~/.local/share/gembani/checkouts"))
     end
 
     def make(project, target)
@@ -1318,7 +1354,7 @@ module Gembani
     attr_reader :root
 
     def initialize(root: nil)
-      @root = File.expand_path(root || Gembani.env("TRIALS") || DIRECTORY)
+      @root = File.expand_path(root || Gembani.env("TRIALS") || Gembani.place(DIRECTORY))
     end
 
     # The arguments Lab is sent for a start_run that names a file here: the caller's, unchanged,
@@ -1992,7 +2028,7 @@ module Gembani
       @env = env
       home_directory = present(env["HOME"]) || Dir.home
       @home = File.expand_path(Gembani.env("PANEYARD_HOME") || File.join(home_directory, ".local", "share", "gembani", "paneyard"))
-      @state = File.expand_path(Gembani.env("PANEYARD_STATE") || File.join(present(env["XDG_STATE_HOME"]) || File.join(home_directory, ".local", "state"), "gembani", "paneyard"))
+      @state = File.expand_path(Gembani.env("PANEYARD_STATE") || File.join(present(env["XDG_STATE_HOME"]) || File.join(home_directory, ".local", "state"), Gembani.suffixed("gembani", Gembani.instance(env)), "paneyard"))
       @origin = Gembani.env("PANEYARD_ORIGIN") || "https://github.com/#{PANEYARD_REPOSITORY}.git"
     end
 
@@ -2008,8 +2044,13 @@ module Gembani
       File.join(checkout, ".paneyard", "runtime", "bin", "ruby")
     end
 
+    # An instance has workspaces of its own, in its own `gembani-<name>` data directory; the
+    # versions and runtimes beside `home` are shared. GEMBANI_PANEYARD_HOME names the home, workspaces too.
     def workspaces
-      File.join(home, "workspaces")
+      instance = Gembani.instance(@env)
+      return File.join(home, "workspaces") if instance.nil? || Gembani.env("PANEYARD_HOME")
+
+      File.join(File.dirname(File.dirname(home)), "gembani-#{instance}", File.basename(home), "workspaces")
     end
 
     def log_file
@@ -2419,7 +2460,8 @@ module Gembani
 
     def start_machine
       env = @environment.merge("PANEYARD_URL" => @paneyard.url, "GEMBANI_PANEYARD_BUNDLED" => @paneyard.commit,
-        "GEMBANI_PANEYARD_WORKSPACES" => @paneyard.workspaces, "GEMBANI_PANEYARD_BEFORE" => @before)
+        "GEMBANI_PANEYARD_WORKSPACES" => @paneyard.workspaces, "GEMBANI_PANEYARD_BEFORE" => @before,
+        "GEMBANI_WORK_VERSION" => VERSION) # the version of this supervisor: the agent moves it when the agent's own code is newer
       pid = Process.spawn(env, *@machine, in: File::NULL)
       if @pid_file
         FileUtils.mkdir_p(File.dirname(@pid_file))
@@ -2588,32 +2630,54 @@ module Gembani
   # launchd's AbandonProcessGroup. Reinstall after the PATH or those places change.
   class Service
     LABEL = "com.gembani.work"
-    SYSTEMD_NAME = "gembani-work.service"
     RESTART_SECONDS = 5
     # Places it passes on when set: paths and Paneyard's address, nothing secret.
-    PASSED = %w[GEMBANI_ENV GEMBANI_PANEYARD_HOME GEMBANI_PANEYARD_STATE GEMBANI_PANEYARD_SLOTS GEMBANI_PANEYARD_PORT PANEYARD_URL FACTORY_STATE FACTORY_REPOS FACTORY_COMMANDS FACTORY_CHECKS XDG_CONFIG_HOME XDG_STATE_HOME].freeze
+    PASSED = %w[GEMBANI_INSTANCE GEMBANI_ENV GEMBANI_PANEYARD_HOME GEMBANI_PANEYARD_STATE GEMBANI_PANEYARD_SLOTS GEMBANI_PANEYARD_PORT PANEYARD_URL
+                GEMBANI_STATE GEMBANI_REPOS GEMBANI_COMMANDS GEMBANI_CHECKS GEMBANI_OPERATOR_DIR GEMBANI_PREVIEWS GEMBANI_CHECKOUTS GEMBANI_TRIALS GEMBANI_SOURCE
+                FACTORY_STATE FACTORY_REPOS FACTORY_COMMANDS FACTORY_CHECKS XDG_CONFIG_HOME XDG_STATE_HOME].freeze
 
-    attr_reader :platform
+    attr_reader :platform, :instance
 
-    # `program`: this file; `settings`: the machine's file it reads.
-    def initialize(program:, settings:, env: ENV, platform: RUBY_PLATFORM, ruby: RbConfig.ruby)
+    # `program`: this file; `settings`: the machine's file it reads. `instance`: the one whose service this is
+    # (the environment's, by default); a named instance has a unit, label and log of its own.
+    def initialize(program:, settings:, env: ENV, platform: RUBY_PLATFORM, ruby: RbConfig.ruby, instance: Gembani.instance(env))
       @program = program
       @settings = settings
       @env = env
       @ruby = ruby
+      @instance = instance
       @platform = platform.include?("darwin") ? :launchd : :systemd
     end
 
+    # com.gembani.work, or com.gembani.work.<instance>.
+    def label = Gembani.suffixed(LABEL, instance, ".")
+
+    # gembani-work.service, or gembani-work-<instance>.service.
+    def unit_name = "#{Gembani.suffixed('gembani-work', instance)}.service"
+
     def path
       if platform == :launchd
-        File.join(home, "Library", "LaunchAgents", "#{LABEL}.plist")
+        File.join(home, "Library", "LaunchAgents", "#{label}.plist")
       else
-        File.join(present(@env["XDG_CONFIG_HOME"]) || File.join(home, ".config"), "systemd", "user", SYSTEMD_NAME)
+        File.join(present(@env["XDG_CONFIG_HOME"]) || File.join(home, ".config"), "systemd", "user", unit_name)
       end
     end
 
     def log
-      File.join(home, "Library", "Logs", "gembani-work.log")
+      File.join(home, "Library", "Logs", "#{Gembani.suffixed('gembani-work', instance)}.log")
+    end
+
+    # The services of every instance installed here, as [instance, Service]: the unnamed one's first.
+    def self.installed(program:, settings:, env: ENV, platform: RUBY_PLATFORM, ruby: RbConfig.ruby)
+      probe = new(program: program, settings: settings, env: env, platform: platform, ruby: ruby, instance: nil)
+      pattern = File.join(File.dirname(probe.path), probe.platform == :launchd ? "#{LABEL}*.plist" : "gembani-work*.service")
+      Dir.glob(pattern).sort.filter_map do |file|
+        name = File.basename(file)[probe.platform == :launchd ? /\A#{Regexp.escape(LABEL)}(?:\.(.+))?\.plist\z/ : /\Agembani-work(?:-(.+))?\.service\z/, 1]
+        next unless name.nil? || name.match?(Gembani::INSTANCE_NAME)
+
+        service = new(program: program, settings: settings, env: env, platform: platform, ruby: ruby, instance: name)
+        service if service.path == file
+      end
     end
 
     def content
@@ -2625,34 +2689,35 @@ module Gembani
       if platform == :launchd
         [ [ "launchctl", "bootstrap", "gui/#{Process.uid}", path ] ]
       else
-        [ %w[systemctl --user daemon-reload], [ "systemctl", "--user", "enable", SYSTEMD_NAME ], [ "systemctl", "--user", "restart", SYSTEMD_NAME ] ]
+        [ %w[systemctl --user daemon-reload], [ "systemctl", "--user", "enable", unit_name ], [ "systemctl", "--user", "restart", unit_name ] ]
       end
     end
 
     def restart_commands
       if platform == :launchd
-        [ [ "launchctl", "kickstart", "-k", "gui/#{Process.uid}/#{LABEL}" ] ]
+        [ [ "launchctl", "kickstart", "-k", "gui/#{Process.uid}/#{label}" ] ]
       else
-        [ [ "systemctl", "--user", "restart", SYSTEMD_NAME ] ]
+        [ [ "systemctl", "--user", "restart", unit_name ] ]
       end
     end
 
     def disable_commands
       if platform == :launchd
-        [ [ "launchctl", "bootout", "gui/#{Process.uid}/#{LABEL}" ] ]
+        [ [ "launchctl", "bootout", "gui/#{Process.uid}/#{label}" ] ]
       else
-        [ [ "systemctl", "--user", "disable", "--now", SYSTEMD_NAME ], %w[systemctl --user daemon-reload] ]
+        [ [ "systemctl", "--user", "disable", "--now", unit_name ], %w[systemctl --user daemon-reload] ]
       end
     end
 
     # Where to read what it says.
     def logs
-      platform == :launchd ? log : "journalctl --user -u #{SYSTEMD_NAME} -f"
+      platform == :launchd ? log : "journalctl --user -u #{unit_name} -f"
     end
 
     def environment
       passed = PASSED.to_h { |name| [ name, present(@env[name]) ] }
       passed["GEMBANI_ENV"] = @settings
+      passed["GEMBANI_INSTANCE"] = instance
       { "PATH" => @env["PATH"].to_s }.merge(passed.compact)
     end
 
@@ -2660,9 +2725,9 @@ module Gembani
 
     def systemd
       <<~UNIT
-        # Written by `#{PROGRAM} work --install`; `#{PROGRAM} work --uninstall` removes it.
+        # Written by `#{PROGRAM}#{" --instance #{instance}" if instance} work --install`; `#{PROGRAM}#{" --instance #{instance}" if instance} work --uninstall` removes it.
         [Unit]
-        Description=Gembani machine agent (#{PROGRAM} work: runs Factory's jobs and checks on this machine)
+        Description=Gembani machine agent (#{PROGRAM} work: runs Factory's jobs and checks on this machine#{", instance #{instance}" if instance})
         After=network-online.target
         StartLimitIntervalSec=0
 
@@ -2686,7 +2751,7 @@ module Gembani
         <!-- Written by #{PROGRAM} work, install; its uninstall removes it. -->
         <plist version="1.0">
         <dict>
-          <key>Label</key><string>#{LABEL}</string>
+          <key>Label</key><string>#{label}</string>
           <key>ProgramArguments</key>
           <array>
             <string>#{xml(@ruby)}</string>
@@ -3745,7 +3810,7 @@ module Gembani
       case [ method, target.path ]
       when [ "GET", "/" ]
         nonce = SecureRandom.hex(12)
-        [ 200, "text/html", PAGE.gsub("NONCE", nonce), "Content-Security-Policy: default-src 'none'; script-src 'nonce-#{nonce}'; " \
+        [ 200, "text/html", PAGE.gsub("NONCE", nonce).gsub("TITLE_SUFFIX", Gembani.instance ? " (instance #{Gembani.instance})" : ""), "Content-Security-Policy: default-src 'none'; script-src 'nonce-#{nonce}'; " \
           "style-src 'nonce-#{nonce}'; connect-src 'self'; frame-ancestors 'none'\r\n" ]
       when [ "GET", "/data" ] then [ 200, "application/json", JSON.generate(view) ]
       when [ "GET", "/log" ] then [ 200, "application/json", JSON.generate(log(URI.decode_www_form(target.query.to_s).to_h)) ]
@@ -3881,7 +3946,7 @@ module Gembani
     PAGE = <<~'HTML'
       <!doctype html>
       <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-      <title>gembani: this machine</title>
+      <title>gembani: this machineTITLE_SUFFIX</title>
       <style nonce="NONCE">
         :root { color-scheme: light dark; --line: #8884; }
         body { font: 14px/1.45 system-ui, sans-serif; margin: 0 auto; max-width: 70rem; padding: 1rem; }
@@ -3892,7 +3957,7 @@ module Gembani
         button { margin-right: .4rem; } table { border-collapse: collapse; } td { padding: .15rem .8rem .15rem 0; vertical-align: top; }
         meter { width: 10rem; vertical-align: middle; }
       </style></head>
-      <body><h1>This machine</h1><p id="status" class="dim">Reading...</p><p id="told"></p><div id="view"><div id="top"></div><div id="running"></div><div id="bottom"></div></div>
+      <body><h1>This machineTITLE_SUFFIX</h1><p id="status" class="dim">Reading...</p><p id="told"></p><div id="view"><div id="top"></div><div id="running"></div><div id="bottom"></div></div>
       <script nonce="NONCE">
       "use strict";
       const key = new URLSearchParams(location.search).get("key");
@@ -4128,6 +4193,9 @@ module Gembani
     # `paneyard`: gembani's own Paneyard that `work` runs beside the agent (MachineRole::Paneyard),
     # which moving stops and starts again; nil when `work` runs none.
     attr_accessor :paneyard
+    # The version of the code that moves: the supervisor's (`work`), which an agent started by an older
+    # supervisor than itself must replace too.
+    attr_reader :running
 
     def initialize(program: File.realpath(__FILE__), running: VERSION, server: nil)
       @program = program
@@ -4143,7 +4211,7 @@ module Gembani
 
     # The newer version's number, or nil (none, or it could not be asked: tried again later).
     def newer
-      found = wrapper ? from_wrapper : from_server
+      found = on_disk || (wrapper ? from_wrapper : from_server)
       found if found && Gem::Version.correct?(found) && Gem::Version.new(found) > Gem::Version.new(@running)
     rescue StandardError, Timeout::Error
       nil
@@ -4151,7 +4219,7 @@ module Gembani
 
     # Puts the newer program where it runs from (nothing to do for Lab's wrapper: `newer` did).
     def prepare!
-      return if wrapper
+      return if wrapper || on_disk # the file is the newer one already: another instance (or `update`) put it there
 
       body = @server.file("/client/#{PROGRAM}")
       raise Problem, "What the server sent is not #{PROGRAM}." unless body[/^\s*VERSION = "([^"]+)"/, 1]
@@ -4166,6 +4234,15 @@ module Gembani
     end
 
     private
+
+    # The version of the program file as it is now, when that is newer than the code running (another
+    # instance, or `update`, replaced the file under this one): nothing is fetched, the file is what it moves to.
+    def on_disk
+      found = File.binread(@program)[/^\s*VERSION = "([^"]+)"/, 1]
+      found if found && Gem::Version.correct?(found) && Gem::Version.new(found) > Gem::Version.new(@running)
+    rescue SystemCallError
+      nil
+    end
 
     def wrapper
       return unless @program.end_with?("/tmp/client/gembani")
@@ -8362,7 +8439,7 @@ module Gembani
       STALE_SECONDS = 86_400
 
       def self.directory
-        File.expand_path(Gembani.env("OPERATOR_DIR") || DIRECTORY)
+        File.expand_path(Gembani.env("OPERATOR_DIR") || Gembani.place(DIRECTORY))
       end
 
       def self.sanitize(run)
@@ -9052,7 +9129,7 @@ module Gembani
         found = @movement.newer or return
         @moving = found
         @capabilities_at = nil # told at once
-        say("gembani #{found} is there (this is #{VERSION}): taking no new work; it moves once no job or check runs")
+        say("gembani #{found} is there (this is #{@movement.respond_to?(:running) ? @movement.running : VERSION}): taking no new work; it moves once no job or check runs")
       end
 
       # Moving once nothing this agent started runs: no job followed, no check watched, and
@@ -9339,6 +9416,12 @@ module Gembani
       end
     end
 
+    # The owner every box this agent makes carries: its checks directory, and with it the instance (two agents sharing a checks
+    # directory by hand would otherwise sweep each other's live boxes). The unnamed instance's is the directory's alone, as it was.
+    def self.box_owner(checks_root, instance)
+      Digest::SHA256.hexdigest([ checks_root, instance ].compact.join("\n"))[0, 12]
+    end
+
     # `gembani machine`: the agent as bin/machine ran it, from this machine's settings. Runs
     # until it is stopped.
     def self.run(settings, out: $stdout, movement: nil)
@@ -9346,7 +9429,7 @@ module Gembani
 
       out.sync = true
       say = ->(line) { out.puts "#{Time.now.strftime('%H:%M:%S')} #{line}" }
-      state_file = File.expand_path(Gembani.env("STATE") || STATE_FILE)
+      state_file = File.expand_path(Gembani.env("STATE") || Gembani.place(STATE_FILE))
       state = State.new(state_file, log: say)
       paneyard_url = Paneyard.url
       out.puts "machine: serving #{settings.url}; Paneyard at #{paneyard_url || 'not found'}"
@@ -9357,13 +9440,13 @@ module Gembani
       if bundled
         out.puts "machine: jobs go to gembani's own Paneyard #{bundled[0, 12]} (process backend)#{"; runs queued before it are followed in #{before_url}" if before}"
       end
-      repositories = Repositories.new(root: File.expand_path(Gembani.env("REPOS") || Repositories::DIRECTORY), state: state,
+      repositories = Repositories.new(root: File.expand_path(Gembani.env("REPOS") || Gembani.place(Repositories::DIRECTORY)), state: state,
                                       local_commands: File.expand_path(Gembani.env("COMMANDS") || Repositories::LOCAL_COMMANDS))
       workspaces_root = presence(ENV["GEMBANI_PANEYARD_WORKSPACES"])
       workspaces = (Workspaces.new(root: File.expand_path(workspaces_root), repositories: repositories) if bundled && workspaces_root)
-      checks_root = File.expand_path(Gembani.env("CHECKS") || Checks::DIRECTORY)
+      checks_root = File.expand_path(Gembani.env("CHECKS") || Gembani.place(Checks::DIRECTORY))
       # Boxes this machine makes carry its owner: the checks directory it works in, so another machine's are never touched.
-      environments = Environments.from_settings(settings, owner: Digest::SHA256.hexdigest(checks_root)[0, 12], say: say, state: File.dirname(state_file))
+      environments = Environments.from_settings(settings, owner: box_owner(checks_root, Gembani.instance), say: say, state: File.dirname(state_file))
       if environments
         found = environments.sweep
         out.puts "machine: checks that name an environment run in #{environments.name} boxes (#{environments.unavailable || 'it answers'})#{"; removed #{found} left over from before" if found.positive?}"
@@ -9464,16 +9547,17 @@ module Gembani
     # registering again; otherwise the running Ruby and the installed program.
     def self.mcp_command(program)
       launcher = ENV["GEMBANI_LAUNCHER"].to_s
-      return [ File.expand_path(launcher), "mcp" ] unless launcher.empty?
+      named = Gembani.instance ? [ "--instance", Gembani.instance ] : []
+      return [ File.expand_path(launcher), *named, "mcp" ] unless launcher.empty?
 
-      [ RbConfig.ruby, program, "mcp" ]
+      [ RbConfig.ruby, program, *named, "mcp" ]
     end
 
     def self.run_words(key) = "`#{RUN.fetch(key).join(' ')}`"
 
     # The claude command that connects gembani to Claude Code (what setup runs).
     def self.claude_add(command)
-      "claude mcp add --scope user #{PROGRAM} -- #{command.join(' ')}"
+      "claude mcp add --scope user #{Gembani.entry_name} -- #{command.join(' ')}"
     end
 
     ROLES = %w[sessions jobs both].freeze
@@ -9638,8 +9722,9 @@ module Gembani
       rescue SystemCallError, JSON::ParserError
         nil
       end
-      if servers.is_a?(Hash) && servers.key?(PROGRAM)
-        ok(:claude_mcp, "#{PROGRAM} connected to Claude Code", "as the MCP server \"#{PROGRAM}\"")
+      entry = Gembani.entry_name
+      if servers.is_a?(Hash) && servers.key?(entry)
+        ok(:claude_mcp, "#{PROGRAM} connected to Claude Code", "as the MCP server \"#{entry}\"")
       else
         bad(:claude_mcp, "#{PROGRAM} connected to Claude Code", "not connected as an MCP server", "`#{PROGRAM} setup` (it runs `#{self.class.claude_add(@program_command)}`)")
       end
@@ -9682,10 +9767,30 @@ module Gembani
     def self.main(arguments)
       shim = ENV.delete("GEMBANI_CALLED_AS")
       called = shim || File.basename(__FILE__)
+      begin
+        take_instance(arguments)
+      rescue Problem => error
+        warn "#{PROGRAM}: #{error.message}"
+        exit 1
+      end
       Moves.run.each { |line| warn "#{PROGRAM}: #{line}" }
       cli = new(arguments)
       warn cli.renamed(called, shim) if OLD_NAMES.include?(called)
       cli.run
+    end
+
+    # The global `--instance NAME` (or `--instance=NAME`), before or after the subcommand: it only
+    # sets GEMBANI_INSTANCE (so what `work` starts inherits it) and is taken out of the arguments.
+    # The instance is checked here, so a name that is not allowed is refused before anything is read or written.
+    def self.take_instance(arguments)
+      while (at = arguments.index { |word| word == "--instance" || word.start_with?("--instance=") })
+        word = arguments.delete_at(at)
+        name = word.include?("=") ? word.split("=", 2).last : arguments.delete_at(at)
+        raise Problem, "--instance needs a name: `#{PROGRAM} --instance NAME <command>`." if name.nil? || name.empty?
+
+        ENV["GEMBANI_INSTANCE"] = name
+      end
+      Gembani.instance
     end
 
     def renamed(called, shim)
@@ -9716,7 +9821,7 @@ module Gembani
       when "preview" then preview
       when "checkout" then checkout
       when "machine" # not in USAGE: what `work` runs beside its Paneyard; it ends with MOVE_STATUS to ask `work` to move
-        exit MOVE_STATUS if MachineRole.run(@settings, out: @out, movement: (movement if Gembani.env("WORK_MOVES") == "1")) == :move
+        exit MOVE_STATUS if MachineRole.run(@settings, out: @out, movement: (movement(running: ENV["GEMBANI_WORK_VERSION"].to_s.empty? ? VERSION : ENV["GEMBANI_WORK_VERSION"]) if Gembani.env("WORK_MOVES") == "1")) == :move
       when "version", "--version" then @out.puts VERSION
       else
         @out.puts USAGE
@@ -9752,6 +9857,7 @@ module Gembani
     # Signs this machine in, as the person approves it, unless it already is. A token
     # given in GEMBANI_TOKEN or FACTORY_TOKEN (the operator's `machine:register`) is saved instead.
     def setup
+      @out.puts "Setting up instance #{Gembani.instance}: its own login, state and service (a second `#{PROGRAM} work` needs its own machine login)." if Gembani.instance
       @role = choose_role
       needs_report("What this machine needs, before anything is changed:")
       walk_needs if asking?
@@ -9782,6 +9888,9 @@ module Gembani
 
     ROLE_FILE = "role".freeze
     ROLE_WORDS = { "sessions" => "talk to Claude here (sessions)", "jobs" => "run the jobs (a worker)", "both" => "both: sessions and jobs" }.freeze
+
+    # How a person types this instance's commands: gembani, or gembani --instance NAME.
+    def command_name = Gembani.instance ? "#{PROGRAM} --instance #{Gembani.instance}" : PROGRAM
 
     def role_file = File.join(File.dirname(@settings.file), ROLE_FILE)
 
@@ -10022,22 +10131,22 @@ module Gembani
       return if @role == "sessions" || fresh_needs.problems.any?
 
       if runs_jobs?
-        return @out.puts("`#{PROGRAM} work` already runs on this machine: nothing to start.")
+        return @out.puts("`#{command_name} work` already runs on this machine: nothing to start.")
       end
       unless systemd_here?
-        return @out.puts("Jobs cannot be started as a service here: systemd is not running on this computer. Run `#{PROGRAM} work` in a terminal to run jobs.")
+        return @out.puts("Jobs cannot be started as a service here: systemd is not running on this computer. Run `#{command_name} work` in a terminal to run jobs.")
       end
       return unless asking?
 
-      answer = reply("Start running jobs here now, as a service (`#{PROGRAM} work --install`)? [Y/n] ")
-      return @out.puts("Not started. Later: `#{PROGRAM} work --install`.") unless answer && (answer.empty? || answer.start_with?("y"))
+      answer = reply("Start running jobs here now, as a service (`#{command_name} work --install`)? [Y/n] ")
+      return @out.puts("Not started. Later: `#{command_name} work --install`.") unless answer && (answer.empty? || answer.start_with?("y"))
 
       missing = needed_for_work
       return @out.puts("Jobs cannot run here yet: #{missing.join('; ')}.") unless missing.empty?
 
       prepare_paneyard if paneyard_mode == "bundled"
       install_service
-      @out.puts "Installed: #{service.path}. To stop it: `#{PROGRAM} work --uninstall`."
+      @out.puts "Installed: #{service.path}. To stop it: `#{command_name} work --uninstall`."
     rescue Problem => error
       @out.puts "The service was not installed: #{error.message}"
     end
@@ -10082,6 +10191,33 @@ module Gembani
       lines << "  Chosen in setup: #{ROLE_WORDS.fetch(remembered_role)}." if remembered_role
       lines << "  Your runs go to a machine of yours that runs jobs (`#{PROGRAM} work`): Factory chooses it, and this machine cannot see which. " \
                "If you have none, a run is refused: install #{PROGRAM} on a computer that will run jobs, `#{PROGRAM} setup #{@settings.url}`, then `#{PROGRAM} work --install` there (or here, to do both)." if sessions && !jobs
+      lines
+    end
+
+    # The directories an instance keeps here (Gembani.place): where its settings, state and clones are.
+    INSTANCE_PLACES = %w[~/.config/gembani ~/.local/state/factory ~/.local/state/gembani ~/.local/share/factory].freeze
+
+    # `status`: the other instances found on this computer, by their directories alone: each with whether its `work` holds its
+    # lock. Their settings file is never opened (a token is in it), only looked for.
+    def instance_lines
+      mine = Gembani.instance
+      names = INSTANCE_PLACES.flat_map do |place|
+        Dir.glob(File.expand_path(place) + "-*").map { |path| File.basename(path)[/\A(?:gembani|factory)-(.+)\z/, 1] }
+      end.compact.select { |name| name.match?(Gembani::INSTANCE_NAME) }.uniq.sort
+      found = ([ nil ] + names).reject { |name| name == mine }.filter_map do |name|
+        places = INSTANCE_PLACES.map { |place| File.expand_path(Gembani.place(place, name)) }.select { |path| File.directory?(path) }
+        marked = File.file?(File.join(File.expand_path(Gembani.place("~/.config/gembani", name)), "machine.env")) ||
+                 File.directory?(File.expand_path(Gembani.place("~/.local/state/factory", name)))
+        [ name, places ] if marked && !places.empty?
+      end
+      return [] if found.empty?
+
+      lines = [ "Other instances on this computer (each has its own login, state and Paneyard; `#{PROGRAM} --instance NAME status` says more):" ]
+      found.each do |name, places|
+        lock = File.join(File.expand_path(Gembani.place("~/.local/state/factory", name)), "work.lock")
+        held = File.file?(lock) && File.open(lock, File::RDONLY) { |file| !file.flock(File::LOCK_SH | File::LOCK_NB) } rescue false
+        lines << "  #{name ? "instance #{name}" : 'the unnamed instance'}: #{places.join(', ')}; its `work` #{held ? 'holds its lock (it runs)' : 'does not hold its lock (it does not run)'}."
+      end
       lines
     end
 
@@ -10143,7 +10279,7 @@ module Gembani
         end
       end
       anonymous = Server.new(url)
-      started = anonymous.post("/client/login", "name" => option("--name") || Socket.gethostname.split(".").first)
+      started = anonymous.post("/client/login", "name" => option("--name") || Gembani.suffixed(Socket.gethostname.split(".").first, Gembani.instance))
       @out.puts "To sign this machine in, open\n\n  #{started['url']}\n\nsign in with GitHub, and approve the code #{started['code']} (for #{started['name']})."
       @out.puts "It expires in #{started['expires_in'].to_i / 60} minutes. Waiting..."
       @out.flush
@@ -10211,6 +10347,26 @@ module Gembani
       runtime_follows(target)
       skill_follows(target)
       paneyard_follows(target, newer, replaced: true)
+      other_instances_follow(newer)
+    end
+
+    # The program file is one for every instance: another instance's `work` runs the old code until it moves (it does by
+    # itself, once nothing of its runs) or is started again. A service of another instance is started again now when no
+    # job of its Paneyard is queued or running, else told to wait; one run by hand is said to be.
+    def other_instances_follow(newer)
+      Service.installed(program: File.realpath(__FILE__), settings: @settings.file).each do |unit|
+        next if unit.instance == Gembani.instance
+
+        name = unit.instance ? "instance #{unit.instance}" : "the unnamed instance"
+        own = OwnPaneyard.new(env: ENV.to_h.merge("GEMBANI_INSTANCE" => unit.instance.to_s))
+        jobs = jobs_in_flight(own.running)
+        if jobs.positive?
+          @out.puts "#{name}: #{jobs} job#{'s' if jobs != 1} queued or running in its Paneyard: its service (#{unit.path}) is not restarted; it moves to #{PROGRAM} #{newer} by itself once nothing of it runs, or `#{PROGRAM} update` again."
+        else
+          run_service_commands(unit.restart_commands)
+          @out.puts "#{name}: its service (#{unit.path}) is started again: it runs #{PROGRAM} #{newer} now."
+        end
+      end
     end
 
     # gembani, its Paneyard pin and the runtime it runs on move together. Run through install.sh's launcher
@@ -10294,7 +10450,7 @@ module Gembani
     end
 
     def status
-      @out.puts "#{PROGRAM} #{VERSION} (#{File.expand_path(__FILE__)})"
+      @out.puts "#{PROGRAM} #{VERSION} (#{File.expand_path(__FILE__)})#{", instance #{Gembani.instance}" if Gembani.instance}"
       unless @settings.url.empty?
         begin
           current = Server.new(@settings.url, wait: Lab::WAIT).get("/client/version")
@@ -10310,6 +10466,7 @@ module Gembani
       @out.puts "This machine can: #{@settings.connected? ? 'use Factory from Claude' : 'nothing yet (not signed in)'}" \
         "#{missing.empty? ? ', and run jobs (`' + PROGRAM + ' work`)' : '. It cannot run jobs: ' + missing.map { |need| need.split(':').first }.join(', ') + ' missing (optional)'}."
       role_lines.each { |line| @out.puts line }
+      instance_lines.each { |line| @out.puts line }
       paneyard_status.each { |line| @out.puts line }
       copies = Checkout.new(nil).list(sizes: false).size
       @out.puts "#{copies} throwaway #{copies == 1 ? 'copy' : 'copies'} from checkout on this machine (`#{PROGRAM} checkout list`)." if copies.positive?
@@ -10360,6 +10517,9 @@ module Gembani
       hosts = @settings.value("DASHBOARD_HOSTS").to_s.split(",") if hosts.empty?
       board = begin
         Dashboard.new(paneyard, @settings, port: port, bind: bind, hosts: hosts)
+      rescue Errno::EADDRINUSE
+        raise Problem, "#{bind} port #{port} is taken: #{Gembani.instance ? "another instance on this computer may hold it (this is instance #{Gembani.instance})" : "something else holds it (another instance's dashboard, if you run more than one)"}. " \
+          "Give this one its own: GEMBANI_DASHBOARD_PORT=<port> in #{@settings.file}, or `--port <port>`; 0 takes a free one."
       rescue SystemCallError, SocketError => error
         raise Problem, "#{bind} port #{port} could not be used: #{error.message}"
       end
@@ -10489,20 +10649,21 @@ module Gembani
       command = Needs.mcp_command(installed_program)
       old = old_claude_entries
       gone = old.select { |entry| entry["scope"] == "user" && !entry["runs"] }
-      gone.each { |entry| @out.puts "Claude Code's \"#{entry['name']}\" MCP server runs #{entry['program']}, which no longer exists: it is replaced by \"#{PROGRAM}\"." }
+      entry_name = Gembani.entry_name
+      gone.each { |entry| @out.puts "Claude Code's \"#{entry['name']}\" MCP server runs #{entry['program']}, which no longer exists: it is replaced by \"#{entry_name}\"." }
       unless on_path?("claude")
         @out.puts "Claude Code is not on this PATH. Install it (#{Needs::CLAUDE_INSTALL}), then run: #{Needs.claude_add(command)}"
         old.select { |entry| entry["scope"] == "user" }.each { |entry| @out.puts "  then: claude mcp remove --scope user #{entry['name']}" }
         return
       end
-      Open3.capture2e("claude", "mcp", "remove", "--scope", "user", PROGRAM) if claude_servers.key?(PROGRAM)
-      said, status = Open3.capture2e("claude", "mcp", "add", "--scope", "user", PROGRAM, "--", *command)
+      Open3.capture2e("claude", "mcp", "remove", "--scope", "user", entry_name) if claude_servers.key?(entry_name)
+      said, status = Open3.capture2e("claude", "mcp", "add", "--scope", "user", entry_name, "--", *command)
       unless status.success?
         @out.puts "Claude Code could not be connected: #{said.strip.lines.last}"
         old.each { |entry| @out.puts "Its old \"#{entry['name']}\" entry was left as it is." } if old.any?
         return
       end
-      @out.puts "Claude Code is connected: new sessions have Factory's tools, as mcp__#{PROGRAM}__* (sessions already open keep theirs until they end)."
+      @out.puts "Claude Code is connected: new sessions have Factory's tools, as mcp__#{entry_name}__* (sessions already open keep theirs until they end)."
       old.each do |entry|
         if entry["scope"] == "user"
           said, status = Open3.capture2e("claude", "mcp", "remove", "--scope", "user", entry["name"])
@@ -10540,6 +10701,8 @@ module Gembani
     # The entries an older version made: named after an old name and running one of its
     # programs ("program": the file it runs; "runs": whether that file is still there).
     def old_claude_entries
+      return [] if Gembani.instance # a named instance is newer than the old names
+
       settings = claude_settings
       places = [ [ "user", nil, settings["mcpServers"] ] ]
       places += settings["projects"].map { |project, held| [ "local", project, held.is_a?(Hash) ? held["mcpServers"] : nil ] } if settings["projects"].is_a?(Hash)
@@ -10585,27 +10748,37 @@ module Gembani
     # Where the agent keeps its state (MachineRole::STATE_FILE, or GEMBANI_STATE), and beside
     # it the pid file and the lock of the `work` that runs it.
     def machine_state_directory
-      File.dirname(File.expand_path(Gembani.env("STATE") || MachineRole::STATE_FILE))
+      File.dirname(File.expand_path(Gembani.env("STATE") || Gembani.place(MachineRole::STATE_FILE)))
     end
 
     # One `work` on a machine: two would share its state and stop each other's Paneyard. The
     # lock is the kernel's (flock) on a file beside the agent's state, so it is let go when its
     # holder ends, however it ends; the file says which process holds it. Kept open (in
     # @work_lock) as long as this process runs; not passed on to what it starts.
-    def hold_work_lock!
+    def hold_work_lock!(bundled: false)
       directory = machine_state_directory
+      @work_locks = [ take_lock(directory, "work.lock", "its state") ]
+      return unless bundled
+
+      # Two instances that share nothing but this Paneyard state (a state directory set by hand for one, the default Paneyard state for both)
+      # would still stop each other's Paneyard: its own state is held too.
+      paneyard_state = OwnPaneyard.new.state
+      @work_locks << take_lock(paneyard_state, "work.lock", "Paneyard's state") unless File.expand_path(paneyard_state) == File.expand_path(directory)
+    end
+
+    def take_lock(directory, name, what)
       FileUtils.mkdir_p(directory)
-      lock = File.open(File.join(directory, "work.lock"), File::RDWR | File::CREAT, 0o600)
+      lock = File.open(File.join(directory, name), File::RDWR | File::CREAT, 0o600)
       unless lock.flock(File::LOCK_EX | File::LOCK_NB)
         holder = lock.read.to_s.strip
         lock.close
-        raise Problem, "Another `#{PROGRAM} work`#{" (process #{holder})" unless holder.empty?} already runs on this machine: two would share its state (#{directory}) " \
-          "and stop each other's Paneyard. This one does not start. Stop that one first (a service: `#{PROGRAM} work --uninstall`)."
+        raise Problem, "Another `#{command_name} work`#{" (process #{holder})" unless holder.empty?} already runs on this machine: two would share #{what} (#{directory}) " \
+          "and stop each other's Paneyard. This one does not start. Stop that one first (a service: `#{command_name} work --uninstall`)."
       end
       lock.truncate(0)
       lock.write("#{Process.pid}\n")
       lock.flush
-      @work_lock = lock
+      lock
     end
 
     # Paneyard, the machine agent and every job they start get a UTF-8 locale when this
@@ -10697,7 +10870,8 @@ module Gembani
       end
 
       $stdout.sync = true
-      hold_work_lock!
+      hold_work_lock!(bundled: bundled)
+      @out.puts "#{PROGRAM} work: instance #{Gembani.instance} (its settings #{@settings.file}, its state #{machine_state_directory})" if Gembani.instance
       # Kept for one version's note: the machine agent is this program's own now.
       lab = Gembani.env_name("LAB")
       @out.puts "#{lab} is set (#{ENV[lab]}): it is ignored. #{PROGRAM} #{VERSION} runs its own machine agent and needs no checkout of Lab; remove the setting." if lab
@@ -10715,8 +10889,10 @@ module Gembani
       move_to_newer if moved == :move
     end
 
-    def movement
-      Movement.new(server: server)
+    # `running`: the version of the code that would be replaced: this program's, or, for the agent `work`
+    # started (GEMBANI_WORK_VERSION), the supervisor's, which may be older than the agent's own code.
+    def movement(running: VERSION)
+      Movement.new(server: server, running: running)
     end
 
     # `work` becomes the newer gembani, in this same process (so under a service or a nohup it is
@@ -10732,7 +10908,7 @@ module Gembani
       arguments = @arguments - %w[--bundled --own-paneyard]
       @out.puts "#{Time.now.strftime('%H:%M:%S')} Starting again: #{moving.command(arguments).join(' ')}"
       @out.flush
-      @work_lock&.close
+      (@work_locks || []).each(&:close)
       exec(*moving.command(arguments))
     end
 
@@ -10753,11 +10929,11 @@ module Gembani
       FileUtils.mkdir_p(File.dirname(unit.path))
       File.write(unit.path, unit.content)
       File.chmod(0o644, unit.path)
-      @out.puts "Wrote #{unit.path}: `#{PROGRAM} work` starts at login and again #{Service::RESTART_SECONDS} seconds after it ends."
+      @out.puts "Wrote #{unit.path}: `#{command_name} work` starts at login and again #{Service::RESTART_SECONDS} seconds after it ends."
       run_service_commands(unit.disable_commands, check: false) if unit.platform == :launchd # one loaded before is replaced
       run_service_commands(unit.enable_commands)
       @out.puts "It is running. What it says: #{unit.logs}"
-      @out.puts "A `#{PROGRAM} work` you started by hand keeps running, and the service's waits for it to end: two would share this machine's state."
+      @out.puts "A `#{command_name} work` you started by hand keeps running, and the service's waits for it to end: two would share this machine's state."
       return unless unit.platform == :systemd
 
       @out.puts "To keep it running while nobody is logged in: loginctl enable-linger #{ENV['USER'] || '$USER'}"
@@ -10769,7 +10945,7 @@ module Gembani
 
       run_service_commands(unit.disable_commands, check: false)
       File.delete(unit.path)
-      @out.puts "Removed #{unit.path}: `#{PROGRAM} work` no longer starts by itself."
+      @out.puts "Removed #{unit.path}: `#{command_name} work` no longer starts by itself."
     end
 
     # `check`: a command that fails stops here and says so (stopping one that is not running fails, and is no matter).

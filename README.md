@@ -230,6 +230,52 @@ the Claude code is always delivered by the printed `docker exec` command, never 
 The video shows your project names and, in `status`, the load, memory and disk of the computer Docker runs on:
 watch it before you publish it. `--dry-run` stops at the first code, GitHub's (after `gh` is installed on camera), with nothing to approve.
 
+## Two instances on one computer (2.32)
+
+Everything gembani keeps is keyed by the home directory, so a second `gembani work` on the same computer and
+user would share (and corrupt) the first's. A **named instance** has its own of everything:
+`GEMBANI_INSTANCE=box`, or the global `--instance box` before or after the subcommand (`gembani --instance box work`;
+it only sets the instance, which `work` passes on to Paneyard's agent and to its jobs). Letters, digits, `-` and `_`;
+anything else is refused in words. Unset or empty is the unnamed instance: every path, name, port and unit exactly as
+before, nothing moves for anyone with one machine. `login --name` is still the machine's display name; the one
+`login` suggests for an instance is `<hostname>-<instance>`.
+
+One rule for the places: the directory `gembani` or `factory` right under `~/.config`, `~/.local/share` or
+`~/.local/state` becomes `gembani-<instance>` or `factory-<instance>`, beside today's. An explicit `GEMBANI_STATE`,
+`GEMBANI_ENV`, `GEMBANI_REPOS`, ... still names a place and wins.
+
+| | unnamed | instance `box` |
+|---|---|---|
+| login (token), role | `~/.config/gembani/machine.env`, `role` | `~/.config/gembani-box/` |
+| state: `machine.json`, `work.lock`, `machine.pid`, `checks/`, `operator/` | `~/.local/state/factory/` | `~/.local/state/factory-box/` |
+| bare clones and inputs | `~/.local/share/factory/repos/` | `~/.local/share/factory-box/repos/` |
+| Paneyard's state (port, `paneyard.pid`, `running.json`, secret, storage, sessions, log) | `~/.local/state/gembani/paneyard/` | `~/.local/state/gembani-box/paneyard/` |
+| Paneyard's workspaces | `~/.local/share/gembani/paneyard/workspaces/` | `~/.local/share/gembani-box/paneyard/workspaces/` |
+| source copies, previews, checkouts, trials | `~/.local/share/gembani/{source,previews,checkouts,trials}/` | `~/.local/share/gembani-box/...` |
+| service (Linux unit, macOS label, log) | `gembani-work.service`, `com.gembani.work`, `gembani-work.log` | `gembani-work-box.service`, `com.gembani.work.box`, `gembani-work-box.log` |
+| Claude Code's MCP entry | `gembani` (tools `mcp__gembani__*`) | `gembani-box` (`mcp__gembani-box__*`), run as `gembani --instance box mcp` |
+| boxes a provider makes: their owner | of the checks directory | of the checks directory and the instance |
+| **shared** | the program and launcher (`~/.local/share/gembani/client/gembani`, `~/.local/bin/gembani`), Paneyard's `versions/` and the `runtime/` (installed once, under a lock: an instance downloads nothing again), the skill, `~/.config/factory/commands.yml` | the same |
+
+- `gembani --instance box work --install` writes a second unit (its environment carries `GEMBANI_INSTANCE`, and the
+  places named in the environment); `--uninstall` removes only that one. The service passes the `GEMBANI_` spellings
+  of `STATE`, `REPOS`, `COMMANDS`, `CHECKS` as well as `FACTORY_`'s.
+- **Two logins.** The server sees one machine per token: `gembani --instance box login` (or `setup`) signs the instance in
+  as a machine of its own, `<hostname>-box`. Nothing on the wire carries the instance.
+- Two `work` of one instance refuse, naming the state they would share. So do two that share only Paneyard's state.
+  `gembani status` says which instance it is (its first line) and names the other instances it finds here, by their
+  directories, each with whether its `work` holds its lock; it never opens their tokens.
+- **Paneyard's slots are per instance**: each runs its own Paneyard, `GEMBANI_PANEYARD_SLOTS` (default 2) jobs at once;
+  two instances run up to twice that. Each also has its own dashboard (its title says the instance); give each its own
+  `GEMBANI_DASHBOARD_PORT` in its `machine.env`, a fixed one taken by the other is said in words.
+- Checks run with `GEMBANI_*` removed: a `gembani` a check runs is the unnamed instance. Nothing a check runs needs the instance.
+- **One program file, two instances.** `gembani update` (from either) replaces the file, then starts the other
+  instances' services again, or says why not (a job queued or running in that instance's Paneyard), naming each. An
+  instance whose own code is older than the file on disk moves to it by the waiting rule of a newer server version: it keeps
+  calling in, says it waits (`gembani X is there (this is Y)`), and moves once nothing of its own runs. That holds when the
+  agent started again first and runs the new code under an older `work`: `work` tells its agent which version it is
+  (`GEMBANI_WORK_VERSION`), and the agent moves it. (An instance on 2.31 or older cannot: restart it once.)
+
 ## Update
 
 ```sh
@@ -793,7 +839,7 @@ this way.
 
 `GEMBANI_URL` and `GEMBANI_TOKEN` override the machine's file; `GEMBANI_ENV`, `GEMBANI_SOURCE`,
 `GEMBANI_PREVIEWS` and `GEMBANI_CHECKOUTS` name other places for the file, the source copies, the previews and the
-checkouts. `GEMBANI_ENVIRONMENTS` (`docker` or `plugin`), `GEMBANI_ENVIRONMENTS_PLUGIN`, `GEMBANI_ENVIRONMENTS_IDLE` and `GEMBANI_ENVIRONMENTS_MOST` (2.28) are read from the environment or `machine.env`; a plug-in program reads its own settings (gembani-cloud's `GEMBANI_CLOUD_PROVIDER`, `GEMBANI_DIGITALOCEAN_*` and `GEMBANI_MICROVM_*`) from the environment gembani gives it, `machine.env`'s `GEMBANI_` settings.
+checkouts; `GEMBANI_INSTANCE` names an instance (above). `GEMBANI_ENVIRONMENTS` (`docker` or `plugin`), `GEMBANI_ENVIRONMENTS_PLUGIN`, `GEMBANI_ENVIRONMENTS_IDLE` and `GEMBANI_ENVIRONMENTS_MOST` (2.28) are read from the environment or `machine.env`; a plug-in program reads its own settings (gembani-cloud's `GEMBANI_CLOUD_PROVIDER`, `GEMBANI_DIGITALOCEAN_*` and `GEMBANI_MICROVM_*`) from the environment gembani gives it, `machine.env`'s `GEMBANI_` settings.
 
 ## The old name
 
