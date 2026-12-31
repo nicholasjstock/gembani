@@ -27,10 +27,12 @@ class PaneyardPinTest < ClientTest
   end
 
   # The branches (local and remote-tracking, not HEAD) holding `commit`, or nil when the
-  # repository has no branch at all to say anything from.
+  # repository has no branch at all to say anything from, or is a shallow copy without the commit
+  # (a box's: one commit, no history), which cannot say whether a branch holds it.
   def branches_holding(directory, commit)
     any, = git(directory, "for-each-ref", "--count=1", "refs/heads", "refs/remotes")
     return nil if any.empty?
+    return nil if git(directory, "rev-parse", "--is-shallow-repository").first == "true" && !git(directory, "cat-file", "-e", "#{commit}^{commit}").last
 
     held, = git(directory, "for-each-ref", "--contains", commit, "--format=%(refname:short)", "refs/heads", "refs/remotes")
     held.lines.map(&:strip).reject { |name| name.empty? || name.end_with?("/HEAD") }
@@ -86,6 +88,6 @@ class PaneyardPinTest < ClientTest
                            "pin a commit that is on a branch (push it, or pin the one that is)"
       directory
     end
-    puts "\nnot checked: no Paneyard clone with branches beside gembani or of its own" if checked.empty?
+    puts "\nnot checked: no Paneyard clone with branches (and the history to see the pin) beside gembani or of its own" if checked.empty?
   end
 end
