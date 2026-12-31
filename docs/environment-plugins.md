@@ -137,7 +137,7 @@ output (a cache that could not be used, a name that could not be given), `timing
 
   ```json
   {"name": "microvm", "counts": true, "keeps": false, "timed": true, "shallow_source": true, "local": false, "shards_most": 20, "status": true,
-   "agent_boxes": false, "agent_boxes_why": "a MicroVM's exec is cut at 40 seconds and does not stream"}
+   "agent_boxes": true}
   ```
 
   `name` (letters, digits, `.`, `_`, `-`) is what the capability and the events say. `counts`: it keeps count of what its
@@ -240,7 +240,10 @@ events each way, tar of the work in and out, a listener's calls). The JSON lines
 every byte would pass through the program. So the program answers `exec` with an **argv** (`["ssh", "-i", "/state/key", "root@203.0.113.7", "docker exec -i ..."]`, say), and gembani
 starts it itself as a process of its own, with its stdin and stdout pipes: the program keeps what a provider keeps (a key file, a socket, an address, quoting for its
 own shell), gembani never knows what is behind it, and ending the stream is ending the process. The same answer serves every use of the box (a copy in is `exec` of
-`tar -xf -`, a copy out `tar -cf -`).
+`tar -xf -`, a copy out `tar -cf -`). Nothing assumes ssh or an address: a box that has neither (a MicroVM, whose every command is a short request of its provider's API) answers
+with a client of the program itself (`["ruby", "gembani-cloud", "stream", "--socket", "/state/s.sock", "--ticket", "..."]`, say), which carries the same stdin, stdout, stderr and exit
+status over short requests, one polling loop for all of a box's streams, and ends the command when it is killed. Whatever the command line, it never holds a credential of the provider
+(a ticket may stand for the command), and the program says in its own README what the provider's API sees of what is streamed.
 
 - **hello**: the first provider's entry has `agent_boxes: true` when the program can do all that follows (making them in the overflow provider it names, when the
   first cannot, counts), else false (or missing), with `agent_boxes_why` in plain words. A hello that does not offer agent boxes means the machine **cannot run
@@ -258,7 +261,8 @@ own shell), gembani never knows what is behind it, and ending the stream is endi
   it to another job; `reserved` and `spill` are false. Answer `user`, "uid:gid" of the user commands run as by default in the box, besides `box`, `box_id`.
   The box **must not outlive `max_age`** whatever gembani does (a droplet that is billed until deleted is deleted by the program's own sweep, and made to power off
   at that age), and it must be taken down by `destroy`, `remove` and `sweep` alone: gembani counts on those. A program that cannot make one answers `refused`, in
-  words. Answer also `provider`, the name of the provider that really made the box (the overflow's, when it was made there): it is what a job's event says.
+  words (one that can make it in a provider beside it, when it has no room or the environment is too big for it, makes it there and says so in the answer's `notes`, which gembani writes
+  in the job's log). Answer also `provider`, the name of the provider that really made the box (the overflow's, when it was made there): it is what a job's event says.
   **A box made for an agent holds a person's Claude token while it runs, so the program must never keep it, checkpoint it, prepare it (no `prepare`, no `keep`,
   no `reusable` for it) or hand it to anything else**: gembani never asks `keep`, `reserve`, `reusable` or `prepare` for one and a program must not do any of
   them on its own. The token itself is never given to the program: it goes into the box by gembani, over `exec`, on stdin.

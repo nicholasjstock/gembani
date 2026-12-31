@@ -896,6 +896,7 @@ written from stdin: never an argument, a log or a request to a plug-in program).
 revoked (`claude` → account settings). So: one person's machine, one person's boxes. A box is never given to a second job or to another person, never kept or reused; `MachineProtocol::PRIVATE` stands: transcripts stay
 on the machine and in the box, never at the server. The token is never in an image, a kept or prepared state, a checkpoint, an event, or a log; a provider must not keep, checkpoint or reuse an agent's box
 (the plug-in contract says so, and gembani never asks `keep`, `reserve`, `reusable` or `prepare` for one).
+With a provider whose boxes have no ssh and no address (a MicroVM), every command of the box is a request of the provider's API, so the token's file is written by one: **with microvm, the token passes through DigitalOcean's API to reach the box** (the body of an exec or a file upload, over TLS: the provider's own API, unavoidable there); **it is in no checkpoint, image, tag, log or event**.
 
 **How a box is destroyed.** (1) A separate reaper process (clean environment, directory `/`, so Paneyard does not take it for something the job left running) waits for the wrapper to be gone, however it ended, and has the
 provider remove the box. (2) The provider's program makes a droplet-like box to end at the box's own age (`GEMBANI_AGENT_BOXES_MAX_AGE`): it powers off at it, and is deleted by its sweep. (3) Each box has a record in
