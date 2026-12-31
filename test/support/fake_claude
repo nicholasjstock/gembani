@@ -1,0 +1,44 @@
+#!/usr/bin/env ruby
+# A stand-in for `claude` in a box (agent boxes, test/integration/agent_boxes_test.rb): it speaks stream-json on stdin and
+# stdout, and does what $PANEYARD_SCRATCH/plan.json says, a list of steps: { "write": path, "text": ... }, { "delete": path },
+# { "commit": message } (all of the worktree, the directory it runs in), { "call": tool } (a tools/call to the MCP server
+# `paneyard` of its --mcp-config, the answer said as an event), { "operator": text } (a line to the stdio server
+# `request_operator` of the config, the line it answers said as an event) and { "sleep": seconds }. It says its own
+# credential's name, never the value.
+require "fileutils"
+require "json"
+require "net/http"
+require "open3"
+
+$stdout.sync = true
+say = ->(event) { puts JSON.generate(event) }
+asked = $stdin.gets.to_s.strip
+at = ARGV.index("--mcp-config")
+config = at ? JSON.parse(File.read(ARGV[at + 1])) : {}
+say.call("type" => "system", "subtype" => "init", "cwd" => Dir.pwd, "argv" => ARGV, "heard" => asked, "token_set" => !ENV["CLAUDE_CODE_OAUTH_TOKEN"].to_s.empty?)
+plan = JSON.parse(File.read(File.join(ENV.fetch("PANEYARD_SCRATCH"), "plan.json")))
+plan.each_with_index do |step, index|
+  if step["write"]
+    FileUtils.mkdir_p(File.dirname(step["write"]))
+    File.write(step["write"], step["text"].to_s)
+  elsif step["delete"]
+    File.delete(step["delete"])
+  elsif step["commit"]
+    system("git", "add", "-A", out: File::NULL) && system("git", "commit", "-q", "-m", step["commit"], out: File::NULL)
+  elsif step["sleep"]
+    sleep step["sleep"]
+  elsif step["call"]
+    url = URI(config.dig("mcpServers", "paneyard", "url"))
+    body = JSON.generate("jsonrpc" => "2.0", "id" => index, "method" => "tools/call", "params" => { "name" => step["call"], "arguments" => {} })
+    answer = Net::HTTP.post(url, body, "Content-Type" => "application/json", "Accept" => "application/json, text/event-stream")
+    say.call("type" => "tool_result", "tool" => step["call"], "status" => answer.code.to_i, "body" => answer.body)
+  elsif step["operator"]
+    server = config.dig("mcpServers", "request_operator")
+    Open3.popen2(server["command"], *server["args"]) do |stdin, stdout, _|
+      stdin.puts(step["operator"])
+      stdin.flush
+      say.call("type" => "operator", "answered" => stdout.gets.to_s.strip)
+    end
+  end
+end
+say.call("type" => "result", "subtype" => "success")

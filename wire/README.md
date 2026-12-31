@@ -90,6 +90,12 @@ know, a missing image or Dockerfile, a check that serves. `run_check`'s argument
 `environment: { name, provider, box, ready_seconds }` (`box` and `ready_seconds` once a box was made; how long it took to be ready, in seconds; a check that ran in several boxes at once, `shards:` of its environment, adds `boxes: [{ box, ready_seconds }]`, one per box, `box` and `ready_seconds` being the first's and the longest). The log and files are the check's as ever.
 In a case, `world.environments: test` gives the machine a provider of the tests' own (a directory per box), and `{ answers: false }` one that does not answer. Cases: `cases/run_check/environment*.yml`.
 
+### Agents in boxes (2.30, capability `agent_boxes`)
+
+A machine whose person switched on `GEMBANI_AGENT_BOXES` (`docker`, or `plugin` with a program that offers them), gave it Claude's token and whose provider answers reports `agent_boxes: <the provider's name>`: each job's agent CLI
+runs in a box the machine makes for that job, and the machine still does every fetch, push and PR write. No operation, argument or event changes, and Lab reads nothing of it yet. In a case, `world.agent_boxes: test`
+gives the machine the capability. Case: `cases/machine/reports_agent_boxes.yml`.
+
 ### Operator requests (2.20, capability `operator_requests`; docs/request-operator.md)
 
 A job's agent can call the tool `request_operator` and wait. The agent reports each call as an `operator_request` event

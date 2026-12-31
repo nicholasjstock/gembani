@@ -786,11 +786,69 @@ this way.
 | `the disk is low` | Free space: clones, worktrees, installed dependencies and `gembani checkout remove` copies. |
 | `checkout` says the commit was not pushed in time | Check `work` runs on the machine that holds it, then ask again (`GEMBANI_PUSH_WAIT` waits longer). |
 
+## Agents in boxes (2.30)
+
+With `GEMBANI_AGENT_BOXES` set in `machine.env`, `gembani work` runs each job's agent CLI (`claude`) in a box made for that job, not on the machine itself.
+The machine stays the standing machine. It keeps the clones, the `gh` login and the machine token, and does every fetch, push and PR write as before. Lab and the wire do not change, except that
+the machine reports `agent_boxes` (the provider's name) among its capabilities.
+
+**Off by default.** Nothing changes on a machine until its `machine.env` says so. These settings turn it on, and only these (read from `machine.env` alone, never from the environment of a process):
+
+| Setting | |
+| --- | --- |
+| `GEMBANI_AGENT_BOXES` | **The switch.** `docker` (a container on this machine, built in) or `plugin` (the program `GEMBANI_ENVIRONMENTS_PLUGIN` names, which makes the boxes: gembani-cloud's droplets, say). Unset, empty or `off`: agents run on the machine as before. Anything else is said in words. |
+| `GEMBANI_CLAUDE_TOKEN` | **Required with it:** the one credential the box gets, a token from `claude setup-token`. It is never given to a plug-in program. |
+| `GEMBANI_ENVIRONMENTS_PLUGIN` | With `plugin`: the program's path (the same setting as for checks; `GEMBANI_ENVIRONMENTS` need not be `plugin`: boxes for agents and boxes for checks are independent). |
+| `GEMBANI_AGENT_ENVIRONMENT` | The name of an environment of the job's repository's `factory.yml` (`environments:`, read from origin's base in the machine's clone, as a check's is). Default `agent`. |
+| `GEMBANI_AGENT_BOXES_MAX_AGE` | Seconds after which a box is removed whatever its wrapper does (default 21600, at least 600). A provider that bills by the second (a droplet) is told it, with each box. |
+
+The provider's own settings (a token, a region) are lines of `machine.env` for the provider's program, as for checks (gembani-cloud's README has them). gembani holds nothing of any one cloud: a provider other than
+`docker` is a program that speaks the protocol of `docs/environment-plugins.md` ("Agent boxes").
+
+**A provider that does not offer agent boxes means they are off.** A plug-in program says in its hello whether it can (`agent_boxes: true`). If it does not (gembani-cloud's `microvm` provider cannot: a MicroVM's exec is cut
+at 40 seconds and does not stream), `gembani work` says so plainly in the machine's log (`Agent boxes are off on this machine (GEMBANI_AGENT_BOXES=plugin): <the program's words>. Jobs run on this machine as they did without
+the setting.`), reports no capability, and jobs run on the machine as before. A provider that offers them and then cannot make a box (no token, an account out of room, a Docker that does not answer) fails the job's session in
+words, and the job's agent never runs on the machine instead.
+
+**The token, once.** On a machine where you are signed in to Claude, run `claude setup-token`, copy the token it prints and put `GEMBANI_CLAUDE_TOKEN=<it>` in this machine's `machine.env`
+(`~/.config/gembani/machine.env`, which gembani keeps readable by you alone), then restart `gembani work`.
+
+**The image.** If the repository declares the environment (`environments: agent: { image: <Dockerfile>, with: [postgres:16] }`) that Dockerfile is the box, with its `with` images beside it;
+else gembani's own image (`sandbox/agent/Dockerfile`: Ubuntu, ruby, git, Claude Code, an unprivileged user) is used, and the session's log says which. Either way the image must have `claude`,
+`git`, `ruby` and `tar`: that is checked in the box before anything is copied, and the job fails naming what is missing.
+
+**How it works.** Paneyard's process backend starts a script of gembani's state directory (`PANEYARD_PROCESS_AGENT`) in place of `claude`; it runs `gembani agent-box`, which makes the box through the provider, copies in
+the job's worktree (without `.git`), its scratch and brief folders at the same paths, and makes a repository there from a bundle of the worktree's branch, with the machine's git identity. Every command in the box is one
+the provider's `exec` gave a command line for (for `docker`, `docker exec -i`), which gembani runs itself with stdin and stdout streamed: the agent's own streams never go through a plug-in's JSON lines.
+Paneyard's address in the job's MCP config becomes a listener on 127.0.0.1 in the box; each request it hears is carried back over one such stream and made of Paneyard on the machine, so the
+box needs no network path to the machine. `request_operator` (a command of the machine) is carried the same way: it runs on the machine and its stdio is joined to a small stdio server of the same name
+in the box. Before every `tools/call` that is not `permission_prompt`, the box's new commits, changed, untracked and deleted files and small files git ignores are brought into the worktree on the
+machine, then the scratch and brief folders, so the handoff reads the worktree as if the agent had worked in it. `claude` runs in the box with stdin and stdout passed through.
+
+**What the box holds, and does not.** One credential: `CLAUDE_CODE_OAUTH_TOKEN`, in a mode 0600 file of the box's user, written from stdin (never an argument or a log, and never in a request to a plug-in program). No GitHub login or token, no machine
+token, no provider token, and no network path to the machine. The box's repository has no remote. A new box has no way out until a check starts in it; the agent needs Claude's API, so it is started
+as a check is (`start_check`).
+
+**Removal.** A separate reaper process (clean environment, directory `/`, so Paneyard does not take it for something the job left running) waits for the wrapper to be gone and has the provider remove the box. Each box has
+a record in the state directory (`agent-boxes/`: its id, the wrapper's pid, when); the machine agent's tidy asks the provider every two minutes to remove what carries the agents' owner mark except the boxes of live
+wrappers, so a box whose wrapper is gone or that is past the age limit is removed in the end whatever failed first. The last copy-out is skipped when the worktree no longer exists.
+
+**Problems.** With boxes switched on and no token, a provider that does not answer, or a name this version does not have, `gembani work` and `gembani status` say so in words, and a job's session fails with
+those words.
+
+**Limits.**
+
+- A reopened session starts fresh: `--resume` has no conversation once the box is gone.
+- Ignored files over 64 MiB stay in the box; the session's log says how many bytes.
+- Only `claude` jobs are put in a box. A job whose agent is codex or opencode is refused in words (it is not run on the machine either).
+- Only `paneyard` and `request_operator` are carried into the box; any other MCP server of the job is left out, and the session's log says so.
+- Agent boxes need gembani's own Paneyard (`gembani work --bundled`), which is the one gembani starts the wrapper for.
+
 ## Settings
 
 `GEMBANI_URL` and `GEMBANI_TOKEN` override the machine's file; `GEMBANI_ENV`, `GEMBANI_SOURCE`,
 `GEMBANI_PREVIEWS` and `GEMBANI_CHECKOUTS` name other places for the file, the source copies, the previews and the
-checkouts. `GEMBANI_ENVIRONMENTS` (`docker` or `plugin`), `GEMBANI_ENVIRONMENTS_PLUGIN`, `GEMBANI_ENVIRONMENTS_IDLE` and `GEMBANI_ENVIRONMENTS_MOST` (2.28) are read from the environment or `machine.env`; a plug-in program reads its own settings (gembani-cloud's `GEMBANI_CLOUD_PROVIDER`, `GEMBANI_DIGITALOCEAN_*` and `GEMBANI_MICROVM_*`) from the environment gembani gives it, `machine.env`'s `GEMBANI_` settings.
+checkouts. `GEMBANI_ENVIRONMENTS` (`docker` or `plugin`), `GEMBANI_ENVIRONMENTS_PLUGIN`, `GEMBANI_ENVIRONMENTS_IDLE` and `GEMBANI_ENVIRONMENTS_MOST` (2.28) are read from the environment or `machine.env`; a plug-in program reads its own settings (gembani-cloud's `GEMBANI_CLOUD_PROVIDER`, `GEMBANI_DIGITALOCEAN_*` and `GEMBANI_MICROVM_*`) from the environment gembani gives it, `machine.env`'s `GEMBANI_` settings. `GEMBANI_AGENT_BOXES`, `GEMBANI_CLAUDE_TOKEN`, `GEMBANI_AGENT_ENVIRONMENT` and `GEMBANI_AGENT_BOXES_MAX_AGE` (2.30) are read from `machine.env` only (see Agents in boxes); the Claude token is never given to a plug-in program.
 
 ## The old name
 

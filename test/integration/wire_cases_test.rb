@@ -442,6 +442,7 @@ class WireCasesTest < ClientTest
     @environments = if world["environments"]
       DirectoryProvider.new(root: File.join(@sandbox, "boxes"), available: world["environments"] != { "answers" => false })
     end
+    @agent_boxes = world["agent_boxes"] # `agent_boxes: test`: this machine runs its jobs' agents in boxes of that provider
     @host = world["host"]
     @running = world.dig("operator", "running") # { run id => the job's key }
     server.fetch("result_files", {}).each { |result, files| files.each { |path, text| @server.result_files[[ result.to_i, path ]] = text } }
@@ -475,7 +476,7 @@ class WireCasesTest < ClientTest
     (@running || {}).each { |run, launch| state.watching[run] = { "workspace" => "sim", "launch" => launch } } # runs the agent follows, as queue_job made it
     own = @bundled ? { workspaces: Role::Workspaces.new(root: File.join(@sandbox, "workspaces"), repositories: kept) } : {}
     Role::Agent.new(server: server, state: state, worker: Role::Worker.new(paneyard: paneyard, repositories: kept, checks: checks, server: server, trials: Gembani::Trials.new(root: File.join(@sandbox, "trials")), operator: operator, **own),
-                    repositories: kept, checks: checks, operator: operator, capabilities: -> { Role::Capabilities.discover(paneyard: paneyard, environments: @service) }, disk: -> { @disk }, host: -> { @host || {} }, log: ->(line) { @said << line })
+                    repositories: kept, checks: checks, operator: operator, capabilities: -> { Role::Capabilities.discover(paneyard: paneyard, environments: @service, agent_boxes: @agent_boxes) }, disk: -> { @disk }, host: -> { @host || {} }, log: ->(line) { @said << line })
   end
 
   # Turns until one says nothing new and no check is running.
