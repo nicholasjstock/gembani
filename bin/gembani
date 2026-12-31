@@ -5563,9 +5563,11 @@ module Gembani
     #     tests: { run: bin/rails test, environment: rails }
     #
     # Everything above a Provider is the same for every provider (Service, Boxes, Check); a provider is one class
-    # that implements Provider and Box. `Docker` is the first (containers on this machine). A provider that reaches
-    # a droplet over ssh implements the same methods: make (build or reuse the image there, start it, wait until it
-    # answers), start_check, put (copy in), run (over ssh), fetch (copy back), end_check, destroy.
+    # that implements Provider and Box. `Docker` is built in (containers on this machine). Any other provider is a
+    # program of its own that gembani runs (`Plugin`, GEMBANI_ENVIRONMENTS=plugin: docs/environment-plugins.md), which
+    # answers the same methods over JSON lines: make (build or reuse the image, start the box, wait until it answers),
+    # start_check, put (copy in), run, fetch (copy back), end_check, destroy, sweep. gembani-cloud is one (DigitalOcean's
+    # droplets and MicroVMs, which were gembani's own providers up to 2.29).
     module Environments
       class Error < StandardError; end
       # A check's environment cannot be used: said in plain words, nothing started.
@@ -5573,7 +5575,7 @@ module Gembani
       # Something went wrong while a check was in a box: it fails, with this in its log.
       class Failed < Error; end
       class Cancelled < Error; end
-      # A provider that keeps count of what its account holds (MicroVM#reserve) has no room for one more box now and the box
+      # A provider that keeps count of what its account holds (one that `counts?`: Provider#reserve) has no room for one more box now and the box
       # may go elsewhere (a Service with an overflow provider): Boxes makes it there instead.
       class Full < Error; end
 
@@ -5750,12 +5752,6 @@ module Gembani
         out << ("\0" * 1024)
       end
 
-      # The `with` images a Dockerfile says its image runs itself (LABEL io.gembani.with="postgres:16"): for a provider
-      # that runs one image and nothing beside it (microvm).
-      def self.runs_itself(dockerfile)
-        dockerfile.to_s.gsub(/\\\s*\n/, " ").scan(/io\.gembani\.with=(?:"([^"]*)"|(\S+))/).flat_map { |quoted, bare| (quoted || bare).split }
-      end
-
       # The name a `with` image is reached by from the box: postgres:16 is `postgres`.
       def self.alias_of(image)
         image.split("@").first.split("/").last.split(":").first
@@ -5818,6 +5814,44 @@ module Gembani
         #
         # def keep(spec, box)
 
+        # Optional, with `counts?`: a provider that keeps count of what its account holds says, under the Boxes' lock,
+        # whether there is room for one more box of the spec, and holds it for that box (true) until the box is destroyed or
+        # its make fails. Boxes then makes it with make(spec, reserved: true, spill:), where `spill` says an overflow provider
+        # is ready, so that a refusal for room raises Full at once.
+        #
+        # def reserve(spec)
+
+        # Whether it keeps count (it has reserve, and make takes reserved: and spill:).
+        def counts?
+          respond_to?(:reserve)
+        end
+
+        # Whether it keeps prepared states (keep, above).
+        def keeps?
+          respond_to?(:keep)
+        end
+
+        # Whether a check's log says how long each part took (staging, packing, the command...): for a provider whose parts are slow.
+        def timed?
+          false
+        end
+
+        # Whether a check's source goes into the box as the commit's files and a .git of only that commit (Check#shallow), not
+        # the whole clone: for a provider that sends files over a slow link.
+        def shallow_source?
+          false
+        end
+
+        # How many boxes of the spec it runs at once, when it knows (a check's shards run in waves of that many); nil.
+        def boxes_at_once(_spec)
+          nil
+        end
+
+        # How many boxes may wait for room before one goes to the overflow provider, when the provider says (nil: one wave).
+        def overflow_queue
+          nil
+        end
+
         # Removes the boxes and networks this machine made and has lost track of; how many.
         def sweep
           0
@@ -5825,6 +5859,9 @@ module Gembani
 
         # Called every turn of the agent: what a provider does now and then of its own (the Service's tidy).
         def tidy; end
+
+        # The machine stops: after its boxes were let go and the sweep ran, the provider ends what it runs (a plug-in program).
+        def shutdown; end
 
         # Boxes on this machine (so a check's shards run as many at once as ENVIRONMENTS_MOST says, the rest after them),
         # or a provider's own (every shard at once).
@@ -5900,12 +5937,13 @@ module Gembani
       # The boxes of one provider: at most `most` at once (checks wait their turn), kept `idle` seconds after a check
       # for the next one of the same environment.
       #
-      # A provider that keeps count of what its account holds (one with `reserve`, the microvm provider's running vCPUs) is
-      # asked for room before a box is made: with none, a kept box of another environment is let go, else the box waits its
-      # turn in the queue, with no deadline, until a box of this machine ends (or the check is stopped). With an `overflow`
-      # provider (GEMBANI_MICROVM_OVERFLOW), a box that finds `queue` boxes already waiting (one wave of its size: as many as
-      # the account runs at once, unless GEMBANI_MICROVM_QUEUE says) is made there instead, and so is one the account itself
-      # refuses for room (Full: another machine's boxes).
+      # A provider that keeps count of what its account holds (one that `counts?`: gembani-cloud's microvm provider counts its
+      # account's running vCPUs) is asked for room before a box is made: with none, a kept box of another environment is let
+      # go, else the box waits its turn in the queue, with no deadline, until a box of this machine ends (or the check is
+      # stopped). With an `overflow` provider (a plug-in program may offer one beside its first), a box that finds `queue`
+      # boxes already waiting (one wave of its size: as many as the account runs at once, unless the provider's
+      # overflow_queue says) is made there instead, and so is one the account itself refuses for room (Full: another
+      # machine's boxes).
       class Boxes
         Entry = Struct.new(:box, :signature, :since)
 
@@ -5940,7 +5978,7 @@ module Gembani
         # `cancelled` says so). [ box, seconds it took to make it (0 for one kept) ].
         def acquire(spec, cancelled: -> { false }, room: nil)
           waited = false
-          counts = @provider.respond_to?(:reserve)
+          counts = @provider.counts?
           loop do
             gone = []
             made = nil
@@ -6051,12 +6089,15 @@ module Gembani
 
         private
 
-        # The boxes that may wait for room before one goes to the overflow provider: GEMBANI_MICROVM_QUEUE, else one wave.
+        # The boxes that may wait for room before one goes to the overflow provider: what the Service was given, else what the
+        # provider says (its overflow_queue), else one wave.
         def queue_for(spec)
           return @queue if @queue
 
-          wave = @provider.respond_to?(:boxes_at_once) ? @provider.boxes_at_once(spec) : nil
-          [ wave || 1, 1 ].max
+          given = @provider.overflow_queue
+          return [ given, 0 ].max if given
+
+          [ @provider.boxes_at_once(spec) || 1, 1 ].max
         end
 
         # Whether the overflow provider can make a box now (it says so itself, and looks again at most once a minute).
@@ -6067,7 +6108,7 @@ module Gembani
         end
 
         def spilled(box, why)
-          box.notes << "#{@provider.name}: #{why}; this box is a #{@overflow.name} one instead (GEMBANI_MICROVM_OVERFLOW)"
+          box.notes << "#{@provider.name}: #{why}; this box is a #{@overflow.name} one instead (the #{@provider.name} provider's overflow)"
           box
         end
 
@@ -6124,7 +6165,7 @@ module Gembani
         # How many of a check's shards run at once: all of them, but on this machine's own boxes no more than ENVIRONMENTS_MOST.
         def shards_at_once(count, spec = nil)
           most = provider.local? ? [ count, @boxes.most ].min : count
-          at_once = spec && provider.respond_to?(:boxes_at_once) ? provider.boxes_at_once(spec) : nil
+          at_once = spec ? provider.boxes_at_once(spec) : nil
           at_once ? [ most, [ at_once, 1 ].max ].min : most
         end
 
@@ -6158,11 +6199,15 @@ module Gembani
           check ? check.cancel : false
         end
 
-        # The machine stops: every check in a box ends, every box goes, and what this machine made and lost goes too.
+        # The machine stops: every check in a box ends, every box goes, and what this machine made and lost goes too; then
+        # the provider ends what it runs (a plug-in program).
         def shutdown
           @lock.synchronize { @running.values }.each(&:cancel)
           @boxes.close
           sweep
+        ensure
+          provider.shutdown
+          @overflow&.shutdown
         end
       end
 
@@ -6481,1594 +6526,502 @@ module Gembani
         end
       end
 
-      # DigitalOcean's API (the parts the provider uses). The token goes in one header and nowhere else: it is not in
-      # a path, an argument, an error message or what is raised from here.
-      class DigitalOceanAPI
-        BASE = "https://api.digitalocean.com"
+      # A provider that is a program of its own (GEMBANI_ENVIRONMENTS=plugin, GEMBANI_ENVIRONMENTS_PLUGIN=<path>), the way git
+      # runs a credential helper: providers that make boxes in someone's cloud account are not gembani's (gembani-cloud is
+      # one). gembani starts the program once, as a child in a process group of its own, and speaks JSON lines with it over
+      # its stdin and stdout (docs/environment-plugins.md says the whole protocol). Plugin::Program is the program, a Plugin
+      # one provider it offers (the first, and the overflow it may offer beside it), a Plugin::Box one of its boxes.
+      # Everything above the provider (the queue of boxes, a check in a box, its shards, what the event says) stays here.
+      class Plugin < Provider
+        PROTOCOL = 1
+        # Seconds gembani waits for an answer to `unavailable` (a provider may wait out its API's rate limit) and to
+        # `interrupt`; every other request is waited for as long as it takes, or until the program ends.
+        LOOK = 300
+        QUICK = 30
 
-        # DigitalOcean answers 429 when an account asks too often (several boxes' polls and uploads at once): the call waits and
-        # is asked again, Retry-After seconds (else 1, 2, 4... up to 16), for at most RATE_WAIT seconds in all.
-        RATE_WAIT = 120
-        # The account's calls for the hour (5,000) are all used once a 429 says `ratelimit-remaining: 0`: nothing is asked again
-        # until `ratelimit-reset`, by any client of this machine with the same token, and every call until then fails at once
-        # saying so (waiting it out would hold the machine for up to an hour, call after call).
-        @used_up = {}
-        @used_up_lock = Mutex.new
-
-        class << self
-          def used_up_until(token) = @used_up_lock.synchronize { @used_up[Digest::SHA256.hexdigest(token.to_s)] }
-
-          def used_up!(token, time) = @used_up_lock.synchronize { @used_up[Digest::SHA256.hexdigest(token.to_s)] = time }
-        end
-
-        def initialize(token:, base: BASE, timeout: 30, rate_wait: RATE_WAIT, sleeper: ->(seconds) { sleep seconds }, clock: -> { Time.now })
-          @token = token
-          @base = base
-          @timeout = timeout
-          @rate_wait = rate_wait
-          @sleeper = sleeper
-          @clock = clock
-        end
-
-        # [ status, parsed body ]. Raises Failed when DigitalOcean cannot be reached at all.
-        def request(method, path, body = nil)
-          response = perform(method, path, body && JSON.generate(body), "application/json")
-          [ response.code.to_i, parse(response.body) ]
-        end
-
-        # Raw bytes up or down (a MicroVM's files): [ status, the body's bytes, its parsed body when it is an error ].
-        def bytes(method, path, data = nil)
-          response = perform(method, path, data, "application/octet-stream")
-          status = response.code.to_i
-          [ status, response.body.to_s.b, status < 300 ? {} : parse(response.body) ]
-        end
-
-        # Every item of a list (key: "droplets", "sizes", ...), page by page.
-        def all(path, key)
-          items = []
-          1.upto(50) do |page|
-            status, body = request(:get, "#{path}#{path.include?('?') ? '&' : '?'}per_page=200&page=#{page}")
-            raise Failed, said(status, body) unless status == 200
-
-            list = body[key].is_a?(Array) ? body[key] : []
-            items.concat(list)
-            break if list.size < 200
+        # The answers to one request, as they come: `output` lines, then the answer.
+        class Mailbox
+          def initialize
+            @lock = Mutex.new
+            @ready = ConditionVariable.new
+            @messages = []
           end
-          items
-        end
 
-        def said(status, body)
-          scrub("DigitalOcean answered #{status}: #{MachineRole.cut(body['message'].to_s, 200)}")
-        end
-
-        def scrub(text)
-          @token.to_s.empty? ? text : text.gsub(@token, "[token]")
-        end
-
-        private
-
-        def perform(method, path, data, type)
-          waited = 0
-          wait = 1
-          loop do
-            used_up = self.class.used_up_until(@token)
-            raise Failed, used_up_words(used_up) if used_up && used_up > @clock.call
-
-            response = perform_once(method, path, data, type)
-            if response.code.to_i == 429 && response["ratelimit-remaining"].to_s == "0" && response["ratelimit-reset"].to_s.match?(/\A\d+\z/)
-              until_at = Time.at(response["ratelimit-reset"].to_i)
-              if until_at > @clock.call
-                self.class.used_up!(@token, until_at)
-                raise Failed, used_up_words(until_at)
-              end
+          def push(message)
+            @lock.synchronize do
+              @messages << message
+              @ready.signal
             end
-            return response unless response.code.to_i == 429 && waited < @rate_wait
+          end
 
-            after = response["Retry-After"].to_s
-            pause = after.match?(/\A\d+\z/) ? [ after.to_i, 1 ].max : wait
-            pause = [ pause, @rate_wait - waited ].min
-            @sleeper.call(pause)
-            waited += pause
-            wait = [ wait * 2, 16 ].min
+          # The next message, or nil when `timeout` seconds pass first (nil: no limit).
+          def pop(timeout)
+            @lock.synchronize do
+              @ready.wait(@lock, timeout) if @messages.empty?
+              @messages.shift
+            end
           end
         end
 
-        def used_up_words(until_at)
-          "DigitalOcean's API calls for this account's hour are used up (ratelimit-remaining 0): none is made until " \
-            "#{until_at.utc.strftime('%H:%M:%S')} UTC, when it resets"
-        end
+        # The program, started when it is first needed and again (at most once every `restart_after` seconds) after it ended.
+        class Program
+          HELLO = 30
+          RESTART_AFTER = 10
+          STOP = 30
+          STDERR_KEPT = 20
 
-        def perform_once(method, path, data, type)
-          uri = URI("#{@base}#{path}")
-          http = Net::HTTP.new(uri.host, uri.port)
-          http.use_ssl = uri.scheme == "https"
-          http.open_timeout = 10
-          http.read_timeout = @timeout
-          http.write_timeout = @timeout if http.respond_to?(:write_timeout=)
-          request = Net::HTTP.const_get(method.to_s.capitalize).new(uri)
-          request["Authorization"] = "Bearer #{@token}"
-          request["Content-Type"] = type
-          request.body = data if data
-          http.request(request)
-        rescue SystemCallError, IOError, Timeout::Error, SocketError, OpenSSL::SSL::SSLError => error
-          raise Failed, scrub("DigitalOcean does not answer (#{error.class}: #{error.message})")
-        end
+          attr_reader :path
 
-        def parse(text)
-          parsed = begin
-            text.to_s.empty? ? {} : JSON.parse(text)
-          rescue JSON::ParserError
-            { "message" => MachineRole.cut(text.to_s, 200) }
+          def initialize(path, owner:, state:, environment: {}, say: ->(_) {}, check_timeout: nil, restart_after: RESTART_AFTER)
+            @path = path
+            @owner = owner
+            @state = state
+            @environment = environment
+            @say = say
+            @check_timeout = check_timeout
+            @restart_after = restart_after
+            @lock = Mutex.new
+            @write = Mutex.new
+            @starting = Mutex.new
+            @pending = {}
+            @next = 0
+            @generation = 0
+            @stderr = []
+            @stopped = false
           end
-          parsed.is_a?(Hash) ? parsed : {}
-        end
-      end
 
-      # DigitalOcean's Container Registry as the cache of built images: the names, the credential and the pruning. What
-      # goes over ssh to the droplet (login, pull, buildx, push) is RemoteDocker's. The credential is the machine's own
-      # API token (the registry takes it as both user and password): it is held here, handed to `docker login` over ssh's
-      # stdin only, and scrubbed from every message that leaves this class.
-      class RegistryCache
-        HOST = "registry.digitalocean.com"
-        NAME = /\A[a-z0-9][a-z0-9-]{0,62}\z/.freeze
-        CACHE_TAG = "cache"
-        KEEP = 3
-        GC_EVERY = 86_400
-        TAG = /\Asha-\h{16}\z/.freeze
-
-        attr_reader :registry
-
-        def initialize(registry:, token:, api:, state:, keep: KEEP, clock: -> { Time.now }, say: ->(_) {})
-          @registry = registry
-          @token = token.to_s
-          @api = api
-          @state = state
-          @keep = keep
-          @clock = clock
-          @say = say
-        end
-
-        # For `docker login`'s stdin, nowhere else.
-        def secret
-          @token
-        end
-
-        # The repository of an environment: made of the repository and the environment, so two projects or two
-        # environments never share one (a short digest of the exact pair keeps what sanitising makes alike apart).
-        def repository(spec)
-          raw = [ spec.repository.to_s, spec.name.to_s ]
-          slug = raw.join("-").downcase.gsub(/[^a-z0-9._-]+/, "-").gsub(/-{2,}/, "-").gsub(/\A[^a-z0-9]+|[^a-z0-9]+\z/, "")
-          "#{slug[0, 60]}-#{Digest::SHA256.hexdigest(raw.join("\0"))[0, 8]}"
-        end
-
-        def reference(spec)
-          "#{HOST}/#{@registry}/#{repository(spec)}"
-        end
-
-        # The tag of the built image: of the Dockerfile's and build context's digest.
-        def tag(spec)
-          "sha-#{spec.sha256[0, 16]}"
-        end
-
-        def scrub(text)
-          @token.empty? ? text.to_s : text.to_s.gsub(@token, "[token]")
-        end
-
-        # Keeps the newest `keep` image tags of this environment's repository (never the cache's tag), deleting the rest
-        # through the API, and starts garbage collection at most once a day (what was deleted is only freed by it).
-        def prune(spec)
-          name = repository(spec)
-          base = "/v2/registry/#{@registry}/repositories/#{name}"
-          tags = @api.all("#{base}/tags", "tags").select { |each| each["tag"].to_s.match?(TAG) }
-          old = tags.sort_by { |each| each["updated_at"].to_s }.reverse.drop(@keep)
-          old.each do |each|
-            status, body = @api.request(:delete, "#{base}/tags/#{each['tag']}")
-            yield "registry cache not pruned: #{@api.said(status, body)}" unless [ 204, 404 ].include?(status)
+          def label
+            File.basename(@path)
           end
-          collect unless old.empty? || collected_lately?
-        rescue Failed => error
-          yield scrub("registry cache not pruned: #{error.message}")
+
+          # The program's hello ({ "providers", "overflow", "queue" }), starting it if need be; nil when it cannot run (why says why).
+          def offered
+            running? ? @hello : nil
+          end
+
+          attr_reader :why
+
+          def generation
+            @lock.synchronize { @generation }
+          end
+
+          # The hello's entry for the provider in `role` (:first or :overflow), or nil.
+          def entry(role)
+            hello = offered or return nil
+            list = Array(hello["providers"])
+            return list.first if role == :first
+
+            name = hello["overflow"]
+            name && list.find { |each| each["name"] == name }
+          end
+
+          # Sends the request and waits for its answer (a Hash); `on_output` is given what a `run` prints, as it comes. An
+          # error answer is raised as the error it names (Refused, Full, Cancelled, else Failed). `generation`: the program
+          # the box was made by; a program started since holds no such box.
+          def request(op, arguments = {}, timeout: nil, generation: nil, &on_output)
+            raise Failed, @why || "the plug-in program #{label} is not running" unless running?
+
+            exchange(op, arguments, timeout: timeout, generation: generation, &on_output)
+          end
+
+          # Asks the program to stop (it lets go of what it holds), then ends it. Nothing is started after.
+          def stop
+            @starting.synchronize do
+              return if @stopped
+
+              @stopped = true
+              @why = "gembani is stopping"
+              begin
+                exchange("shutdown", {}, timeout: STOP) if @stdin
+              rescue Error
+                nil
+              end
+              close_and_wait
+            end
+          end
+
+          private
+
+          def now
+            Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          end
+
+          def running?
+            @starting.synchronize do
+              return true if @stdin && @hello
+              return false if @stopped || (@ended_at && now - @ended_at < @restart_after)
+
+              start
+            end
+          end
+
+          def exchange(op, arguments, timeout:, generation: nil, &on_output)
+            mailbox = Mailbox.new
+            id = @lock.synchronize do
+              if generation && generation != @generation
+                raise Failed, "the plug-in program #{label} was started again since this box was made, and the box went with the one before"
+              end
+              raise Failed, @why || "the plug-in program #{label} is not running" unless @stdin
+
+              (@next += 1).tap { |taken| @pending[taken] = mailbox }
+            end
+            begin
+              line = JSON.generate(arguments.merge("id" => id, "op" => op))
+              @write.synchronize do
+                @stdin.write("#{line}\n")
+                @stdin.flush
+              end
+            rescue IOError, SystemCallError, NoMethodError => error
+              raise Failed, "could not write to the plug-in program #{label}: #{error.message}"
+            end
+            deadline = timeout && now + timeout
+            loop do
+              left = deadline && deadline - now
+              raise Failed, "the plug-in program #{label} did not answer #{op} in #{timeout} seconds" if left && left <= 0
+
+              message = mailbox.pop(left)
+              next unless message
+
+              if message.key?("output") && !message.key?("ok")
+                on_output&.call(message["output"].to_s.unpack1("m"))
+                next
+              end
+              return message if message["ok"] == true
+
+              raise error_of(message["error"])
+            end
+          ensure
+            @lock.synchronize { @pending.delete(id) } if id
+          end
+
+          def error_of(error)
+            error = {} unless error.is_a?(Hash)
+            message = error["message"].to_s.empty? ? "the plug-in program #{label} failed without saying why" : error["message"].to_s
+            { "refused" => Refused, "full" => Full, "cancelled" => Cancelled }.fetch(error["kind"].to_s, Failed).new(message)
+          end
+
+          # Called with @starting held. True once the program answered hello.
+          def start
+            restarted = @generation.positive?
+            unless File.file?(@path) && File.executable?(@path)
+              @why = "the plug-in program #{@path} is not an executable file (GEMBANI_ENVIRONMENTS_PLUGIN)"
+              @ended_at = now
+              return false
+            end
+            stdin, stdout, stderr, waiter = Open3.popen3(@environment, @path, pgroup: true)
+            generation = @lock.synchronize do
+              @stdin = stdin
+              @waiter = waiter
+              @hello = nil
+              @stderr = []
+              @generation += 1
+            end
+            Thread.new { read_stderr(stderr) }.report_on_exception = false
+            Thread.new { read(stdout, generation, waiter) }.report_on_exception = false
+            hello = exchange("hello", { "protocol" => PROTOCOL, "owner" => @owner, "state" => @state, "check_timeout" => @check_timeout, "gembani" => VERSION }, timeout: HELLO)
+            problem = hello_problem(hello)
+            raise Failed, problem if problem
+
+            @hello = hello
+            @why = nil
+            resweep if restarted
+            true
+          rescue Error, SystemCallError => error
+            @why = "the plug-in program #{label} did not start: #{error.message}#{" (it said: #{@stderr.last(3).join(' / ')})" unless @stderr.empty?}"
+            close_and_wait
+            @ended_at = now
+            false
+          end
+
+          def hello_problem(hello)
+            return "it speaks the plug-in protocol #{hello['protocol'].inspect}, and this gembani speaks #{PROTOCOL}" unless hello["protocol"] == PROTOCOL
+
+            list = hello["providers"]
+            return "it offers no provider" unless list.is_a?(Array) && !list.empty? && list.all? { |each| each.is_a?(Hash) && each["name"].to_s.match?(/\A[\w.-]{1,40}\z/) }
+
+            nil
+          end
+
+          # A program started again holds none of the boxes the one before made: they are swept, beside the turn.
+          def resweep
+            names = Array(@hello["providers"]).map { |each| each["name"] }
+            Thread.new do
+              found = names.sum do |name|
+                exchange("sweep", { "provider" => name }, timeout: nil)["removed"].to_i
+              rescue Error
+                0
+              end
+              @say.call("environments: the plug-in program #{label} was started again#{"; removed #{found} left over from the one before" if found.positive?}")
+            end.report_on_exception = false
+          end
+
+          def read(stdout, generation, waiter)
+            while (line = stdout.gets)
+              message = begin
+                JSON.parse(line)
+              rescue JSON::ParserError
+                @say.call("environments: #{label} wrote a line that is not the protocol: #{MachineRole.cut(line.strip, 200)}")
+                next
+              end
+              next unless message.is_a?(Hash)
+
+              if message.key?("say") && !message.key?("id")
+                @say.call("#{label}: #{message['say']}")
+                next
+              end
+              @lock.synchronize { @pending[message["id"]] }&.push(message)
+            end
+          rescue IOError
+            nil
+          ensure
+            ended(generation, waiter)
+          end
+
+          def read_stderr(stderr)
+            while (line = stderr.gets)
+              line = MachineRole.utf8(line).scrub.rstrip
+              @lock.synchronize { @stderr = (@stderr << line).last(STDERR_KEPT) }
+              @say.call("#{label}: #{line}")
+            end
+          rescue IOError
+            nil
+          end
+
+          # The program closed its stdout: it ended. Every request still waiting is answered with why.
+          def ended(generation, waiter)
+            status = waiter.join(5) ? waiter.value : nil
+            said = @lock.synchronize { @stderr.last(3) }
+            why = "the plug-in program #{label} ended#{" (exit status #{status.exitstatus || "signal #{status.termsig}"})" if status}" \
+                  "#{"; it said: #{said.join(' / ')}" unless said.empty?}"
+            # A program that never answered hello is said by start, which knows why.
+            was_running = false
+            waiting = @lock.synchronize do
+              next [] unless generation == @generation
+
+              begin
+                @stdin&.close
+              rescue IOError
+                nil
+              end
+              was_running = !@hello.nil?
+              @stdin = nil
+              @hello = nil
+              @ended_at = now
+              @why = why if was_running && !@stopped
+              @pending.values
+            end
+            waiting.each { |mailbox| mailbox.push("ok" => false, "error" => { "kind" => "failed", "message" => why }) }
+            @say.call("environments: #{why}") if was_running && !@stopped
+          end
+
+          def close_and_wait
+            stdin, waiter = @lock.synchronize { [ @stdin, @waiter ] }
+            begin
+              stdin&.close
+            rescue IOError
+              nil
+            end
+            return unless waiter
+            return if waiter.join(STOP)
+
+            %w[TERM KILL].each do |signal|
+              begin
+                Process.kill(signal, -waiter.pid)
+              rescue SystemCallError
+                break
+              end
+              break if waiter.join(5)
+            end
+          end
         end
 
-        private
-
-        def collected_lately?
-          File.file?(marker) && @clock.call.to_i - File.read(marker).to_i < GC_EVERY
+        # The spec as the protocol says it: the texts of files in base64 (they are a repository's bytes).
+        def self.spec_of(spec)
+          files = ->(map) { map.to_h.to_h { |path, text| [ path.to_s, [ text.to_s ].pack("m0") ] } }
+          { "name" => spec.name, "dockerfile" => [ spec.dockerfile.to_s ].pack("m0"), "path" => spec.path, "with" => spec.with.to_a,
+            "cpus" => spec.cpus, "memory" => spec.memory, "repository" => spec.repository, "context" => files.call(spec.context),
+            "prepare" => spec.prepare, "prepare_from" => files.call(spec.prepare_from), "shards" => spec.shards }
         end
 
-        def collect
-          status, body = @api.request(:post, "/v2/registry/#{@registry}/garbage-collection", {})
-          return @say.call(scrub("digitalocean: registry garbage collection did not start: #{@api.said(status, body)}")) unless [ 200, 201, 202 ].include?(status)
+        attr_reader :program
 
-          FileUtils.mkdir_p(File.dirname(marker), mode: 0o700)
-          File.write(marker, @clock.call.to_i.to_s)
-        end
-
-        def marker
-          File.join(@state, "registry-gc-#{@registry}")
-        end
-      end
-
-      # The second provider: a droplet per box, on DigitalOcean. A droplet is made from DigitalOcean's Docker image,
-      # tagged `gembani` and `gembani-owner-<owner>`, with an ssh key this machine made for itself; once it answers over
-      # ssh, what happens in it is Docker's own (RemoteDocker is Docker with every docker call made over ssh), so the
-      # image is built or reused by the Dockerfile's SHA-256, the `with` images run on a network of each check's own and
-      # each check has databases of its own. Files go in and out as tar over ssh. A box ends by deleting its droplet.
-      #
-      # Spend is bounded by three things that do not depend on one another: a box is let go after `idle` seconds without a
-      # check (Boxes); no droplet lives past `max_age` (it is not reused near it, and the sweeper deletes it); and `sweep`
-      # deletes every droplet tagged with this machine's owner that this process does not hold. The sweep runs when the
-      # agent starts (so a crash or a restart leaves nothing for longer than it was down), when it stops, and every
-      # `sweep_every` seconds. If the machine never comes back, nothing deletes the droplets: the one thing that then
-      # bounds them is the droplet itself powering off (`shutdown -P` at max_age, in its user data), and a powered-off
-      # droplet is still billed until it is deleted.
-      class DigitalOcean < Provider
-        TAG = "gembani"
-        READY = 420
-        KEY_FILE = "digitalocean_ed25519"
-
-        attr_reader :owner, :max_age
-
-        # Transient ssh failures (the droplet's sshd or firewall not taking a connection yet), never a command's own failure.
-        TRANSIENT = /ssh: connect to host|Connection (refused|reset|closed|timed out)|kex_exchange_identification|Broken pipe|mux_client_/
-
-        def initialize(owner:, token:, state:, api: nil, region: "fra1", size: nil, image: nil, max_age: 7200, idle: 300, ssh: "ssh",
-                       keygen: "ssh-keygen", clock: -> { Time.now }, sweep_every: 300, check_every: 60, poll: 3, ready: READY, say: ->(_) {},
-                       registry: "", registry_keep: RegistryCache::KEEP)
-          @owner = owner
-          @token = token.to_s
-          @state = state
-          @api = api || DigitalOceanAPI.new(token: @token)
-          @region = region
-          @size = size
-          @image = image
-          @max_age = max_age
-          @idle = idle
-          @ssh = ssh
-          @keygen = keygen
-          @clock = clock
-          @sweep_every = sweep_every
-          @check_every = check_every
-          @poll = poll
-          @ready = ready
-          @say = say
-          @cache = registry.to_s.empty? ? nil : RegistryCache.new(registry: registry, token: @token, api: @api, state: @state, keep: registry_keep, clock: clock, say: say)
-          @held = {}
-          @masters = {}
-          @lock = Mutex.new
-          @key_lock = Mutex.new
+        def initialize(program, role = :first)
+          @program = program
+          @role = role
         end
 
         def name
-          "digitalocean"
+          entry ? entry["name"] : @program.label
         end
 
-        def owner_tag
-          "#{TAG}-owner-#{@owner}"
-        end
-
-        # Whether the token, the account and the region work now (looked at again at most every `check_every` seconds).
         def unavailable
-          now = @clock.call
-          return @why if @checked && now - @checked < @check_every
+          return @program.why || "the plug-in program #{@program.label} is not running" unless @program.offered
+          return "the plug-in program #{@program.label} offers no overflow provider" unless entry
 
-          @checked = now
-          @why = look
+          ask("unavailable", {}, timeout: LOOK)["why"]
+        rescue Error => error
+          error.message
         end
 
-        def make(spec)
-          why = unavailable
-          raise Refused, why if why
-
-          size = size_for(spec)
-          key = key_id
-          image = image_slug
-          name = "gembani-#{@owner}-#{SecureRandom.hex(4)}"
-          id = create(name, size, image, key)
-          began = @clock.call
-          begin
-            ip = wait_active(id)
-            droplet = Droplet.new(id, name, ip, began)
-            remote = RemoteDocker.new(owner: @owner, ssh: ssh_argv(ip), droplet: droplet, digitalocean: self, cache: @cache)
-            @masters[id] = control_path(ip)
-            wait_ready(remote, name, began)
-            box = remote.make(spec)
-            box
-          rescue StandardError
-            destroy_droplet(id)
-            raise
-          end
+        def counts?
+          flag("counts")
         end
 
-        # Deletes the droplets tagged with this machine's owner that it does not hold, or that are past the age limit;
-        # how many.
+        def keeps?
+          flag("keeps")
+        end
+
+        def timed?
+          flag("timed")
+        end
+
+        def shallow_source?
+          flag("shallow_source")
+        end
+
+        def local?
+          flag("local")
+        end
+
+        def shards_most
+          (entry && Integer(entry["shards_most"], exception: false)) || super
+        end
+
+        # The boxes that may wait for room before one goes to the overflow provider, as the program says it (nil: one wave).
+        def overflow_queue
+          return nil unless @role == :first && (hello = @program.offered)
+
+          Integer(hello["queue"], exception: false)
+        end
+
+        def make(spec, reserved: false, spill: false)
+          answer = ask("make", { "spec" => Plugin.spec_of(spec), "reserved" => reserved, "spill" => spill })
+          # The program that answered is the one running now: one started again begins only once this one has ended.
+          box = Box.new(self, answer["box"].to_s, answer["box_id"].to_s, @program.generation)
+          box.signature = spec.signature
+          box.prepared = answer["prepared"] == true
+          box.heard(answer)
+          box
+        end
+
+        def reserve(spec)
+          ask("reserve", { "spec" => Plugin.spec_of(spec) })["reserved"] == true
+        end
+
+        def boxes_at_once(spec)
+          Integer(ask("boxes_at_once", { "spec" => Plugin.spec_of(spec) })["count"], exception: false)
+        rescue Error
+          nil
+        end
+
+        def keep(spec, box)
+          box.heard(box.ask("keep", { "spec" => Plugin.spec_of(spec), "provider" => name }))["kept"] == true
+        end
+
         def sweep
-          @lock.synchronize do
-            @swept = @clock.call
-            found = 0
-            @api.all("/v2/droplets?tag_name=#{owner_tag}", "droplets").each do |each|
-              next unless Array(each["tags"]).include?(owner_tag)
+          return 0 unless entry
 
-              id = each["id"]
-              next if @held.key?(id) && !past_age?(@held[id])
-
-              status, body = @api.request(:delete, "/v2/droplets/#{id}")
-              if [ 204, 404 ].include?(status)
-                @held.delete(id)
-                close_master(id)
-                found += 1
-              else
-                @say.call("digitalocean: could not delete droplet #{id}: #{@api.said(status, body)}")
-              end
-            end
-            found
-          end
-        rescue Failed => error
-          @say.call("digitalocean: the sweep did not finish: #{error.message}")
+          ask("sweep")["removed"].to_i
+        rescue Error => error
+          @program.instance_variable_get(:@say)&.call("environments: #{name}: the sweep did not finish: #{error.message}")
           0
         end
 
         def tidy
-          sweep if @swept.nil? || @clock.call - @swept >= @sweep_every
-        end
-
-        # The droplet is deleted (tried a few times); it is no longer held once DigitalOcean says it is gone.
-        def destroy_droplet(id)
-          3.times do |attempt|
-            status, = @api.request(:delete, "/v2/droplets/#{id}")
-            if [ 204, 404 ].include?(status)
-              @lock.synchronize { @held.delete(id) }
-              close_master(id)
-              return true
-            end
-            sleep @poll if attempt < 2
-          rescue Failed
-            sleep @poll if attempt < 2
-          end
-          false
-        end
-
-        # Born at `born`: too old to be given another check (it would not outlive the idle window), or to live at all.
-        def past_age?(born, margin = 0)
-          @clock.call - born >= @max_age - margin
-        end
-
-        def idle
-          @idle
-        end
-
-        # A line for the machine's log (what a cache problem says).
-        def say(text)
-          @say.call(text)
-        end
-
-        # How long to wait before trying an ssh connection again (`attempt` from 0): longer each time.
-        def pause(attempt)
-          @poll * (2**attempt)
-        end
-
-        # The shared ssh connection to a droplet is ended, and its socket is gone.
-        def close_master(id)
-          path = @masters.delete(id)
-          return unless path
-
-          if File.exist?(path)
-            ip = File.basename(path)
-            Environments.capture([ @ssh, "-o", "ControlPath=#{path}", "-O", "exit", "root@#{ip}" ], timeout: 15)
-          end
-          FileUtils.rm_f(path)
-        end
-
-        Droplet = Struct.new(:id, :name, :ip, :born)
-
-        private
-
-        def look
-          return "no DigitalOcean token: set GEMBANI_DIGITALOCEAN_TOKEN in this machine's machine.env" if @token.empty?
-
-          status, body = @api.request(:get, "/v2/account")
-          return "DigitalOcean refused the token (HTTP #{status}): #{MachineRole.cut(body['message'].to_s, 120)}" if [ 401, 403 ].include?(status)
-          return @api.said(status, body) unless status == 200
-
-          regions = @api.all("/v2/regions", "regions")
-          found = regions.find { |each| each["slug"] == @region }
-          return "DigitalOcean has no region #{@region} (it has #{regions.map { |each| each['slug'] }.sort.join(', ')})" unless found
-          return "DigitalOcean is not making droplets in the region #{@region} now" if found["available"] == false
-
-          nil
-        rescue Failed => error
-          error.message
-        end
-
-        # The smallest CPU-Optimized size with the environment's cpus and memory, from DigitalOcean's own list.
-        def size_for(spec)
-          sizes = @api.all("/v2/sizes", "sizes").select { |each| each["available"] != false && Array(each["regions"]).include?(@region) }
-          if @size
-            found = sizes.find { |each| each["slug"] == @size }
-            raise Refused, "the size #{@size} (GEMBANI_DIGITALOCEAN_SIZE) is not one DigitalOcean offers in #{@region}" unless found
-
-            return found["slug"]
-          end
-          cpus = spec.cpus || 1
-          megabytes = (spec.memory || 0) * 1024
-          optimized = sizes.select { |each| each["slug"].to_s.start_with?("c-") }
-          if optimized.empty?
-            raise Refused, no_optimized_size
-          end
-          fit = optimized.select { |each| each["vcpus"].to_i >= cpus && each["memory"].to_i >= megabytes }
-          if fit.empty?
-            largest = optimized.max_by { |each| [ each["vcpus"].to_i, each["memory"].to_i ] }
-            need = [ ("#{spec.cpus} vCPUs" if spec.cpus), ("#{spec.memory} GB of memory" if spec.memory) ].compact.join(" and ")
-            raise Refused, "no CPU-Optimized (c-*) size in #{@region} has #{need.empty? ? 'the smallest size asked for' : need}" \
-                           " (the largest is #{largest['slug']}: #{largest['vcpus']} vCPUs, #{largest['memory'].to_i / 1024} GB). " \
-                           "New DigitalOcean accounts are limited to small sizes: a larger one is asked for from DigitalOcean, or set GEMBANI_DIGITALOCEAN_SIZE"
-          end
-          fit.min_by { |each| [ each["price_hourly"].to_f, each["vcpus"].to_i, each["memory"].to_i, each["slug"] ] }["slug"]
-        end
-
-        # No c-* size in the region: where the account does have them, from the same list.
-        def no_optimized_size
-          elsewhere = @api.all("/v2/sizes", "sizes").select { |each| each["available"] != false && each["slug"].to_s.start_with?("c-") }
-                          .flat_map { |each| Array(each["regions"]) }.uniq.sort - [ @region ]
-          where = elsewhere.empty? ? "it has none in any region" : "it has them in #{elsewhere.join(', ')} (GEMBANI_DIGITALOCEAN_REGION)"
-          "DigitalOcean offers no CPU-Optimized (c-*) size in #{@region} to this account; #{where}, or set GEMBANI_DIGITALOCEAN_SIZE"
-        end
-
-        # DigitalOcean's Docker image on Ubuntu 24.04 (or the newest Docker one it lists).
-        def image_slug
-          return @image if @image
-
-          found = @api.all("/v2/images?type=application", "images").map { |each| each["slug"].to_s }.select { |slug| slug.match?(/\Adocker-\d+-\d+\z/) }
-          raise Refused, "DigitalOcean lists no Docker image (docker-24-04)" if found.empty?
-
-          found.include?("docker-24-04") ? "docker-24-04" : found.max_by { |slug| slug.scan(/\d+/).map(&:to_i) }
-        end
-
-        # The ssh key this machine made for itself (kept under its own state directory, readable by its owner only),
-        # registered with the account once, found again by its public key.
-        def key_id
-          @key_lock.synchronize do
-            return @key_id if @key_id
-
-            path = File.join(@state, KEY_FILE)
-            unless File.file?(path) && File.file?("#{path}.pub")
-              FileUtils.mkdir_p(@state, mode: 0o700)
-              FileUtils.rm_f([ path, "#{path}.pub" ])
-              out, ok = Environments.capture([ @keygen, "-q", "-t", "ed25519", "-N", "", "-C", "gembani-#{@owner}", "-f", path ])
-              raise Failed, "ssh-keygen could not make this machine's key: #{MachineRole.cut(out.strip, 200)}" unless ok
-            end
-            File.chmod(0o600, path)
-            public_key = File.read("#{path}.pub").split.first(2).join(" ")
-            found = @api.all("/v2/account/keys", "ssh_keys").find { |each| each["public_key"].to_s.split.first(2).join(" ") == public_key }
-            unless found
-              status, body = @api.request(:post, "/v2/account/keys", { "name" => "gembani-#{@owner}", "public_key" => public_key })
-              raise Failed, "DigitalOcean would not take this machine's ssh key: #{@api.said(status, body)}" unless [ 200, 201 ].include?(status)
-
-              found = body["ssh_key"]
-            end
-            @key_id = found["id"]
-          end
-        end
-
-        def ssh_argv(ip)
-          [ @ssh, "-i", File.join(@state, KEY_FILE), "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=no",
-            "-o", "UserKnownHostsFile=/dev/null", "-o", "LogLevel=ERROR", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=4", "-o", "ControlMaster=auto", "-o", "ControlPath=#{control_path(ip)}", "-o", "ControlPersist=yes",
-            "-T", "root@#{ip}" ]
-        end
-
-        # One ssh connection per droplet: the socket is named by the droplet's address, in a directory of the owner's only.
-        # A unix socket's path is short (about 100 bytes, and ssh adds a suffix while it makes it), so a long state
-        # directory is not used for it.
-        def control_path(ip)
-          dir = File.join(@state, "ctl")
-          dir = File.join(Dir.tmpdir, "gembani-ctl-#{Process.uid}-#{Digest::SHA256.hexdigest(@state)[0, 8]}") if File.join(dir, ip).bytesize > 80
-          FileUtils.mkdir_p(dir, mode: 0o700)
-          File.chmod(0o700, dir)
-          File.join(dir, ip)
-        end
-
-        # The droplet is held from the moment it is asked for, under the lock the sweep takes, so a sweep never takes a
-        # droplet that is being made for a check.
-        def create(name, size, image, key)
-          @lock.synchronize do
-            @api.request(:post, "/v2/tags", { "name" => TAG })
-            @api.request(:post, "/v2/tags", { "name" => owner_tag })
-            minutes = [ @max_age / 60, 1 ].max
-            body = { "name" => name, "region" => @region, "size" => size, "image" => image, "ssh_keys" => [ key ], "tags" => [ TAG, owner_tag ],
-                     "ipv6" => false, "monitoring" => false,
-                     "user_data" => "#cloud-config\nruncmd:\n  - shutdown -P +#{minutes}\n" \
-                                   "  - ufw --force delete limit 22/tcp || true\n  - ufw allow 22/tcp || true\n" }
-            status, answer = @api.request(:post, "/v2/droplets", body)
-            raise Failed, "DigitalOcean would not make a droplet: #{@api.said(status, answer)}" unless [ 200, 201, 202 ].include?(status)
-
-            id = answer.dig("droplet", "id")
-            @held[id] = @clock.call
-            id
-          end
-        end
-
-        def wait_active(id)
-          deadline = @clock.call + @ready
-          loop do
-            status, body = @api.request(:get, "/v2/droplets/#{id}")
-            raise Failed, "DigitalOcean could not say how droplet #{id} is: #{@api.said(status, body)}" unless status == 200
-
-            droplet = body["droplet"] || {}
-            ip = Array(droplet.dig("networks", "v4")).find { |each| each["type"] == "public" }&.fetch("ip_address", nil)
-            return ip if droplet["status"] == "active" && ip
-            raise Failed, "droplet #{id} was not active in #{@ready} seconds" if @clock.call > deadline
-
-            sleep @poll
-          end
-        end
-
-        # Docker answers; then cloud-init is done (it may restart sshd, or change the firewall, after the first answer),
-        # and Docker answers again.
-        def wait_ready(remote, name, began)
-          deadline = began + @ready
-          wait_answering(remote, name, deadline)
-          left = [ (deadline - @clock.call).to_i, 1 ].max
-          remote.shell("command -v cloud-init >/dev/null 2>&1 || exit 0; timeout #{left} cloud-init status --wait >/dev/null 2>&1; exit 0",
-                       timeout: left + 15)
-          wait_answering(remote, name, deadline)
-        end
-
-        def wait_answering(remote, name, deadline)
-          until remote.call("version", "--format", "{{.Server.Version}}", timeout: 30, retries: 0).last
-            raise Failed, "the droplet #{name} did not answer over ssh with Docker in #{@ready} seconds" if @clock.call > deadline
-
-            sleep @poll
-          end
-        end
-      end
-
-      # Docker, on another host: every docker call is made over ssh (the command line is `ssh ... docker ...`, quoted
-      # for the remote shell). The droplet is the box's limit, so the container has none of its own.
-      class RemoteDocker < Docker
-        RETRIES = 4
-
-        attr_reader :droplet, :digitalocean
-
-        def initialize(owner:, ssh:, droplet:, digitalocean:, cache: nil)
-          super(owner: owner)
-          @cache = cache
-          @notes = []
-          @ssh = ssh
-          @droplet = droplet
-          @digitalocean = digitalocean
-        end
-
-        def command(arguments)
-          remote("docker #{arguments.shelljoin}")
-        end
-
-        # A docker call; a refused or reset ssh connection (not a command's own failure) is tried again a few times.
-        def call(*arguments, input: nil, timeout: 120, retries: RETRIES)
-          attempt(retries) { super(*arguments, input: input, timeout: timeout) }
-        end
-
-        # A shell line run on the droplet, the same way.
-        def shell(text, timeout: 60, retries: RETRIES, input: nil)
-          attempt(retries) { Environments.capture(remote(text), input: input, timeout: timeout) }
-        end
-
-        def take_notes
-          taken = @notes
-          @notes = []
-          taken
-        end
-
-        # A droplet is not kept (a snapshot is not worth it yet): `prepare` runs on each new one.
-        def kept_image(_spec)
+          ask("tidy") if entry
+        rescue Error
           nil
         end
 
-        # A shell line run on the droplet.
-        def remote(text)
-          [ *@ssh, text ]
+        def shutdown
+          @program.stop
+        end
+
+        def ask(op, arguments = {}, timeout: nil, &on_output)
+          @program.request(op, { "provider" => name }.merge(arguments), timeout: timeout, &on_output)
         end
 
         private
 
-        def attempt(retries)
-          tries = 0
-          loop do
-            out, ok = yield
-            return [ out, ok ] if ok || tries >= retries || !out.to_s.match?(DigitalOcean::TRANSIENT)
+        def entry
+          @program.entry(@role)
+        end
 
-            sleep @digitalocean.pause(tries)
-            tries += 1
+        def flag(key)
+          entry ? entry[key] == true : false
+        end
+
+        # A box of the program's: every call a request naming it.
+        class Box < Environments::Box
+          def initialize(provider, handle, id, generation)
+            @provider = provider
+            @handle = handle
+            @id = id
+            @generation = generation
+            @dead = false
           end
-        end
 
-        def limits(_spec)
-          []
-        end
-
-        # With a registry: the image pulled when the registry has this Dockerfile's and context's digest, else built with
-        # BuildKit's registry cache and pushed. The credential is on the droplet only while this runs.
-        def image_for(spec)
-          return super unless @cache
-
-          tag = "#{IMAGE}:#{spec.sha256}"
-          @building.synchronize do
-            _, there = call("image", "inspect", tag)
-            build_with_cache(spec, tag) unless there
+          def id
+            @id
           end
-          tag
-        end
 
-        def note(text)
-          line = @cache.scrub(text).gsub(/\s+/, " ").strip
-          @notes << line
-          @digitalocean.say(line)
-        end
-
-        def build_with_cache(spec, tag)
-          reference = @cache.reference(spec)
-          digest = "#{reference}:#{@cache.tag(spec)}"
-          logged = false
-          begin
-            logged = login
-            done = logged && pull(digest, tag)
-            unless done
-              cached = logged && builder && build_cached(spec, tag, reference, digest)
-              build_plain(spec, tag) unless cached
-              push(spec, digest) if cached
-            end
-          ensure
-            logout if logged
+          # What the program's answer has to say of the box (notes for the check's output, timings for its log); the answer.
+          def heard(answer)
+            notes.concat(Array(answer["notes"]).map(&:to_s))
+            timings.concat(Array(answer["timings"]).map(&:to_s))
+            answer
           end
-        end
 
-        def login
-          out, ok = shell("IFS= read -r u && docker login #{RegistryCache::HOST} --username \"$u\" --password-stdin", input: "#{@cache.secret}\n#{@cache.secret}\n", timeout: 60)
-          return true if ok
-
-          note("registry cache not used: could not log in to #{RegistryCache::HOST}: #{MachineRole.cut(out.strip, 200)}; building without it")
-          false
-        end
-
-        # The credential does not stay on the droplet: a check's command never sees it.
-        def logout
-          out, ok = shell("docker logout #{RegistryCache::HOST}", timeout: 60)
-          raise Failed, @cache.scrub("could not remove the registry login from the droplet: #{MachineRole.cut(out.strip, 200)}") unless ok
-        end
-
-        def pull(digest, tag)
-          out, ok = call("pull", digest, timeout: 1800)
-          if ok
-            _, ok = call("tag", digest, tag)
-            return ok
+          def ask(op, arguments = {}, timeout: nil, &on_output)
+            heard(@provider.program.request(op, arguments.merge("box" => @handle), timeout: timeout, generation: @generation, &on_output))
           end
-          note("registry cache not read: #{MachineRole.cut(out.strip, 200)}; building without it") unless out.match?(/manifest unknown|not found|name unknown|no such manifest/i)
-          false
-        end
 
-        BUILDER = "gembani-cache"
-
-        # The docker driver cannot export a registry cache: a builder of the docker-container driver is made once on the droplet.
-        def builder
-          _, there = call("buildx", "inspect", BUILDER)
-          return true if there
-
-          out, ok = call("buildx", "create", "--name", BUILDER, "--driver", "docker-container", timeout: 600)
-          note("registry cache not used: no BuildKit builder: #{MachineRole.cut(out.strip, 200)}; building without it") unless ok
-          ok
-        end
-
-        def build_cached(spec, tag, reference, digest)
-          cache = "#{reference}:#{RegistryCache::CACHE_TAG}"
-          out, ok = call("buildx", "build", "--builder", BUILDER, "--load", "--tag", tag, "--tag", digest, "--label", "#{LABEL}=#{@owner}",
-                         "--cache-from", "type=registry,ref=#{cache}", "--cache-to", "type=registry,ref=#{cache},mode=max", "-",
-                         input: spec.build_input, timeout: 3600)
-          return true if ok
-
-          note("registry cache not used: the build with it failed (#{MachineRole.cut(out.lines.last(3).join.strip, 200)}); building without it")
-          false
-        end
-
-        def build_plain(spec, tag)
-          out, ok = call("build", "--tag", tag, "--label", "#{LABEL}=#{@owner}", "-", input: spec.build_input, timeout: 3600)
-          raise Failed, @cache.scrub("docker could not build #{spec.path}: #{MachineRole.cut(out.lines.last(12).join.strip, 1200)}") unless ok
-        end
-
-        def push(spec, digest)
-          out, ok = call("push", digest, timeout: 1800)
-          return note("registry cache not written: could not push the image: #{MachineRole.cut(out.strip, 200)}") unless ok
-
-          @cache.prune(spec) { |text| note(text) }
-        end
-
-        def new_box(name, idle)
-          DropletBox.new(self, name, idle, @droplet, @digitalocean)
-        end
-      end
-
-      # A box that is a droplet: Docker's box, with what crosses the machine boundary done as tar over ssh.
-      class DropletBox < DockerBox
-        COPY_TIMEOUT = 1800
-
-        def initialize(provider, name, idle, droplet, digitalocean)
-          super(provider, name, idle)
-          @droplet = droplet
-          @digitalocean = digitalocean
-        end
-
-        # What the check's event names the box by: the droplet's id.
-        def id
-          @droplet.id.to_s
-        end
-
-        def put(local, name)
-          target = "#{@dir}/#{name}"
-          if File.directory?(local)
-            copy([ "tar", "-C", local, "-cf", "-", "." ], nil, "mkdir -p #{target.shellescape} && tar -xf - -C #{target.shellescape} --no-same-owner", name, "in")
-          else
-            copy(nil, local, "cat > #{target.shellescape}", name, "in")
+          def start_check(key, with:)
+            ask("start_check", { "key" => key, "with" => with.to_a })["dir"].to_s
           end
-          must("docker could not give #{name} to the box's user", "exec", "-u", "0", @name, "chown", "-R", @user, target)
-        end
 
-        def fetch(name, local)
-          argv = @provider.command([ "exec", @name, "tar", "-C", "#{@dir}/#{name}", "-cf", "-", "." ])
-          copy(argv, nil, nil, name, "out", into: local)
-        end
-
-        # The remote command is ended (the container is killed), then the ssh that carried it.
-        def interrupt
-          super
-          Process.kill("TERM", -@pid) if @pid
-        rescue SystemCallError
-          nil
-        end
-
-        def reusable?
-          super && !@digitalocean.past_age?(@droplet.born, @digitalocean.idle)
-        end
-
-        # The droplet is deleted, and with it everything in it.
-        def destroy
-          @dead = true
-          @digitalocean.destroy_droplet(@droplet.id)
-        end
-
-        private
-
-        # tar or a file in over ssh to `into_box`, or a tar out of the box into `into`.
-        def copy(producer, file, into_box, name, direction, into: nil)
-          log = Tempfile.new("gembani-copy")
-          reader, writer = IO.pipe
-          if direction == "in"
-            consumer = @provider.command([ "exec", "-i", "-u", "0", @name, "sh", "-c", into_box ])
-            first = producer ? Process.spawn(*producer, in: File::NULL, out: writer, err: log.fileno) : nil
-            second = Process.spawn(*consumer, in: first ? reader : file, out: log.fileno, err: log.fileno)
-          else
-            first = Process.spawn(*producer, in: File::NULL, out: writer, err: log.fileno)
-            second = Process.spawn("tar", "-xf", "-", "-C", into, "--no-same-owner", in: reader, out: log.fileno, err: log.fileno)
+          def put(local, name)
+            ask("put", { "local" => File.expand_path(local), "name" => name })
           end
-          reader.close
-          writer.close
-          waiting = [ first, second ].compact.map { |pid| Thread.new { Process.wait2(pid).last } }
-          unless waiting.all? { |thread| thread.join(COPY_TIMEOUT) }
-            [ first, second ].compact.each { |pid| Process.kill("KILL", pid) rescue nil }
-            raise Failed, "copying #{name} #{direction == 'in' ? 'into' : 'out of'} the box did not end in #{COPY_TIMEOUT} seconds"
-          end
-          return if waiting.all? { |thread| thread.value.success? }
 
-          log.rewind
-          raise Failed, "could not copy #{name} #{direction == 'in' ? 'into' : 'out of'} the box: #{MachineRole.cut(log.read.strip, 400)}"
-        ensure
-          [ reader, writer ].each { |io| io.close if io && !io.closed? }
-          log&.close!
-        end
-      end
-
-      # The third provider: a DigitalOcean MicroVM per box (a Firecracker VM that runs one OCI image, pauses when idle and
-      # starts from a checkpoint of another). There is no ssh and no address: everything goes through the API with the
-      # machine's token, which is in the Authorization header and nowhere else (never in an exec's argv, a file of the box,
-      # the box's environment or a log).
-      #
-      # The image is the environment's Dockerfile built on this machine (its Docker) for linux/amd64 and pushed to the
-      # owner's DigitalOcean Container Registry (GEMBANI_DIGITALOCEAN_REGISTRY, the same names and tags as the registry
-      # cache of the digitalocean provider), and a MicroVM is made from it by its digest: a MicroVM pulls an image of the
-      # team's own registry without a registry credential (DigitalOcean's docs), so the account's registry_credentials
-      # feature is not needed, and nothing is ever pushed anywhere else. An unchanged image is only looked up.
-      #
-      # A checkpoint is the provider's keep of a box's ready state: the box as it stands after it booted (and, later,
-      # after a prepare step: `prepare_key` and `prepare` are where one plugs in), keyed by the image's digest and the
-      # size. On a miss the MicroVM is made from the image, waited for, checkpointed (until DigitalOcean says the
-      # checkpoint is available) and used; on a hit it is made from the checkpoint. The newest `keep` checkpoints of
-      # each environment are kept, older ones deleted. A box ends by deleting its MicroVM, never the checkpoint.
-      #
-      # An exec is cut at 40 seconds, so a check's command is started detached (setsid nohup, its output, exit code and a
-      # done marker in files of the box) and polled with short execs, its new output appended to the check's log as it
-      # comes; interrupt kills its process group. An exec is activity, so the polling keeps a MicroVM from pausing
-      # under a running check; the idle timeout is the check's own limit and a little more, within the account's most.
-      class MicroVM < Provider
-        TAG = DigitalOcean::TAG
-        REGION = "mkc1"
-        # This account's max_total_count (GET /v2/microvms/options): the MicroVMs one account holds at once.
-        SHARDS_MOST = 20
-
-        def shards_most
-          SHARDS_MOST
-        end
-
-        # The account's running vCPUs (DigitalOcean says it only when a create is refused: "total running vCPU limit
-        # reached for this account (limit: 10)"; GEMBANI_MICROVM_VCPUS sets it): a check's shards run in waves that fit.
-        VCPUS = 10
-
-        def boxes_at_once(spec)
-          cpus = (size_for(spec) || {})["cpu"].to_i
-          cpus.positive? ? @vcpus / cpus : nil
-        rescue StandardError
-          nil
-        end
-
-        # Room for one more box of the spec among the account's running vCPUs, as this machine counts them (its own MicroVMs and
-        # those being made): true, and they are held for it, until the MicroVM it becomes is deleted or the make fails. Boxes
-        # asks it under its lock, so a box waits its turn instead of being refused.
-        def reserve(spec)
-          cpus = cpus_for(spec)
-          @lock.synchronize do
-            return false if @counted + cpus > @vcpus && @counted.positive?
-
-            @counted += cpus
-            true
-          end
-        end
-
-        # The vCPUs this machine counts as running or being made.
-        def counted
-          @lock.synchronize { @counted }
-        end
-        READY = 300
-        # How often a box's command is asked for new output while it prints (it prints all the time: a test suite's dots), in
-        # seconds. Every ask is a call to DigitalOcean's API, and an account has 5,000 an hour for all its MicroVMs: at this rate a
-        # box asks about 30 times a minute, so 10 boxes at once stay under it. With no new output it waits longer, up to poll_most.
-        OUTPUT_POLL = 2
-        CHECKPOINT_READY = 900
-        KEEP = 2
-        # One PUT of the files API is sent in at most this many bytes: DigitalOcean's gateway answers 503 (its maintenance page)
-        # to one that takes about a minute, which 64 MiB does at 1.2 MB/s.
-        FILE_BYTES = 8 * 1024 * 1024
-        CHUNK = 1024 * 1024
-        ROOT = "/factory"
-        NEEDED = %w[exec_pty file_transfer].freeze
-        GIB = 1024 * 1024 * 1024
-        TRANSIENT = [ 429, 500, 502, 503 ].freeze
-        PUT_TRANSIENT = [ 429, 500, 502, 503, 504 ].freeze
-
-        attr_reader :owner, :file_bytes, :root
-
-        def initialize(owner:, token:, state:, registry:, api: nil, region: REGION, keep: KEEP, registry_keep: RegistryCache::KEEP,
-                       check_timeout: nil, docker: "docker", clock: -> { Time.now }, check_every: 60, poll: 0.25, poll_most: 3,
-                       output_poll: OUTPUT_POLL, ready: READY, checkpoint_ready: CHECKPOINT_READY, file_bytes: FILE_BYTES, root: ROOT, vcpus: VCPUS, say: ->(_) {})
-          @owner = owner
-          @token = token.to_s
-          @state = state
-          @vcpus = vcpus
-          @registry = registry.to_s
-          @api = api || DigitalOceanAPI.new(token: @token, timeout: 120)
-          @cache = RegistryCache.new(registry: @registry, token: @token, api: @api, state: @state, keep: registry_keep, clock: clock, say: say)
-          @region = region
-          @keep = keep
-          @check_timeout = check_timeout
-          @docker = docker
-          @clock = clock
-          @check_every = check_every
-          @poll = poll
-          @poll_most = poll_most
-          @output_poll = output_poll
-          @ready = ready
-          @checkpoint_ready = checkpoint_ready
-          @file_bytes = file_bytes
-          @root = root
-          @say = say
-          @held = {}
-          @cpus_of = {}
-          @counted = 0
-          @images = {}
-          @lock = Mutex.new
-          @building = Mutex.new
-          @keys = Hash.new { |hash, key| hash[key] = Mutex.new }
-        end
-
-        def name
-          "microvm"
-        end
-
-        def owner_tag
-          "#{TAG}-owner-#{@owner}"
-        end
-
-        def unavailable
-          now = @clock.call
-          return @why if @checked && now - @checked < @check_every
-
-          @checked = now
-          @why = look
-        end
-
-        # `reserved`: Boxes held the vCPUs for it (reserve); else it waits for them here. `spill`: a refusal for the account's
-        # running vCPUs (another machine's boxes) raises Full at once, for the box to go elsewhere, instead of being asked again.
-        def make(spec, reserved: false, spill: false)
-          cpus = cpus_for(spec)
-          sleep @poll until reserve(spec) unless reserved
-          box = begin
-            why = unavailable
-            raise Refused, why if why
-
-            refuse_with(spec)
-            size = size_for(spec)
-            image = image_for(spec)
-            key = checkpoint_key(spec, image, size)
-            kept = known(key)
-            (kept && from_checkpoint(spec, kept, key, spill: spill)) ||
-              # One miss per key at a time: a second check of the same image waits, then starts from the first one's checkpoint.
-              @keys[key].synchronize do
-                kept = known(key)
-                (kept && from_checkpoint(spec, kept, key, spill: spill)) || from_image(spec, image, size, key, spill: spill)
+          # What the command prints comes as it prints, appended to the log; its exit code at the end.
+          def run(text, env:, chdir:, log:)
+            File.open(log, "ab") do |out|
+              answer = ask("run", { "text" => text, "env" => env.to_h.transform_keys(&:to_s), "chdir" => chdir }) do |data|
+                out.write(data)
+                out.flush
               end
-          rescue StandardError
-            @lock.synchronize { @counted -= cpus }
-            raise
-          end
-          @lock.synchronize { @cpus_of[box.id] = cpus }
-          box
-        end
-
-        def cpus_for(spec)
-          (size_for(spec) || {})["cpu"].to_i.then { |cpus| cpus.positive? ? cpus : (spec.cpus || 1) }
-        rescue StandardError
-          spec.cpus || 1
-        end
-
-        # What a prepare step adds to a checkpoint's key: nil while there is none. The one place it goes in.
-        def prepare_key(_spec)
-          nil
-        end
-
-        # What runs in a box made from the image, before its checkpoint is taken (a prepare step, through MicroVMBox#run,
-        # which is not cut at 40 seconds). Nothing yet.
-        def prepare(_box, _spec); end
-
-        # The key of a box's ready state: the image's digest, the size, and what a prepare step adds.
-        def checkpoint_key(spec, image, size)
-          Digest::SHA256.hexdigest(JSON.generate([ image, size, prepare_key(spec) ].compact))
-        end
-
-        # Deletes the MicroVMs tagged with this machine's owner that it does not hold; how many.
-        def sweep
-          @lock.synchronize do
-            found = 0
-            @api.all("/v2/microvms?tag_name=#{owner_tag}", "microvms").each do |each|
-              next unless Array(each["tags"]).include?(owner_tag)
-              next if @held.key?(each["id"])
-
-              status, body = @api.request(:delete, "/v2/microvms/#{each['id']}")
-              if [ 204, 404 ].include?(status)
-                found += 1
-              else
-                @say.call("microvm: could not delete MicroVM #{each['id']}: #{@api.said(status, body)}")
-              end
-            end
-            found
-          end
-        rescue Failed => error
-          @say.call("microvm: the sweep did not finish: #{error.message}")
-          0
-        end
-
-        # The MicroVM is deleted (tried a few times: DigitalOcean refuses while a checkpoint of it is being taken).
-        def destroy_vm(id)
-          5.times do |attempt|
-            status, = @api.request(:delete, "/v2/microvms/#{id}")
-            if [ 204, 404 ].include?(status)
-              @lock.synchronize do
-                @held.delete(id)
-                @counted -= @cpus_of.delete(id).to_i
-              end
-              return true
-            end
-            sleep @poll * (2**attempt) if attempt < 4
-          rescue Failed
-            sleep @poll * (2**attempt) if attempt < 4
-          end
-          # Not deleted: the sweep deletes it later. Its vCPUs are counted free all the same, so nothing waits on them for good
-          # (DigitalOcean refusing a create for room is asked again).
-          @lock.synchronize { @counted -= @cpus_of.delete(id).to_i }
-          false
-        end
-
-        # Runs argv in the MicroVM (no shell; at most 40 seconds): [ stdout, stderr, exit code ]. A busy or briefly failing
-        # API is asked again a few times.
-        def exec(id, argv, encoding: "utf-8")
-          body = { "argv" => argv, "output_encoding" => encoding }
-          4.times do |attempt|
-            status, answer = @api.request(:post, "/v2/microvms/#{id}/exec", body)
-            if status == 200
-              out, err = answer.values_at("stdout", "stderr").map(&:to_s)
-              out, err = [ out, err ].map { |text| text.unpack1("m") } if answer["output_encoding"].to_s == "base64" || encoding == "base64"
-              return [ out, err, answer["exit_code"].to_i ]
-            end
-            raise Failed, "a command in the MicroVM #{id} did not end within DigitalOcean's limit for one exec" if status == 504
-            raise Failed, "the MicroVM #{id} would not run a command: #{@api.said(status, answer)}" unless TRANSIENT.include?(status) && attempt < 3
-
-            sleep @poll * (2**attempt)
-          end
-        end
-
-        # A check's files are the commit's source, not its history (see Check#stage), and its log says how long each part took.
-        def shallow_source?
-          true
-        end
-
-        def timed?
-          true
-        end
-
-        # One piece of a file: a busy or briefly failing gateway (429, 500, 502, 503, 504) is asked again a few times, after a short wait.
-        def put_file(id, path, data, mode: "0644")
-          query = URI.encode_www_form(path: path, mode: mode, sha256: Digest::SHA256.hexdigest(data))
-          4.times do |attempt|
-            status, _, answer = @api.bytes(:put, "/v2/microvms/#{id}/files?#{query}", data)
-            return if [ 200, 201, 204 ].include?(status)
-            raise Failed, "could not send #{File.basename(path)} into the MicroVM: #{@api.said(status, answer)}" unless PUT_TRANSIENT.include?(status) && attempt < 3
-
-            sleep @poll * (2**attempt)
-          end
-        end
-
-        def get_file(id, path)
-          status, data, answer = @api.bytes(:get, "/v2/microvms/#{id}/files?#{URI.encode_www_form(path: path)}")
-          raise Failed, "could not bring #{File.basename(path)} out of the MicroVM: #{@api.said(status, answer)}" unless status == 200
-
-          data
-        end
-
-        # A kept box may have paused while it waited: it is resumed (resuming a running one does nothing).
-        def resume(id)
-          @api.request(:post, "/v2/microvms/#{id}/resume", {})
-        rescue Failed
-          nil
-        end
-
-        def poll
-          @poll
-        end
-
-        def output_poll
-          @output_poll
-        end
-
-        def poll_most
-          @poll_most
-        end
-
-        def say(text)
-          @say.call(text)
-        end
-
-        private
-
-        def look
-          return "no DigitalOcean token: set GEMBANI_DIGITALOCEAN_TOKEN in this machine's machine.env" if @token.empty?
-          if @registry.empty?
-            return "the microvm provider makes a MicroVM from an image in your DigitalOcean Container Registry: set GEMBANI_DIGITALOCEAN_REGISTRY " \
-                   "(its name) in this machine's machine.env"
-          end
-
-          status, body = @api.request(:get, "/v2/microvms/options")
-          return "DigitalOcean refused the token (HTTP #{status}): #{MachineRole.cut(body['message'].to_s, 120)}" if [ 401, 403 ].include?(status)
-          return "DigitalOcean has no MicroVMs for this account (GET /v2/microvms/options: #{@api.said(status, body)})" unless status == 200
-
-          @options = body
-          off = NEEDED.reject { |feature| feature?(feature) }
-          unless off.empty?
-            return "this DigitalOcean account has the MicroVM feature#{'s' if off.size > 1} #{off.join(' and ')} switched off (GET /v2/microvms/options): " \
-                   "the microvm provider needs #{off.size > 1 ? 'them' : 'it'}, and DigitalOcean switches it on when asked"
-          end
-          regions = Array(body["sizes"]).flat_map { |each| Array(each["regions"]) }.uniq
-          return "DigitalOcean makes no MicroVMs in #{@region} for this account (it does in #{regions.sort.join(', ')})" unless regions.empty? || regions.include?(@region)
-
-          nil
-        rescue Failed => error
-          error.message
-        end
-
-        def options
-          unavailable if @options.nil?
-          @options || {}
-        end
-
-        def feature?(name)
-          features = options["features"]
-          return features[name] == true || features.dig(name, "enabled") == true if features.is_a?(Hash)
-
-          Array(features).any? { |each| each.is_a?(Hash) && each["name"] == name && each["enabled"] == true }
-        end
-
-        def limit(name)
-          options.dig("account_limits", name) || options[name]
-        end
-
-        # A MicroVM runs one image with nothing beside it: an environment's `with` images are refused, unless the image
-        # says it runs them itself (LABEL io.gembani.with="postgres:16"; reached by name, as beside a docker box).
-        def refuse_with(spec)
-          missing = spec.with.to_a - Environments.runs_itself(spec.dockerfile)
-          return if missing.empty?
-
-          raise Refused, "the environment #{spec.name} has `with: [ #{spec.with.join(', ')} ]`, and a MicroVM runs one image with nothing beside it, so the microvm " \
-                         "provider cannot run #{missing.join(', ')} next to it. Put #{missing.size > 1 ? 'them' : 'it'} in the image and have the image start " \
-                         "#{missing.size > 1 ? 'them' : 'it'} itself, and say so in its Dockerfile (LABEL io.gembani.with=\"#{spec.with.join(' ')}\"), " \
-                         "or use the docker or digitalocean provider for it"
-        end
-
-        # The smallest size the account's options say is available with the environment's cpus and memory: { cpu, memory (MiB) }.
-        def size_for(spec)
-          cpus = spec.cpus || 1
-          mib = ((spec.memory || 0) * 1024).ceil
-          most = limit("max_memory_bytes")
-          sizes = Array(options["sizes"]).select { |each| each.is_a?(Hash) && each["cpu"] && each["memory"] }
-          offered = sizes.select do |each|
-            each["available"] != false && (Array(each["regions"]).empty? || Array(each["regions"]).include?(@region)) && (most.nil? || each["memory"].to_i * 1024 * 1024 <= most.to_i)
-          end
-          fit = offered.select { |each| each["cpu"].to_i >= cpus && each["memory"].to_i >= mib }
-          unless fit.empty?
-            found = fit.min_by { |each| [ each["cpu"].to_i, each["memory"].to_i ] }
-            return { "cpu" => found["cpu"].to_i, "memory" => found["memory"].to_i }
-          end
-
-          need = [ ("#{spec.cpus} vCPUs" if spec.cpus), ("#{gb(mib)} GB of memory" if spec.memory) ].compact.join(" and ")
-          has = offered.empty? ? "none" : offered.sort_by { |each| [ each["cpu"].to_i, each["memory"].to_i ] }.map { |each| "#{each['cpu']} vCPU/#{gb(each['memory'])} GB" }.join(", ")
-          listed = (sizes - offered).map { |each| "#{each['cpu']} vCPU/#{gb(each['memory'])} GB" }
-          raise Refused, "no MicroVM size this DigitalOcean account may make in #{@region} has #{need.empty? ? 'the smallest size asked for' : need}: it offers #{has}" \
-                         "#{" (its most memory for a MicroVM is #{gb(most.to_i / (1024 * 1024))} GB)" if most}" \
-                         "#{"; #{listed.join(', ')} #{listed.size > 1 ? 'are' : 'is'} listed but not available to it" unless listed.empty?}. " \
-                         "DigitalOcean raises an account's MicroVM limits when asked, or give the environment fewer cpus or less memory"
-        end
-
-        def gb(mib)
-          value = mib.to_f / 1024
-          value == value.round ? value.round.to_s : format("%.1f", value)
-        end
-
-        # The image's reference by digest: looked up in the registry, else built here and pushed.
-        def image_for(spec)
-          @building.synchronize do
-            return @images[spec.sha256] if @images[spec.sha256]
-
-            reference = @cache.reference(spec)
-            tag = @cache.tag(spec)
-            digest = registry_digest(spec, tag)
-            unless digest
-              digest = build_and_push(spec, "#{reference}:#{tag}") || registry_digest(spec, tag)
-              raise Failed, "the image of #{spec.name} was pushed, but the registry does not say its digest" unless digest
-
-              @cache.prune(spec) { |text| @say.call("microvm: #{text}") }
-            end
-            @images[spec.sha256] = "#{reference}@#{digest}"
-          end
-        end
-
-        def registry_digest(spec, tag)
-          status, body = @api.request(:get, "/v2/registry/#{@registry}/repositories/#{@cache.repository(spec)}/tags?per_page=200")
-          return nil if status == 404
-          raise Failed, "the registry #{@registry} could not be read: #{@api.said(status, body)}" unless status == 200
-
-          found = Array(body["tags"]).find { |each| each["tag"] == tag }
-          found && found["manifest_digest"].to_s.match?(/\Asha256:\h{64}\z/) ? found["manifest_digest"] : nil
-        end
-
-        # docker on this machine builds the image for linux/amd64 and pushes it. Its credential is in a docker config of
-        # its own (a directory only this user reads, removed after), never on an argument or in the user's own config.
-        def build_and_push(spec, target)
-          _, ok = Environments.capture([ @docker, "info", "--format", "{{.ServerVersion}}" ], timeout: 15)
-          unless ok
-            raise Refused, "the image of the environment #{spec.name} is not in the registry #{@registry} yet, and Docker does not answer on this machine to build it " \
-                           "(the microvm provider builds an image here, and pushes it to the registry)"
-          end
-
-          Dir.mktmpdir("gembani-docker") do |config|
-            File.chmod(0o700, config)
-            env = { "DOCKER_CONFIG" => config }
-            out, ok = Environments.capture([ @docker, "build", "--platform", "linux/amd64", "--tag", target, "--label", "#{Docker::LABEL}=#{@owner}", "-" ],
-                                           input: spec.build_input, timeout: 3600, env: env)
-            raise Failed, @cache.scrub("docker could not build #{spec.path}: #{MachineRole.cut(out.lines.last(12).join.strip, 1200)}") unless ok
-
-            File.open(File.join(config, "config.json"), File::WRONLY | File::CREAT | File::EXCL, 0o600) do |file|
-              file.write(JSON.generate("auths" => { RegistryCache::HOST => { "auth" => [ "#{@token}:#{@token}" ].pack("m0") } }))
-            end
-            out, ok = Environments.capture([ @docker, "push", target ], timeout: 1800, env: env)
-            raise Failed, @cache.scrub("docker could not push the image of #{spec.name} to the registry #{@registry}: #{MachineRole.cut(out.strip, 400)}") unless ok
-
-            out[/digest: (sha256:\h{64})/, 1]
-          end
-        end
-
-        def checkpoints_file
-          File.join(@state, "checkpoints.json")
-        end
-
-        def checkpoints
-          JSON.parse(File.read(checkpoints_file))
-        rescue SystemCallError, JSON::ParserError
-          {}
-        end
-
-        def known(key)
-          @lock.synchronize { checkpoints[key] }
-        end
-
-        def remember(key, entry)
-          @lock.synchronize { write_checkpoints(checkpoints.merge(key => entry)) }
-        end
-
-        def forget(key)
-          @lock.synchronize { write_checkpoints(checkpoints.reject { |each, _| each == key }) }
-        end
-
-        def write_checkpoints(all)
-          FileUtils.mkdir_p(@state, mode: 0o700)
-          Gembani.write_file(checkpoints_file, JSON.pretty_generate(all))
-        end
-
-        # The idle timeout of a MicroVM: above the check's own limit when the account allows it, else the account's most
-        # (the polling of a running check is activity, so it does not pause under one).
-        def idle_timeout
-          most = limit("max_idle_timeout_seconds")&.to_i || 3600
-          [ [ (@check_timeout || Checks::TIMEOUT) + 300, most ].min, 60 ].max
-        end
-
-        # The MicroVM is held from the moment it is asked for, under the lock the sweep takes.
-        def create(spec, source, size: nil, spill: false)
-          name = "gembani-#{@owner}-#{SecureRandom.hex(4)}".downcase.gsub(/[^a-z0-9-]/, "-")[0, 63]
-          body = { "name" => name, "source" => source, "tags" => [ TAG, owner_tag ], "auto_pause" => { "idle_timeout" => "#{idle_timeout}s" }, "ingress" => false }
-          if source.key?("oci_ref")
-            body.merge!("region" => @region, "size" => size)
-            body.merge!("entrypoint" => [ "tail" ], "command" => [ "-f", "/dev/null" ]) if spec.with.to_a.empty?
-          end
-          deadline = @clock.call + @ready
-          wait = @poll
-          loop do
-            status, answer = @lock.synchronize do
-              status, answer = @api.request(:post, "/v2/microvms", body)
-              @held[answer.dig("microvm", "id")] = @clock.call if [ 200, 201, 202 ].include?(status)
-              [ status, answer ]
-            end
-            return answer.dig("microvm", "id") if [ 200, 201, 202 ].include?(status)
-            # The account's running vCPUs are taken (by other checks, or another machine's): wait for one to end.
-            busy = status == 400 && answer["message"].to_s.match?(/running vCPU limit/i)
-            raise Full, "DigitalOcean has no room for another MicroVM (#{@api.said(status, answer)})" if busy && spill
-            raise Failed, "DigitalOcean would not make a MicroVM for #{spec.name}: #{@api.said(status, answer)}" unless busy && @clock.call < deadline
-
-            sleep wait
-            wait = [ wait * 2, 10 ].min
-          end
-        end
-
-        # Running, then answering an exec: a box.
-        def wait_box(id, spec)
-          deadline = @clock.call + @ready
-          wait = @poll
-          loop do
-            status, body = @api.request(:get, "/v2/microvms/#{id}")
-            raise Failed, "DigitalOcean could not say how MicroVM #{id} is: #{@api.said(status, body)}" unless status == 200
-
-            vm = body["microvm"] || {}
-            break if vm["state"] == "running"
-            raise Failed, "the MicroVM #{id} for #{spec.name} failed: #{MachineRole.cut(vm['failure_reason'].to_s, 300)}" if %w[failed terminated terminating].include?(vm["state"])
-            raise Failed, "the MicroVM #{id} was not running in #{@ready} seconds" if @clock.call > deadline
-
-            sleep wait
-            wait = [ wait * 2, @poll_most ].min
-          end
-          box = MicroVMBox.new(self, id)
-          box.signature = spec.signature
-          until box.answers?
-            raise Failed, "the MicroVM #{id} did not answer a command in #{@ready} seconds" if @clock.call > deadline
-
-            sleep @poll
-          end
-          box
-        end
-
-        def from_checkpoint(spec, kept, key, spill: false)
-          status, body = @api.request(:get, "/v2/microvms/checkpoints/#{kept['id']}")
-          raise Failed, "DigitalOcean could not say how checkpoint #{kept['id']} is: #{@api.said(status, body)}" unless [ 200, 404 ].include?(status)
-          unless status == 200 && body.dig("checkpoint", "status") == "CHECKPOINT_AVAILABLE"
-            forget(key)
-            return nil
-          end
-
-          began = @clock.call
-          id = create(spec, { "checkpoint_id" => kept["id"] }, spill: spill)
-          begin
-            box = wait_box(id, spec)
-          rescue StandardError
-            destroy_vm(id)
-            raise
-          end
-          line = "microvm: started from checkpoint #{kept['id']} (a hit) in #{(@clock.call - began).round(1)} s"
-          box.notes << line
-          @say.call("#{line}, MicroVM #{id}")
-          box
-        end
-
-        def from_image(spec, image, size, key, spill: false)
-          began = @clock.call
-          id = create(spec, { "oci_ref" => image }, size: size, spill: spill)
-          begin
-            box = wait_box(id, spec)
-            prepare(box, spec)
-            booted = @clock.call - began
-            taken = checkpoint(id, spec, key)
-            line = "microvm: no checkpoint of this image yet (a miss): made from #{image} in #{booted.round(1)} s" \
-                   "#{taken ? "; checkpoint #{taken} taken in #{(@clock.call - began - booted).round(1)} s, the next box starts from it" : ''}"
-            box.notes << line
-            @say.call("#{line}, MicroVM #{id}")
-            prune(spec)
-            box
-          rescue StandardError
-            destroy_vm(id)
-            raise
-          end
-        end
-
-        # The checkpoint's id once it is available, nil (said on the box's notes) when DigitalOcean could not take one:
-        # the box is used all the same.
-        def checkpoint(id, spec, key)
-          status, body = @api.request(:post, "/v2/microvms/#{id}/checkpoints", { "name" => "gembani-#{@owner}-#{key[0, 12]}".downcase.gsub(/[^a-z0-9-]/, "-") })
-          unless [ 200, 201, 202 ].include?(status)
-            @say.call("microvm: no checkpoint taken: #{@api.said(status, body)}")
-            return nil
-          end
-
-          checkpoint = body.dig("checkpoint", "id")
-          deadline = @clock.call + @checkpoint_ready
-          wait = @poll
-          loop do
-            status, body = @api.request(:get, "/v2/microvms/checkpoints/#{checkpoint}")
-            state = body.dig("checkpoint", "status") if status == 200
-            if state == "CHECKPOINT_AVAILABLE"
-              remember(key, { "id" => checkpoint, "environment" => @cache.repository(spec), "made" => @clock.call.to_f })
-              return checkpoint
-            end
-            if state == "CHECKPOINT_FAILED" || @clock.call > deadline
-              why = state == "CHECKPOINT_FAILED" ? MachineRole.cut(body.dig("checkpoint", "failure_reason").to_s, 200) : "not available in #{@checkpoint_ready} seconds"
-              @say.call("microvm: checkpoint #{checkpoint} of #{spec.name} not taken: #{why}")
-              @api.request(:delete, "/v2/microvms/checkpoints/#{checkpoint}") if state == "CHECKPOINT_FAILED"
-              return nil
-            end
-
-            sleep wait
-            wait = [ wait * 2, @poll_most ].min
-          end
-        end
-
-        # The newest `keep` checkpoints of the environment are kept; older ones are deleted.
-        def prune(spec)
-          environment = @cache.repository(spec)
-          mine = checkpoints.select { |_, entry| entry["environment"] == environment }
-          mine.sort_by { |_, entry| -entry["made"].to_f }.drop(@keep).each do |key, entry|
-            status, body = @api.request(:delete, "/v2/microvms/checkpoints/#{entry['id']}")
-            if [ 204, 404 ].include?(status)
-              forget(key)
-            else
-              @say.call("microvm: old checkpoint #{entry['id']} not deleted: #{@api.said(status, body)}")
+              Integer(answer["code"])
             end
           end
-        rescue Failed => error
-          @say.call("microvm: old checkpoints not pruned: #{error.message}")
-        end
-      end
 
-      # A box that is a MicroVM: every command an exec (sh -c, short), every file through the files API.
-      class MicroVMBox < Box
-        def initialize(provider, vm)
-          @provider = provider
-          @vm = vm
-          @dead = false
-          @interrupted = false
-        end
-
-        def id
-          @vm
-        end
-
-        def answers?
-          @provider.exec(@vm, [ "true" ]).last.zero?
-        rescue Failed
-          false
-        end
-
-        def start_check(key, with:)
-          @provider.resume(@vm)
-          @dir = "#{@provider.root}/#{key}"
-          @pgid = nil
-          sh!("could not make the check's directory in the MicroVM", 'mkdir -p "$1/.run" "$1/.put"', @dir)
-          # What the image runs itself is reached by the name it has beside a docker box (postgres:16 is postgres).
-          with.each do |image|
-            name = Environments.alias_of(image)
-            # Best-effort: a MicroVM mounts /etc/hosts read-only, so the name cannot always be given.
-            _, err, code = @provider.exec(@vm, [ "sh", "-c", 'grep -qs " $1$" /etc/hosts || echo "127.0.0.1 $1" >> /etc/hosts', "sh", name ])
-            next if code.zero?
-
-            @unnamed ||= []
-            next if @unnamed.include?(name)
-
-            @unnamed << name
-            notes << "microvm: the name #{name} could not be given in the MicroVM (its /etc/hosts is read-only: #{MachineRole.cut(err.to_s.strip, 200)}); " \
-                     "the project should reach what its image runs on 127.0.0.1 when the name does not resolve"
-          end
-          @dir
-        end
-
-        def put(local, name)
-          target = "#{@dir}/#{name}"
-          if File.directory?(local)
-            Tempfile.create("gembani-put") do |tar|
-              began = now
-              out, ok = Environments.capture([ "tar", "-C", local, "-cf", tar.path, "." ], timeout: 600)
-              raise Failed, "could not pack #{name}: #{MachineRole.cut(out.strip, 300)}" unless ok
-
-              size = File.size(tar.path)
-              timings << "timing: packing #{name}: #{size} bytes in #{seconds(began)}"
-              packed = "#{@dir}/.put/#{name.tr('/', '-')}.tar"
-              began = now
-              pieces = upload(tar.path, packed, "0600")
-              timings << "timing: upload #{name}: #{size} bytes in #{seconds(began)}, #{pieces} #{pieces == 1 ? 'piece' : 'pieces'}"
-              began = now
-              sh!("could not unpack #{name} in the MicroVM", 'mkdir -p "$2" && tar -xf "$1" -C "$2" --no-same-owner && rm -f "$1"', packed, target)
-              timings << "timing: unpack #{name}: #{seconds(began)}"
-            end
-          else
-            upload(local, target, File.executable?(local) ? "0755" : "0644")
-          end
-        end
-
-        # Started detached, then polled: an exec is cut at 40 seconds and a check is not. The environment goes in a file
-        # of the check's own directory (what the check's command is given, as on the machine; no credential).
-        def run(text, env:, chdir:, log:)
-          return 137 if @interrupted
-
-          dir = "#{@dir}/.run"
-          script = env.reject { |_, value| value.nil? }.map { |key, value| "export #{key}=#{value.to_s.shellescape}\n" }.join +
-                   "cd #{"#{@dir}/#{chdir}".shellescape} || exit 1\n#{text}\n"
-          @provider.put_file(@vm, "#{dir}/run.sh", script, mode: "0600")
-          inner = 'echo $$ > pid; sh ./run.sh > out 2>&1 < /dev/null; echo $? > exit.part; mv exit.part exit'
-          sh!("could not start the command in the MicroVM",
-              'cd "$1" || exit 1; for each in setsid nohup; do command -v $each > /dev/null || { echo "the image has no $each" >&2; exit 3; }; done; ' \
-              'rm -f out exit exit.part pid; : > out; setsid nohup sh -c "$2" > /dev/null 2>&1 < /dev/null &', dir, inner)
-          follow(dir, log)
-        end
-
-        def interrupt
-          @dead = true
-          @interrupted = true
-          return unless @dir
-
-          @provider.exec(@vm, [ "sh", "-c", 'p=$(cat "$1/.run/pid" 2>/dev/null) && kill -KILL "-$p"', "sh", @dir ])
-        rescue Failed
-          nil
-        end
-
-        def fetch(name, local)
-          packed = "#{@dir}/.fetch.tar"
-          size = sh!("could not pack #{name} in the MicroVM", 'tar -C "$1" -cf "$2" . && wc -c < "$2"', "#{@dir}/#{name}", packed).strip.to_i
-          parts = if size > @provider.file_bytes
-            sh!("could not split #{name} in the MicroVM", 'split -b "$2" -a 4 "$1" "$1.part." && ls "$1".part.*', packed, @provider.file_bytes.to_s).split.sort
-          else
-            [ packed ]
-          end
-          Tempfile.create("gembani-fetch") do |tar|
-            tar.binmode
-            parts.each { |part| tar.write(@provider.get_file(@vm, part)) }
-            tar.flush
-            out, ok = Environments.capture([ "tar", "-xf", tar.path, "-C", local, "--no-same-owner" ], timeout: 600)
-            raise Failed, "could not unpack #{name} from the MicroVM: #{MachineRole.cut(out.strip, 300)}" unless ok
-          end
-        end
-
-        # What the check left running is killed (and the box is then not reused), and its directory goes.
-        def end_check
-          return unless @dir
-
-          if @pgid
-            _, _, code = @provider.exec(@vm, [ "sh", "-c", 'kill -0 "-$1" 2>/dev/null || exit 0; kill -KILL "-$1"; exit 1', "sh", @pgid.to_s ])
-            @dead = true unless code.zero?
-          end
-          _, _, code = @provider.exec(@vm, [ "rm", "-rf", @dir ])
-          @dead = true unless code.zero?
-        rescue Failed
-          @dead = true
-          raise
-        end
-
-        def reusable?
-          !@dead
-        end
-
-        def destroy
-          @dead = true
-          @provider.destroy_vm(@vm)
-        end
-
-        private
-
-        # Polls the detached command: its new output is appended to the log as it comes; the exit code once the done marker
-        # is there and all of the output has been read.
-        def follow(dir, log)
-          offset = 0
-          wait = @provider.poll
-          failures = 0
-          File.open(log, "ab") do |out|
-            loop do
-              return 137 if @interrupted
-
-              begin
-                chunk, said, = @provider.exec(@vm, [ "sh", "-c", 'e=$(cat "$1/exit" 2>/dev/null); p=$(cat "$1/pid" 2>/dev/null); ' \
-                                                                 'tail -c +"$2" "$1/out" 2>/dev/null | head -c "$3"; printf "%s %s" "$p" "$e" >&2',
-                                                         "sh", dir, (offset + 1).to_s, MicroVM::CHUNK.to_s ], encoding: "base64")
-                failures = 0
-              rescue Failed
-                return 137 if @interrupted
-                raise if (failures += 1) > 5
-
-                sleep wait
-                next
-              end
-              pid, code = said.split
-              @pgid ||= pid.to_i if pid.to_s.match?(/\A\d+\z/)
-              out.write(chunk)
-              out.flush
-              offset += chunk.bytesize
-              next if chunk.bytesize >= MicroVM::CHUNK
-              return code.to_i if code.to_s.match?(/\A\d+\z/)
-
-              sleep wait
-              wait = chunk.empty? ? [ [ wait * 2, @provider.output_poll ].max, @provider.poll_most ].min : @provider.output_poll
-            end
-          end
-        end
-
-        # A file of this machine into the MicroVM, in parts when it is over what one upload takes.
-        def upload(local, path, mode)
-          size = File.size(local)
-          if size <= @provider.file_bytes
-            @provider.put_file(@vm, path, File.binread(local), mode: mode)
-            return 1
+          def interrupt
+            @dead = true
+            ask("interrupt", {}, timeout: QUICK)
+          rescue Error
+            nil
           end
 
-          File.open(local, "rb") do |file|
-            index = 0
-            while (data = file.read(@provider.file_bytes))
-              @provider.put_file(@vm, format("%s.part.%04d", path, index), data, mode: "0600")
-              index += 1
-            end
-            index
-          end.tap do
-            sh!("could not join #{File.basename(path)} in the MicroVM", 'cat "$1".part.* > "$1" && rm -f "$1".part.* && chmod "$2" "$1"', path, mode)
+          def fetch(name, local)
+            ask("fetch", { "name" => name, "local" => File.expand_path(local) })
           end
-        end
 
-        def now
-          Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        end
+          def end_check
+            ask("end_check")
+          end
 
-        def seconds(began)
-          "#{(now - began).round(1)} s"
-        end
+          def reusable?
+            !@dead && ask("reusable")["reusable"] == true
+          rescue Error
+            false
+          end
 
-        # A short shell line (its arguments as $1...): its stdout, or Failed with what it said.
-        def sh!(said, script, *arguments)
-          out, err, code = @provider.exec(@vm, [ "sh", "-c", script, "sh", *arguments ])
-          raise Failed, "#{said}: #{MachineRole.cut("#{err}#{out}".strip, 400)}" unless code.zero?
-
-          out
+          def destroy
+            @dead = true
+            ask("destroy")
+          rescue Error
+            nil
+          end
         end
       end
 
@@ -8175,7 +7128,7 @@ module Gembani
                                        "prepare failed: its exit status was #{code} (the output is above); the environment #{@spec.name} could not be made ready, the check's command was not run"
           end
           box.prepared = true
-          @service.provider.keep(@spec, box) if @service.provider.respond_to?(:keep)
+          @service.provider.keep(@spec, box) if @service.provider.keeps?
           File.open(log, "a") { |out| out.puts(box.notes.shift) until box.notes.empty? }
         end
 
@@ -8427,16 +7380,16 @@ module Gembani
           [ value, Process.clock_gettime(Process::CLOCK_MONOTONIC) - began ]
         end
 
-        # One line of the log for a part of the check, for a provider that says how long its parts take (microvm).
+        # One line of the log for a part of the check, for a provider that says how long its parts take (timed?).
         def report(part, took, log = file("log"))
-          return unless @service.provider.respond_to?(:timed?)
+          return unless @service.provider.timed?
 
           File.open(log, "a") { |out| out.puts("timing: #{part}: #{took.round(1)} s") }
         end
 
         # The lines a box wrote of what its puts took.
         def drain(box, log)
-          File.open(log, "a") { |out| out.puts(box.timings.shift) until box.timings.empty? } if @service.provider.respond_to?(:timed?)
+          File.open(log, "a") { |out| out.puts(box.timings.shift) until box.timings.empty? } if @service.provider.timed?
           box.timings.clear
         end
 
@@ -8460,7 +7413,7 @@ module Gembani
           _, ok = Environments.capture([ "git", "-C", where, "checkout", "--quiet", "--detach", at ]) if ok
           raise Failed, said unless ok
 
-          return shallow(where, at, said, from) if @service.provider.respond_to?(:shallow_source?)
+          return shallow(where, at, said, from) if @service.provider.shallow_source?
 
           Environments.capture([ "git", "-C", where, "fetch", "--quiet", "origin", "+refs/remotes/origin/*:refs/remotes/origin/*" ])
           Environments.capture([ "git", "-C", where, "update-ref", "-d", "refs/remotes/origin/HEAD" ])
@@ -8503,59 +7456,61 @@ module Gembani
         end
       end
 
-      # The provider the machine's settings name (GEMBANI_ENVIRONMENTS), as a Service; nil when none is switched on.
-      # `say` is told of a name this version has no provider for. `state` is the directory the agent keeps its own
-      # state in (the digitalocean provider keeps its ssh key there).
+      # The providers that were gembani's and are a program of their own now, gembani-cloud: a machine.env that still names
+      # one is told, in plain words, what to set instead. Nothing falls back to another provider.
+      MOVED = %w[digitalocean microvm].freeze
+      # Never given to a plug-in program: the machine's own credential for Factory.
+      WITHHELD = %w[GEMBANI_URL GEMBANI_TOKEN FACTORY_URL FACTORY_TOKEN].freeze
+
+      # The provider the machine's settings name (GEMBANI_ENVIRONMENTS: docker, or plugin with GEMBANI_ENVIRONMENTS_PLUGIN the
+      # path of its program), as a Service; nil when none is switched on. `say` is told of a name this version has no
+      # provider for. `state` is the directory the agent keeps its own state in (a plug-in program is told it).
       def self.from_settings(settings, owner:, say: ->(_) {}, state: File.join(Dir.tmpdir, "gembani-state"))
         wanted = settings.value("ENVIRONMENTS").to_s.strip.downcase
         return nil if wanted.empty? || %w[off none false no 0].include?(wanted)
-        unless %w[docker digitalocean microvm].include?(wanted)
-          say.call("GEMBANI_ENVIRONMENTS=#{wanted} names no provider this version has (docker, digitalocean and microvm are the ones): checks that name an environment are refused")
+        if MOVED.include?(wanted)
+          say.call(moved_words(wanted))
+          return nil
+        end
+        unless %w[docker plugin].include?(wanted)
+          say.call("GEMBANI_ENVIRONMENTS=#{wanted} names no provider this version has (docker and plugin are the ones): checks that name an environment are refused")
           return nil
         end
         whole = ->(name, default) { Integer(settings.value(name).to_s, exception: false) || default }
         idle = [ whole.call("ENVIRONMENTS_IDLE", 300), 0 ].max
-        registry = settings.value("DIGITALOCEAN_REGISTRY").to_s.strip
-        unless wanted == "docker" || registry.empty? || registry.match?(RegistryCache::NAME)
-          said = wanted == "microvm" ? "the microvm provider has no registry for its images" : "images are built on the box without a cache"
-          say.call("GEMBANI_DIGITALOCEAN_REGISTRY=#{registry} is not a registry name (lowercase letters, digits and dashes): #{said}")
-          registry = ""
+        most = [ whole.call("ENVIRONMENTS_MOST", 2), 1 ].max
+        return Service.new(Docker.new(owner: owner), idle: idle, most: most) if wanted == "docker"
+
+        path = settings.value("ENVIRONMENTS_PLUGIN").to_s.strip
+        if path.empty?
+          say.call("GEMBANI_ENVIRONMENTS=plugin names no program: set GEMBANI_ENVIRONMENTS_PLUGIN to the path of the provider's program " \
+                   "(gembani-cloud's bin/gembani-cloud, say): checks that name an environment are refused")
+          return nil
         end
-        provider = if wanted == "docker"
-          Docker.new(owner: owner)
-        elsif wanted == "microvm"
-          # The same token as the digitalocean provider's, read from machine.env only.
-          MicroVM.new(owner: owner, token: settings.read["GEMBANI_DIGITALOCEAN_TOKEN"], state: File.join(state, "microvm"), registry: registry,
-                      registry_keep: [ whole.call("DIGITALOCEAN_REGISTRY_KEEP", RegistryCache::KEEP), 1 ].max,
-                      region: settings.value("MICROVM_REGION") || MicroVM::REGION, keep: [ whole.call("MICROVM_CHECKPOINTS_KEEP", MicroVM::KEEP), 1 ].max,
-                      vcpus: [ whole.call("MICROVM_VCPUS", MicroVM::VCPUS), 1 ].max, say: say)
-        else
-          droplets(settings, owner, state, registry, idle, say, whole)
-        end
-        # Droplets beside MicroVMs (GEMBANI_MICROVM_OVERFLOW=digitalocean): a box that finds the queue for the account's vCPUs full
-        # (GEMBANI_MICROVM_QUEUE boxes waiting, one wave by default) is a droplet instead.
-        overflow = nil
-        queue = nil
-        if wanted == "microvm"
-          spill = settings.value("MICROVM_OVERFLOW").to_s.strip.downcase
-          if spill == "digitalocean"
-            overflow = droplets(settings, owner, state, registry, idle, say, whole)
-            queue = Integer(settings.value("MICROVM_QUEUE").to_s, exception: false)&.then { |count| [ count, 0 ].max }
-          elsif !spill.empty? && !%w[off none false no 0].include?(spill)
-            say.call("GEMBANI_MICROVM_OVERFLOW=#{spill} names no provider boxes may go to (digitalocean is the one): boxes wait for the account's vCPUs")
-          end
-        end
-        Service.new(provider, idle: idle, most: [ whole.call("ENVIRONMENTS_MOST", 2), 1 ].max, overflow: overflow, queue: queue)
+        program = Plugin::Program.new(File.expand_path(path), owner: owner, state: state, environment: plugin_environment(settings), say: say,
+                                      check_timeout: Checks::TIMEOUT)
+        Service.new(Plugin.new(program), idle: idle, most: most, overflow: Plugin.new(program, :overflow))
       end
 
-      # The digitalocean provider (droplets) as the machine's settings say it.
-      def self.droplets(settings, owner, state, registry, idle, say, whole)
-        # The token is the machine's own credential: read from machine.env only, never from the environment of a process.
-        DigitalOcean.new(owner: owner, token: settings.read["GEMBANI_DIGITALOCEAN_TOKEN"], state: File.join(state, "digitalocean"),
-                         registry: registry, registry_keep: [ whole.call("DIGITALOCEAN_REGISTRY_KEEP", RegistryCache::KEEP), 1 ].max,
-                         region: settings.value("DIGITALOCEAN_REGION") || "fra1", size: settings.value("DIGITALOCEAN_SIZE"),
-                         image: settings.value("DIGITALOCEAN_IMAGE"), max_age: [ whole.call("DIGITALOCEAN_MAX_AGE", 7200), 60 ].max,
-                         idle: idle, say: say)
+      def self.moved_words(name)
+        "GEMBANI_ENVIRONMENTS=#{name}: the #{name} provider is no longer part of gembani; it moved to gembani-cloud, a program of its own that gembani runs. " \
+          "Install it, set GEMBANI_ENVIRONMENTS=plugin, GEMBANI_ENVIRONMENTS_PLUGIN=<the path of gembani-cloud's bin/gembani-cloud> and GEMBANI_CLOUD_PROVIDER=#{name} " \
+          "in machine.env (the GEMBANI_DIGITALOCEAN_* and GEMBANI_MICROVM_* settings stay as they are) and restart `gembani work`; until then checks that name an environment are refused"
+      end
+
+      # What a plug-in program's environment changes from the agent's: every GEMBANI_ setting of machine.env (the provider's
+      # own settings are there), where the agent's environment does not set it already, as for any setting; a secret (a name
+      # ending in TOKEN) only from machine.env, never one the agent inherited; and never the machine's own URL and token.
+      def self.plugin_environment(settings)
+        saved = settings.respond_to?(:read) ? settings.read : {}
+        given = {}
+        ENV.each_key { |name| given[name] = nil if WITHHELD.include?(name) || name.match?(/\A(GEMBANI|FACTORY)_\w*TOKEN\z/) }
+        saved.each do |name, value|
+          next unless name.start_with?("GEMBANI_") && !WITHHELD.include?(name)
+
+          given[name] = value if name.end_with?("TOKEN") || ENV[name].to_s.empty?
+        end
+        given
       end
     end
 
@@ -8633,7 +7588,7 @@ module Gembani
       end
 
       # Lets go of boxes kept idle too long, and has the providers sweep what they left: in a thread of its own, one at a
-      # time, since a provider's calls may wait (DigitalOcean answering 429 is waited out for minutes) and the turn that asks
+      # time, since a provider's calls may wait (a cloud API answering 429 may be waited out for minutes) and the turn that asks
       # must go on calling the server meanwhile.
       def tidy
         return unless @environments
@@ -9733,7 +8688,13 @@ module Gembani
       # also where the one before it has it. A workspace of several repositories that has none by that name refuses.
       # `only`: just a member by that name (a repository beside a check need not be one of the workspace's).
       def workspace_path(workspace, repository = nil, only: false)
-        found = [ @paneyard, (@before if bundled?) ].compact.map { |paneyard| repository_path(paneyard, workspace, repository, only) }.compact.uniq
+        found = [ @paneyard, (@before if bundled?) ].compact.map do |paneyard|
+          repository_path(paneyard, workspace, repository, only)
+        rescue Refused
+          # The Paneyard used before is only looked in for runs queued there: one of its workspaces that lacks the
+          # repository (the server's own, which may hold other repositories) is not where it is, never a refusal.
+          raise unless paneyard.equal?(@before)
+        end.compact.uniq
         found.size > 1 ? found : found.first
       end
 

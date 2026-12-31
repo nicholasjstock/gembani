@@ -196,6 +196,19 @@ class MachineClonesTest < ClientTest
     before&.stop
   end
 
+  test "a workspace of the Paneyard used before that holds other repositories is not where a repository is, and refuses nothing" do
+    before = FakeMachinePaneyard.new(File.join(@sandbox, "before"))
+    before.workspaces.replace([ { "name" => "proj", "repositoryPath" => "/elsewhere/sim",
+                                  "repositories" => [ { "name" => "sim", "repositoryPath" => "/elsewhere/sim" }, { "name" => "cloud", "repositoryPath" => "/elsewhere/cloud" } ] } ])
+    @paneyard.workspaces.replace([ { "name" => "proj", "repositoryPath" => "/own/sim",
+                                     "repositories" => [ { "name" => "sim", "repositoryPath" => "/own/sim" }, { "name" => "lib", "repositoryPath" => "/own/lib" } ] } ])
+    machine = bundled_worker(before: Role::Paneyard.new(url: before.url, timeout: 5))
+    assert_equal "/own/lib", machine.send(:workspace_path, "proj", "lib"), "the server's Paneyard gained a repository: the machine's own still answers"
+    assert_raises(Role::Worker::Refused) { machine.send(:workspace_path, "proj", "nope") }
+  ensure
+    before&.stop
+  end
+
   test "a job of several repositories gets a checkout of each, every base branch at its base commit and moved forward only, and the workspace registered with all of them (the wire is wire/cases/queue_job/repositories_prepared.yml)" do
     lib = second_repository
     first = lib[:start]
