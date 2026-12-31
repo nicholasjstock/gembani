@@ -737,6 +737,7 @@ class FactoryNowTest < ClientTest
     assert_equal "200", ask("/log?run=#{RUN}&from=0").code
     @paneyard.idle = true
     wait_until("the dashboard to re-read Paneyard (it does after 2 seconds)") { data["running"].empty? }
+    assert_empty data["running"]
     assert_equal "422", ask("/log?run=#{RUN}&from=0").code
   end
 end
