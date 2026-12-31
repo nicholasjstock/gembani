@@ -1,4 +1,4 @@
-#!/usr/bin/env ruby
+#!/usr/bin/env -S ruby --disable-gems
 # A stand-in for ssh in tests: `fake_ssh <options> root@host <remote command>`. The "host" is a directory under
 # $FAKE_SSH_ROOT, and `docker` there is a few lines of pretend: a container is a directory, `exec` runs the command on
 # this machine with "/factory" mapped into that directory. It reaches no network and no real docker. Every call is

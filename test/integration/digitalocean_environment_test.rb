@@ -1,16 +1,11 @@
-require_relative "machine_environments_test"
+require_relative "../support/environments_test_case"
 require_relative "../support/fake_digitalocean"
 
 # The digitalocean provider (Gembani::MachineRole::Environments::DigitalOcean), without a real droplet or a real API
 # call, which would spend money: DigitalOcean is an in-process HTTP stub (FakeDigitalOcean) and ssh is a script
 # (support/fake_ssh) that pretends to be a droplet running docker. Everything above the provider is the same as for every
 # provider, so this test also runs real checks through it, as machine_environments_test.rb does with a directory.
-class DigitalOceanEnvironmentTest < MachineEnvironmentsTest
-  # Only this class's own tests, not the ones it inherits its helpers from.
-  def self.runnable_methods
-    methods_matching(/\Atest_/) & instance_methods(false).map(&:to_s)
-  end
-
+class DigitalOceanEnvironmentTest < EnvironmentsTestCase
   Droplet = Env::DigitalOcean
   SPEC = Env::Spec.new(name: "rails", dockerfile: "FROM ruby:3\n", path: "x.Dockerfile", with: [ "postgres:16" ], cpus: 8, memory: 16)
 
@@ -188,7 +183,7 @@ class DigitalOceanEnvironmentTest < MachineEnvironmentsTest
     log = File.join(@sandbox, "log")
     began = Time.now
     runner = Thread.new { box.run("sleep 30", env: {}, chdir: ".", log: log) }
-    sleep 1
+    wait_until("the command to be running on the droplet") { Dir[File.join(@ssh_root, "*", "containers", "*", "pids", "*")].any? }
     box.interrupt
     code = runner.value
     assert_operator Time.now - began, :<, 15

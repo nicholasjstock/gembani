@@ -1,15 +1,11 @@
-require_relative "machine_environments_test"
+require_relative "../support/environments_test_case"
 require_relative "../support/fake_microvms"
 
 # The microvm provider (Gembani::MachineRole::Environments::MicroVM), without a real MicroVM or a real API call, which
 # would spend money: DigitalOcean's MicroVMs API is an in-process HTTP stub (FakeMicroVMs: a directory per MicroVM, an
 # exec a subprocess cut as DigitalOcean cuts one) and docker is a script (support/fake_docker). Everything above the
 # provider is the same as for every provider, so this test also runs real checks through it.
-class MicroVMEnvironmentTest < MachineEnvironmentsTest
-  def self.runnable_methods
-    methods_matching(/\Atest_/) & instance_methods(false).map(&:to_s)
-  end
-
+class MicroVMEnvironmentTest < EnvironmentsTestCase
   TOKEN = FakeMicroVMs::TOKEN
   FAKE_DOCKER = File.expand_path("../support/fake_docker", __dir__)
   SPEC = Env::Spec.new(name: "probe", repository: "acme/lab", dockerfile: "FROM debian:12-slim\n", path: "x.Dockerfile", with: [], cpus: 1, memory: 2)
@@ -176,13 +172,13 @@ class MicroVMEnvironmentTest < MachineEnvironmentsTest
   end
 
   test "exec is cut at the limit; a check's command is started detached and polled to its end, its output streamed to the log as it comes" do
-    @api.cut = 1
+    @api.cut = 0.3
     box = @provider.make(SPEC)
     box.start_check("k1", with: [])
-    assert_raises(Env::Failed) { @provider.exec(box.id, [ "sleep", "3" ]) }
+    assert_raises(Env::Failed) { @provider.exec(box.id, [ "sleep", "1" ]) }
     assert_equal 1, @api.cuts
     log = File.join(@sandbox, "log")
-    runner = Thread.new { box.run("echo first; sleep 2.5; printf 'last\\n'; echo err >&2; exit 4", env: { "X" => "1; echo no" }, chdir: ".", log: log) }
+    runner = Thread.new { box.run("echo first; sleep 0.9; printf 'last\\n'; echo err >&2; exit 4", env: { "X" => "1; echo no" }, chdir: ".", log: log) }
     assert wait_for(5) { File.exist?(log) && File.read(log).include?("first") }
     assert runner.alive?, "the first line is in the log before the command ends"
     assert_equal 4, runner.value
@@ -198,16 +194,16 @@ class MicroVMEnvironmentTest < MachineEnvironmentsTest
   end
 
   test "a command that prints all the time is asked for its output every output_poll seconds, not as fast as it prints: each ask is an API call of the account's hour" do
-    provider = build(output_poll: 0.4)
+    provider = build(output_poll: 0.1)
     box = provider.make(SPEC)
     box.start_check("k1", with: [])
     log = File.join(@sandbox, "log")
     began = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-    assert_equal 0, box.run("i=0; while [ $i -lt 40 ]; do echo .; sleep 0.05; i=$((i+1)); done", env: {}, chdir: ".", log: log)
+    assert_equal 0, box.run("i=0; while [ $i -lt 20 ]; do echo .; sleep 0.02; i=$((i+1)); done", env: {}, chdir: ".", log: log)
     took = Process.clock_gettime(Process::CLOCK_MONOTONIC) - began
-    assert_equal 40, File.read(log).count(".")
+    assert_equal 20, File.read(log).count(".")
     polls = @api.calls("POST", %r{/exec\z}).count { |call| call[:body].include?("tail -c") }
-    assert_operator polls, :<=, (took / 0.4).ceil + 2, "about one ask per output_poll while it prints (#{polls} in #{took.round(1)} s)"
+    assert_operator polls, :<=, (took / 0.1).ceil + 2, "about one ask per output_poll while it prints (#{polls} in #{took.round(1)} s)"
     box.end_check
     box.destroy
   end
