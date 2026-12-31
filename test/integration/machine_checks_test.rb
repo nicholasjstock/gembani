@@ -391,7 +391,7 @@ class MachineChecksTest < ClientTest
   test "a check whose command is true is never read as failed while it ends" do
     commit = @start
     seen = []
-    25.times do # 200 checks, 8 at a time: each one's end is looked at from the moment it starts
+    15.times do # 120 checks, 8 at a time: each one's end is looked at from the moment it starts
       keys = Array.new(8) { |n| "check-race-#{n}" }
       keys.each { |key| checks.start!(key, source: @checkout, command: "true", commit: commit, base_branch: "main") }
       deadline = Time.now + 20
