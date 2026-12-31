@@ -1,10 +1,10 @@
 require_relative "../test_helper"
-require_relative "../support/fake_microvms"
 
-# The queue for an account's room (Environments::Boxes with a provider that keeps count, the microvm provider's running vCPUs) and
-# the overflow beside it (GEMBANI_MICROVM_OVERFLOW=digitalocean): a box waits its turn with no deadline while the account is full,
-# a kept box of another environment is let go to make room, and once the queue is full, or the account itself refuses for room,
-# the box is the overflow provider's. Providers of the test's own, and the microvm provider against FakeMicroVMs: nothing is spent.
+# The queue for an account's room (Environments::Boxes with a provider that keeps count, as gembani-cloud's microvm provider counts
+# its account's running vCPUs) and the overflow beside it (a plug-in's second provider): a box waits its turn with no deadline while
+# the account is full, a kept box of another environment is let go to make room, and once the queue is full, or the account itself
+# refuses for room, the box is the overflow provider's. Providers of the test's own: nothing is spent. The microvm provider's own
+# counting is gembani-cloud's test.
 class EnvironmentQueueTest < ClientTest
   Env = Gembani::MachineRole::Environments
 
@@ -148,12 +148,12 @@ class EnvironmentQueueTest < ClientTest
     sleep 0.3 until boxes.waiting == 2
     spilled, = boxes.acquire(spec)
     assert_equal "d1", spilled.id, "two wait already: one wave of two is the queue"
-    assert_match(/2 boxes already wait for the counting provider's room; this box is a droplets one instead \(GEMBANI_MICROVM_OVERFLOW\)/, spilled.notes.join)
+    assert_match(/2 boxes already wait for the counting provider's room; this box is a droplets one instead \(the counting provider's overflow\)/, spilled.notes.join)
     held.each { |box| boxes.release(box, keep: false) }
     assert_equal %w[c3 c4], queued.map(&:value).map(&:id).sort, "the queue was made where it waited"
     none = Env::Boxes.new(Counting.new(room: 1), idle: 0, most: 20, overflow: Overflow.new, queue: 0)
     none.acquire(spec)
-    assert_equal "d1", none.acquire(spec).first.id, "GEMBANI_MICROVM_QUEUE=0: straight to the overflow"
+    assert_equal "d1", none.acquire(spec).first.id, "a queue of 0: straight to the overflow"
   end
 
   test "an overflow provider that cannot make a box now takes none: the box waits for room" do
@@ -178,31 +178,6 @@ class EnvironmentQueueTest < ClientTest
     assert_raises(Env::Failed) { Env::Boxes.new(Counting.new(room: 5, refuse: true), idle: 0, most: 20).acquire(spec) }
   end
 
-  test "the microvm provider counts its own vCPUs: room is held from reserve until the MicroVM is deleted, or the make fails" do
-    api = FakeMicroVMs.new(root: File.join(@sandbox, "vms"))
-    root = File.join(@sandbox, "docker")
-    ENV["FAKE_DOCKER_ROOT"] = root
-    api.pushed_file = File.join(root, "pushed")
-    provider = Env::MicroVM.new(owner: "o1", token: FakeMicroVMs::TOKEN, state: File.join(@sandbox, "state"), registry: "acme",
-                                api: Env::DigitalOceanAPI.new(token: FakeMicroVMs::TOKEN, base: api.url, timeout: 30),
-                                docker: File.expand_path("../support/fake_docker", __dir__), poll: 0.02, poll_most: 0.1, output_poll: 0.05,
-                                root: File.join(@sandbox, "vms", "root"), vcpus: 4)
-    two = spec.tap { |each| each.dockerfile = "FROM debian:12-slim\n" }
-    assert provider.reserve(two)
-    assert provider.reserve(two)
-    assert_not provider.reserve(two), "4 vCPUs hold two boxes of 2"
-    box = provider.make(two, reserved: true)
-    assert_equal 4, provider.counted
-    box.destroy
-    assert_equal 2, provider.counted, "deleting it frees its vCPUs"
-    api.vcpus = 0
-    assert_raises(Env::Full) { provider.make(two, reserved: true, spill: true) }
-    assert_equal 0, provider.counted, "a make that failed frees what it held"
-  ensure
-    api&.stop
-    ENV.delete("FAKE_DOCKER_ROOT")
-  end
-
   test "tidying (the sweep of what a provider left) runs beside the turn: a provider that waits does not hold the machine from calling the server" do
     slow = Class.new do
       attr_reader :tidied
@@ -222,23 +197,17 @@ class EnvironmentQueueTest < ClientTest
     assert slow.tidied
   end
 
-  test "the settings: GEMBANI_MICROVM_OVERFLOW=digitalocean puts droplets beside MicroVMs, GEMBANI_MICROVM_QUEUE says the queue; anything else is said" do
-    file = File.join(@sandbox, "machine.env")
-    File.write(file, "GEMBANI_ENVIRONMENTS=microvm\nGEMBANI_DIGITALOCEAN_TOKEN=t\nGEMBANI_DIGITALOCEAN_REGISTRY=acme\nGEMBANI_MICROVM_OVERFLOW=digitalocean\nGEMBANI_MICROVM_QUEUE=3\nGEMBANI_DIGITALOCEAN_REGION=nyc3\n")
-    ENV["GEMBANI_ENV"] = file
-    service = Env.from_settings(Gembani::Settings.new, owner: "o9", state: File.join(@sandbox, "state"))
-    assert_equal "microvm", service.name
-    assert_kind_of Env::DigitalOcean, service.boxes.overflow
-    assert_equal "nyc3", service.boxes.overflow.instance_variable_get(:@region)
-    assert_equal 3, service.boxes.instance_variable_get(:@queue)
-    File.write(file, "GEMBANI_ENVIRONMENTS=microvm\nGEMBANI_DIGITALOCEAN_TOKEN=t\nGEMBANI_DIGITALOCEAN_REGISTRY=acme\nGEMBANI_MICROVM_OVERFLOW=lambda\n")
-    said = []
-    service = Env.from_settings(Gembani::Settings.new, owner: "o9", state: File.join(@sandbox, "state"), say: ->(line) { said << line })
-    assert_nil service.boxes.overflow
-    assert_match(/GEMBANI_MICROVM_OVERFLOW=lambda names no provider/, said.join)
-    File.write(file, "GEMBANI_ENVIRONMENTS=microvm\nGEMBANI_DIGITALOCEAN_TOKEN=t\nGEMBANI_DIGITALOCEAN_REGISTRY=acme\n")
-    assert_nil Env.from_settings(Gembani::Settings.new, owner: "o9", state: File.join(@sandbox, "state")).boxes.overflow
-  ensure
-    ENV.delete("GEMBANI_ENV")
+  test "a provider may say the queue before its overflow (overflow_queue); what the Service is given comes first" do
+    provider = Counting.new(room: 1)
+    provider.define_singleton_method(:overflow_queue) { 0 }
+    boxes = Env::Boxes.new(provider, idle: 0, most: 20, overflow: Overflow.new)
+    boxes.acquire(spec)
+    assert_equal "d1", boxes.acquire(spec).first.id, "the provider's queue of 0: straight to the overflow"
+    given = Env::Boxes.new(Counting.new(room: 1).tap { |each| each.define_singleton_method(:overflow_queue) { 0 } }, idle: 0, most: 20, overflow: Overflow.new, queue: 1)
+    given.acquire(spec)
+    waiting = Thread.new { given.acquire(spec).first }
+    sleep 0.3 until given.waiting == 1
+    assert_equal "d1", given.acquire(spec).first.id, "one waits already: the queue of 1 the Service was given is full"
+    waiting.kill
   end
 end
