@@ -136,6 +136,19 @@ class PluginEnvironmentTest < MachineEnvironmentsTest
     assert_match(/gembani is stopping/, @provider.unavailable)
   end
 
+  test "a program asked to stop is written nothing more, even before its reader has seen it end" do
+    @provider.make(SPEC)
+    program = @provider.program
+    held = %i[@stdin @hello].to_h { |name| [ name, program.instance_variable_get(name) ] }
+    program.stop
+    # The moment the race left open: the pipe is closed, but the thread that sees the program end has not yet let go of it.
+    held.each { |name, value| program.instance_variable_set(name, value) }
+    assert_match(/gembani is stopping/, @provider.unavailable)
+    assert_raises(Env::Failed) { @provider.make(SPEC) }
+  ensure
+    %i[@stdin @hello].each { |name| program&.instance_variable_set(name, nil) }
+  end
+
   test "a program that keeps count is the queue's: reserve, and an overflow it offers takes a box once the queue is full" do
     assert_match(/offers no overflow provider/, Env::Plugin.new(@program, :overflow).unavailable)
     ENV["FAKE_PROVIDER_ROOM"] = "1"
