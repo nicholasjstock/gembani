@@ -824,7 +824,7 @@ bin/test --write-times shard1/test-report.json shard2/test-report.json ...   # r
 Workers default to the box's cpus (the cgroup's `cpu.max` quota where there is one, else the processors). With
 `FACTORY_SHARD` and `FACTORY_SHARDS` and no file named, a shard holds each file once: longest first, each to the shard with
 the fewest seconds so far, by the seconds in `test/shard-times.json` (a file it lacks counts as the median); a test file that
-loads another (`require_relative "machine_environments_test"`) goes in the same shard as it. A shard given no file reports
+loads another (`require_relative "some_other_test"`) goes in the same shard as it. A shard given no file reports
 no tests and exits 0.
 
 Every run writes `test-report.json` and `test-report.md` into `$FACTORY_OUT/test-report/` when `FACTORY_OUT` is set, else

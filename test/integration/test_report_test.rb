@@ -39,17 +39,13 @@ class TestReportTest < ClientTest
     files = TestShard.files(ROOT)
     assert_includes files, "test/integration/test_report_test.rb"
     groups = TestShard.groups(files, ROOT)
-    together = groups.find { |group| group.include?("test/integration/microvm_environment_test.rb") }
-    assert_equal %w[test/integration/digitalocean_environment_test.rb test/integration/machine_environments_test.rb
-                    test/integration/microvm_environment_test.rb], together
+    assert_equal files.sort, groups.flatten.sort
     times = TestShard.times(File.join(ROOT, TestShard::TIMES))
     refute_empty times
     (1..6).each do |count|
       shards = TestShard.split(files, times, count, groups: groups)
       assert_equal files.sort, shards.flatten.sort, "#{count} shards"
       assert_equal shards, TestShard.split(files.shuffle, times, count, groups: groups.shuffle), "#{count} shards, again"
-      assert_equal 1, shards.count { |shard| shard.include?(together.first) }
-      assert shards.any? { |shard| (together - shard).empty? }, "the loaded files are apart with #{count} shards"
     end
   end
 

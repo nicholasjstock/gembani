@@ -7,7 +7,7 @@ require "pathname"
 #
 # Deterministic: the same files and times give the same split. Longest first, each to the shard with the least seconds so far (the lowest
 # number on a tie), so every file is in exactly one shard. A file with no time counts as the median of the others (1 s when none has one).
-# A test file that loads another (`require_relative "machine_environments_test"`) goes with it, in one group: Minitest runs every class
+# A test file that loads another (`require_relative "some_other_test"`) goes with it, in one group: Minitest runs every class
 # that is loaded, so the loaded file's tests would run twice if it were in another shard.
 module TestShard
   TIMES = "test/shard-times.json".freeze

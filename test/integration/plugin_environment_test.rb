@@ -1,11 +1,11 @@
-require_relative "machine_environments_test"
+require_relative "../support/environments_test_case"
 
 # The plug-in provider (Gembani::MachineRole::Environments::Plugin): a provider that is a program of its own, spoken to in
 # JSON lines (docs/environment-plugins.md). Against a fake program of the tests' own (support/fake_provider: a box is a
 # directory, a command a subprocess): starting it and its hello, make, a run whose output comes as it prints, files in and
 # out, a make that fails, the program dying and being started again, the sweep, shutdown, the queue and its overflow, what
 # the program is given of machine.env, and a check through everything above the provider.
-class PluginEnvironmentTest < MachineEnvironmentsTest
+class PluginEnvironmentTest < EnvironmentsTestCase
   def self.runnable_methods
     methods_matching(/\Atest_/) & instance_methods(false).map(&:to_s)
   end
