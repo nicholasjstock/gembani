@@ -50,6 +50,22 @@ With gembani's own Paneyard (`bundled`) the agent adds `sessionTools: report` an
 whatever `queue_arguments` said of either: the job's session has only `report_idle`, `job_finished` and the permission prompt, and `request_operator` as its only extra MCP
 server. A machine on another Paneyard (not `bundled`) queues exactly the arguments it was sent. No capability: `needs: [paneyard.bundled]` says which.
 
+### A job that holds Lab's tools (2.32, capability `lab_tools`)
+
+`queue_job` may carry `lab_tools: true` (top level, beside `launch`; not inside `queue_arguments`). With gembani's own Paneyard the agent then queues the job with
+`extraMcpServers: [request_operator, lab_tools]` (`sessionTools: report` as ever): `lab_tools` is this machine's own `gembani mcp --job`, started by Paneyard for the job's
+session, with the machine's own settings file (the same server and token a person's session uses; nothing is copied or minted) and the job's key (`launch`, queue_run's
+`clientKey`) in `PANEYARD_CLIENT_KEY`. Without `lab_tools` the job's `extraMcpServers` is `[request_operator]`: its session config names no such server. A machine reports the
+capability `lab_tools: true` only with gembani's own Paneyard (the pinned commit takes `extraMcpServers` and gives each server the job's key); one that does not refuses the
+command in plain words (`this machine's jobs do not go to gembani's own Paneyard, so it cannot give a job Lab's tools; nothing was queued`), queuing nothing.
+Cases: `cases/queue_job/bundled_lab_tools_names_the_server.yml`, `lab_tools_refused_without_own_paneyard.yml`, `cases/machine/reports_lab_tools.yml`.
+
+`gembani mcp --job` (cases/mcp/job_session_sends_its_key.yml) sends `X-Gembani-Job: <key>` on every request to `/mcp` (initialize, tools/list, tools/call), beside `Authorization`
+and `X-Gembani-Client`; without `--job` nothing is added and a person's session is as before. It refuses to start without `PANEYARD_CLIENT_KEY`. What a job's session is given of gembani's
+LOCAL tools (`source`, `preview*`, `checkout*`): none. They serve a person at their own machine (this machine's clones, previews on its ports, throwaway copies), and the job
+already has a worktree of every repository, so `tools/list` leaves them out, a `tools/call` of one is answered `isError` here (nothing sent to the server), and the session
+does not look at the projects. Everything else (the server's own tools, `start_run` with `factory_file` as before) is passed on.
+
 ### Several repositories (2.19, capability `repository_sets`)
 
 `queue_job` may carry `repositories` (every repository of the project, the primary first: `{ name, base_branch, base_commit }`; `repository` and `base_commit` stay

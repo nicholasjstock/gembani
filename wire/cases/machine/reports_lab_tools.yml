@@ -1,0 +1,60 @@
+says: "a machine on gembani's own Paneyard also reports lab_tools: its jobs can be queued with the machine's own gembani mcp (queue_job's lab_tools)"
+since: "2.32"
+needs: [paneyard.bundled, lab_tools]
+world:
+  agent: fresh
+  bundled: true
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+then:
+- event:
+    kind: machine
+    payload:
+      capabilities:
+        git:
+          version: git version 2.0.0
+        gh:
+          version: gh version 2.0.0 (example)
+          signed_in: true
+          login: octo
+        claude:
+          version:
+        codex:
+          version:
+        paneyard:
+          answers: true
+          default_backend: process
+          herdr: false
+          bundled: true
+          version: paneyard-commit
+        trials: true
+        gembani:
+          version: $client_version
+        work_refs: true
+        input_files: true
+        check_output: true
+        pull_requests: true
+        files_commit: true
+        repository_sets: true
+        operator_requests: true
+        operator_secrets: true
+        edit_pr: true
+        close_pr: true
+        host_load: true
+        lab_tools: true
+- event:
+    kind: refs
+    payload:
+      repository: sim
+      origin: "<sandbox>/github/sim.git"
+      path: "<sandbox>/repos/sim.git"
+      refs:
+        main: base
+      commands: {}
+      services: {}
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

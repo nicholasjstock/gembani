@@ -1,0 +1,73 @@
+says: with gembani's own Paneyard a job queued with lab_tools names, beside request_operator, the server lab_tools (this machine's own `gembani mcp --job`), whatever the server sent in queue_arguments
+since: "2.32"
+needs: [paneyard, paneyard.bundled, lab_tools]
+world:
+  bundled: true
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+command:
+  op: queue_job
+  arguments:
+    launch: lab-1
+    lab_tools: true
+    repository: sim
+    base_commit: base
+    queue_arguments: { workspace: sim, task: "Build: lab-1", instructions: Write one line., driver: claude, backend: process, baseBranch: main, sessionTools: all, extraMcpServers: [ other, request_operator ] }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        run_id: run-new-1
+        status: queued
+        workspace: sim
+        via: bundled
+- event:
+    kind: job
+    payload:
+      run:
+        runId: run-new-1
+        status: queued
+        driver: claude
+        backend: process
+        checkpoints: []
+leaves:
+  origin: {}
+  github: []
+  paneyard:
+  - call: register_workspace
+    arguments:
+      path: "<sandbox>/workspaces/sim"
+      name: sim
+      defaultBaseBranch: main
+  - call: queue_run
+    arguments:
+      workspace: sim
+      task: 'Build: lab-1'
+      instructions: Write one line.
+      driver: claude
+      backend: process
+      baseBranch: main
+      clientKey: lab-1
+      sessionTools: report
+      extraMcpServers:
+      - request_operator
+      - lab_tools
+  machine:
+    files:
+      workspaces/sim/README.md:
+        content: 'x
+
+          '
+    refs:
+      workspaces/sim:
+        HEAD: detached
+        refs/factory/machine/remotes/origin/main: base
+        refs/heads/main: base
+    remotes:
+      workspaces/sim:
+        origin: "<sandbox>/github/sim.git"

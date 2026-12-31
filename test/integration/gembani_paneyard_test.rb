@@ -79,6 +79,9 @@ class GembaniPaneyardTest < ClientTest
     assert_equal({ "mcpServers" => { "request_operator" => {
       "command" => File.realpath(@client), "args" => [ "operator-mcp" ],
       "env" => { "GEMBANI_OPERATOR_DIR" => File.join(@home, ".local/state/factory/operator") }, "timeout" => 14_400_000
+    }, "lab_tools" => {
+      "command" => File.realpath(@client), "args" => [ "mcp", "--job" ],
+      "env" => { "GEMBANI_ENV" => @file }, "timeout" => 600_000
     } } }, JSON.parse(File.read(extra)))
     assert_equal "600", format("%o", File.stat(File.join(@state, "secret_key_base")).mode & 0o777)
     assert_includes mcp_calls, [ "update_settings", { "defaultBackend" => "process" } ]

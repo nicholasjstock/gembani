@@ -1,0 +1,28 @@
+says: a machine whose jobs do not go to gembani's own Paneyard refuses a queue_job with lab_tools in plain words, and queues nothing
+since: "2.32"
+needs: [paneyard]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+command:
+  op: queue_job
+  arguments:
+    launch: lab-1
+    lab_tools: true
+    repository: sim
+    base_commit: base
+    queue_arguments: { workspace: sim, task: "Build: lab-1", instructions: Write one line., driver: claude, backend: process, baseBranch: main }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: "this machine's jobs do not go to gembani's own Paneyard, so it cannot give a job Lab's tools; nothing was queued"
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

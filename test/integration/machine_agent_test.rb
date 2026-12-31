@@ -329,7 +329,7 @@ class MachineAgentTest < ClientTest
 
   test "capabilities say each tool, whether gh is signed in, whether Paneyard answers, and gembani's own Paneyard" do
     found = Role::Capabilities.discover(paneyard: paneyard_client, bundled: "c7c99b9af6a5844f2a7f13f971d3ce835cbca39b")
-    assert_equal %w[git gh claude codex paneyard trials gembani work_refs input_files check_output pull_requests files_commit repository_sets operator_requests operator_secrets edit_pr close_pr host_load], found.keys
+    assert_equal %w[git gh claude codex paneyard trials gembani work_refs input_files check_output pull_requests files_commit repository_sets operator_requests operator_secrets edit_pr close_pr host_load lab_tools], found.keys
     assert_equal true, found["operator_requests"], "a job's agent can ask the operator and wait: operator_request events up, answer_operator_request down"
     assert_equal true, found["input_files"], "queue_job's and run_check's inputs take files: the files of the results taken are fetched here"
     assert_equal true, found["check_output"], "a check's whole output goes up as a file"
@@ -465,6 +465,25 @@ class MachineAgentTest < ClientTest
     sent = @paneyard.queued.last
     assert_equal "lab-3", sent["clientKey"]
     assert_equal [ nil, nil ], sent.values_at("sessionTools", "extraMcpServers"), "a machine on another Paneyard is unchanged"
+  end
+
+  test "a job with lab_tools names the server lab_tools beside request_operator, and only on gembani's own Paneyard; another is refused in plain words, nothing queued" do
+    workspaces = Object.new
+    workspaces.define_singleton_method(:prepare!) { |_paneyard, **_given| nil }
+    bundled = Role::Worker.new(paneyard: paneyard_client, workspaces: workspaces)
+    bundled.execute("queue_job", command_arguments("lab-1").merge("lab_tools" => true, "repository" => "sim", "base_commit" => "b" * 40))
+    bundled.execute("queue_job", command_arguments("lab-2").merge("lab_tools" => false, "repository" => "sim", "base_commit" => "b" * 40))
+    assert_equal [ [ "report", [ "request_operator", "lab_tools" ] ], [ "report", [ "request_operator" ] ] ], @paneyard.queued.map { |sent| sent.values_at("sessionTools", "extraMcpServers") }
+
+    plain = Role::Worker.new(paneyard: paneyard_client)
+    refused = assert_raises(Role::Worker::Refused) { plain.execute("queue_job", command_arguments("lab-3").merge("lab_tools" => true)) }
+    assert_match(/cannot give a job Lab's tools; nothing was queued/, refused.message)
+    assert_equal 2, @paneyard.queued.size, "nothing was queued"
+  end
+
+  test "lab_tools is reported only with gembani's own Paneyard" do
+    assert_equal true, Role::Capabilities.discover(paneyard: paneyard_client, bundled: "c7c99b9a")["lab_tools"]
+    assert_not Role::Capabilities.discover(paneyard: paneyard_client, bundled: nil).key?("lab_tools")
   end
 
   test "with gembani's own Paneyard a herdr job is refused; runs queued in the one used before are followed and called off there" do

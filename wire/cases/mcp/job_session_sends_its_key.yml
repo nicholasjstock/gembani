@@ -1,0 +1,41 @@
+says: gembani mcp --job, started with the key of the job it serves, sends it as X-Gembani-Job beside the token and x-gembani-client on every message to /mcp (initialize, tools/list, tools/call); it looks at no projects and answers a call of one of this machine's local tools (source, preview*, checkout*) itself, as not there, with nothing sent
+kind: call
+since: "2.32"
+world: { signed_in: true }
+run:
+  argv: [mcp, --job]
+  env: { PANEYARD_CLIENT_KEY: lab-7 }
+  stdin:
+    - { jsonrpc: "2.0", id: 1, method: initialize, params: { protocolVersion: "2025-03-26" } }
+    - { jsonrpc: "2.0", id: 2, method: tools/list }
+    - { jsonrpc: "2.0", id: 3, method: tools/call, params: { name: get, arguments: { kind: projects } } }
+    - { jsonrpc: "2.0", id: 4, method: tools/call, params: { name: source, arguments: {} } }
+calls:
+  - request:
+      method: POST
+      path: /mcp
+      headers: { authorization: Bearer fm_example, content-type: application/json, x-gembani-client: $client_version, x-gembani-job: lab-7 }
+      body: { jsonrpc: "2.0", id: 1, method: initialize, params: { protocolVersion: "2025-03-26" } }
+    answer: { status: 200, body: { jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-03-26", serverInfo: { name: factory, version: "7" } } } }
+  - request:
+      method: POST
+      path: /mcp
+      headers: { authorization: Bearer fm_example, content-type: application/json, x-gembani-client: $client_version, x-gembani-job: lab-7 }
+      body: { jsonrpc: "2.0", id: 2, method: tools/list }
+    answer: { status: 200, body: { jsonrpc: "2.0", id: 2, result: { protocolVersion: "2025-03-26", serverInfo: { name: factory, version: "7" } } } }
+  - request:
+      method: POST
+      path: /mcp
+      headers: { authorization: Bearer fm_example, content-type: application/json, x-gembani-client: $client_version, x-gembani-job: lab-7 }
+      body: { jsonrpc: "2.0", id: 3, method: tools/call, params: { name: get, arguments: { kind: projects } } }
+    answer: { status: 200, body: { jsonrpc: "2.0", id: 3, result: { protocolVersion: "2025-03-26", serverInfo: { name: factory, version: "7" } } } }
+then:
+  exit: 0
+  output: |
+    {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"factory","version":"7"},"capabilities":{"tools":{"listChanged":true}}}}
+    {"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"factory","version":"7"}}}
+    {"jsonrpc":"2.0","id":3,"result":{"protocolVersion":"2025-03-26","serverInfo":{"name":"factory","version":"7"}}}
+    {"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"source is not here: this session has a worktree of every repository of the job."}],"isError":true}}
+  settings:
+    GEMBANI_URL: "<server>"
+    GEMBANI_TOKEN: fm_example
