@@ -111,7 +111,13 @@ class FactoryNowTest < ClientTest
     system(*git, "-C", checkout, "worktree", "add", "--quiet", "--detach", @worktree, exception: true)
     system(*git, "-C", checkout, "worktree", "add", "--quiet", "--detach", "#{@worktree}-left-behind", exception: true)
     @paneyard = FakePaneyard.new(checkout, @worktree)
-    @env = { "PANEYARD_URL" => @paneyard.url, "GEMBANI_PANEYARD" => "own" }
+    # A PATH of a bare machine: Ruby, git and df, and no gh, claude, codex or version-manager shim for
+    # `status` to ask (each is a process, and a shim for node starts a shell script of dozens more).
+    tools = File.join(@sandbox, "tools")
+    FileUtils.mkdir_p(tools)
+    { "ruby" => RbConfig.ruby }.merge(%w[git df].to_h { |name| [ name, ENV["PATH"].split(File::PATH_SEPARATOR).map { |dir| File.join(dir, name) }.find { |path| File.executable?(path) } ] })
+      .each { |name, path| File.symlink(path, File.join(tools, name)) }
+    @env = { "PANEYARD_URL" => @paneyard.url, "GEMBANI_PANEYARD" => "own", "PATH" => tools }
     closed = TCPServer.new("127.0.0.1", 0)
     @nowhere = "http://127.0.0.1:#{closed.addr[1]}"
     closed.close
@@ -605,7 +611,7 @@ class FactoryNowTest < ClientTest
     opened = File.join(@sandbox, "opened")
     File.write(File.join(bin, "paneyard"), "#!/bin/sh\n", perm: 0o755)
     File.write(File.join(bin, "terminal"), "#!/bin/sh\necho \"$@\" > #{opened}\n", perm: 0o755)
-    @env.merge!("PATH" => "#{bin}:#{ENV['PATH']}", "GEMBANI_TERMINAL" => "terminal -e")
+    @env.merge!("PATH" => "#{bin}:#{@env['PATH']}", "GEMBANI_TERMINAL" => "terminal -e")
     start_dashboard
 
     said = JSON.parse(ask("/attach", post: { "run_id" => "run-20260101-000001-aaaa" }).body)
@@ -730,7 +736,7 @@ class FactoryNowTest < ClientTest
     start_dashboard
     assert_equal "200", ask("/log?run=#{RUN}&from=0").code
     @paneyard.idle = true
-    sleep 2.1 # time passing: the dashboard's own view of Paneyard is re-read after 2 seconds
+    wait_until("the dashboard to re-read Paneyard (it does after 2 seconds)") { data["running"].empty? }
     assert_empty data["running"]
     assert_equal "422", ask("/log?run=#{RUN}&from=0").code
   end

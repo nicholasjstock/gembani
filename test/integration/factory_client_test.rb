@@ -1,9 +1,12 @@
 require_relative "../test_helper"
+require_relative "../support/fake_paneyard"
 
 # bin/gembani as a person installs and uses it: signing a machine in with a code,
 # signing it out, the version it sends, updating itself, and running jobs as an
 # option. The program runs for real against a fake server.
 class FactoryClientTest < ClientTest
+  include FakePaneyardOrigin
+
   def setup
     @asked = []
     @approved = false
@@ -128,7 +131,9 @@ class FactoryClientTest < ClientTest
     calls = File.join(@sandbox, "systemctl-calls")
     File.write(File.join(tools, "systemctl"), "#!/bin/sh\necho \"$*\" >> #{calls}\n", perm: 0o755)
     lab = File.join(@sandbox, "lab") # an older setting, which the unit no longer passes on
-    environment = { "PATH" => "#{tools}:#{ENV['PATH']}", "PANEYARD_URL" => "http://127.0.0.1:9", "GEMBANI_LAB" => lab, "FACTORY_LAB" => lab, "XDG_CONFIG_HOME" => nil }
+    @origin = File.join(@sandbox, "paneyard-origin") # Paneyard from files: nothing is fetched from GitHub
+    pin(@client, paneyard_commit("one"))
+    environment = { "PATH" => "#{tools}:#{ENV['PATH']}", "PANEYARD_URL" => "http://127.0.0.1:9", "GEMBANI_PANEYARD_ORIGIN" => @origin, "GEMBANI_LAB" => lab, "FACTORY_LAB" => lab, "XDG_CONFIG_HOME" => nil }
 
     said = client("work", "--install", **environment)
     unit_path = File.join(@home, ".config/systemd/user/gembani-work.service")
