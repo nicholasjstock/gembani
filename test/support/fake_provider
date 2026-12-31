@@ -1,0 +1,188 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# A plug-in provider program for tests (docs/environment-plugins.md): it speaks the protocol on stdin and stdout, a box
+# is a directory under $FAKE_PROVIDER_ROOT/boxes and a command run in it is a subprocess. No network, no Docker. What it
+# was asked goes to $FAKE_PROVIDER_ROOT/requests.log, one op a line; the GEMBANI_ settings it was started with to
+# $FAKE_PROVIDER_ROOT/env.json. Settings of the test's own (its environment):
+#   FAKE_PROVIDER_NAME        the provider's name (fake)
+#   FAKE_PROVIDER_OVERFLOW    a second provider of this name, offered as the overflow
+#   FAKE_PROVIDER_ROOM        the first provider counts: room for this many boxes at once (reserve)
+#   FAKE_PROVIDER_QUEUE       the queue before the overflow, said in hello
+#   FAKE_PROVIDER_FAIL_MAKE   kind:message, the answer to every make of the first provider
+#   FAKE_PROVIDER_UNAVAILABLE why it cannot make a box now
+#   FAKE_PROVIDER_DIE_ON      an op: on the first one asked, it says so on stderr and exits 3 (once: a marker file)
+#   FAKE_PROVIDER_PROTOCOL    the protocol hello answers (1)
+require "json"
+require "fileutils"
+require "tmpdir"
+
+ROOT = ENV.fetch("FAKE_PROVIDER_ROOT")
+BOXES = File.join(ROOT, "boxes")
+FileUtils.mkdir_p(BOXES)
+NAME = ENV["FAKE_PROVIDER_NAME"] || "fake"
+OVERFLOW = ENV["FAKE_PROVIDER_OVERFLOW"]
+ROOM = ENV["FAKE_PROVIDER_ROOM"]&.to_i
+
+$stdout.sync = true
+WRITE = Mutex.new
+LOCK = Mutex.new
+HELD = {} # handle => { dir:, provider:, pid: }
+$made = 0
+$used = 0
+
+def send_line(message)
+  WRITE.synchronize { $stdout.write("#{JSON.generate(message)}\n") }
+end
+
+def log(text)
+  File.open(File.join(ROOT, "requests.log"), "a") { |out| out.puts(text) }
+end
+
+def entry(name, counts: false)
+  { "name" => name, "counts" => counts, "keeps" => false, "timed" => false, "shallow_source" => false, "local" => false, "shards_most" => 4 }
+end
+
+class Refusal < StandardError
+  attr_reader :kind
+
+  def initialize(kind, message)
+    @kind = kind
+    super(message)
+  end
+end
+
+def box(request)
+  LOCK.synchronize { HELD[request["box"]] } or raise Refusal.new("failed", "the fake holds no box #{request['box']}")
+end
+
+def handle(request)
+  case request["op"]
+  when "unavailable" then { "why" => request["provider"] == NAME ? ENV["FAKE_PROVIDER_UNAVAILABLE"] : nil }
+  when "reserve"
+    LOCK.synchronize { ($used < ROOM.to_i) ? ($used += 1; true) : false }.then { |reserved| { "reserved" => reserved } }
+  when "boxes_at_once" then { "count" => ROOM }
+  when "make"
+    if request["provider"] == NAME && (fail = ENV["FAKE_PROVIDER_FAIL_MAKE"])
+      LOCK.synchronize { $used -= 1 } if ROOM && request["reserved"]
+      kind, message = fail.split(":", 2)
+      raise Refusal.new(kind, message)
+    end
+    spec = request["spec"]
+    handle, id = LOCK.synchronize { $made += 1; [ "h#{$made}", "#{request['provider']}-#{$made}" ] }
+    dir = File.join(BOXES, id)
+    FileUtils.mkdir_p(dir)
+    File.write(File.join(dir, "dockerfile"), spec["dockerfile"].unpack1("m"))
+    LOCK.synchronize { HELD[handle] = { dir: dir, provider: request["provider"], counted: ROOM && request["provider"] == NAME } }
+    { "box" => handle, "box_id" => id, "prepared" => false, "notes" => [ "made #{id} for #{spec['name']}" ], "timings" => [] }
+  when "start_check"
+    held = box(request)
+    held[:check] = File.join(held[:dir], request["key"])
+    FileUtils.mkdir_p(held[:check])
+    File.write(File.join(held[:check], "with.txt"), request["with"].map { |image| "#{image}\n" }.join)
+    { "dir" => held[:check], "notes" => [], "timings" => [ "timing: the fake's check place: 0.0 s" ] }
+  when "put"
+    held = box(request)
+    FileUtils.cp_r(request["local"], File.join(held[:check], request["name"]))
+    {}
+  when "run"
+    held = box(request)
+    Dir.mktmpdir do |tmp|
+      out = File.join(tmp, "log")
+      File.write(out, "")
+      pid = Process.spawn(request["env"].compact, "sh", "-c", request["text"], chdir: File.join(held[:check], request["chdir"]), pgroup: true,
+                          in: File::NULL, out: [ out, "a" ], err: [ :child, :out ])
+      held[:pid] = pid
+      done = false
+      follower = Thread.new do
+        File.open(out, "rb") do |file|
+          loop do
+            chunk = file.read(4096)
+            if chunk && !chunk.empty?
+              send_line("id" => request["id"], "output" => [ chunk ].pack("m0"))
+              next
+            end
+            break if done
+
+            sleep 0.05
+          end
+        end
+      end
+      _, status = Process.wait2(pid)
+      done = true
+      follower.join
+      { "code" => status.exitstatus || 128 + status.termsig.to_i }
+    end
+  when "interrupt"
+    held = box(request)
+    held[:dead] = true
+    begin
+      Process.kill("KILL", -held[:pid]) if held[:pid]
+    rescue SystemCallError
+      nil
+    end
+    {}
+  when "fetch"
+    held = box(request)
+    FileUtils.cp_r(File.join(held[:check], request["name"], "."), request["local"])
+    {}
+  when "end_check"
+    held = box(request)
+    FileUtils.rm_rf(held[:check]) if held[:check]
+    {}
+  when "reusable" then { "reusable" => !box(request)[:dead] }
+  when "destroy"
+    held = LOCK.synchronize { HELD.delete(request["box"]) } or raise Refusal.new("failed", "the fake holds no box #{request['box']}")
+    LOCK.synchronize { $used -= 1 } if held[:counted]
+    FileUtils.rm_rf(held[:dir])
+    {}
+  when "sweep"
+    held = LOCK.synchronize { HELD.values.map { |each| each[:dir] } }
+    gone = Dir[File.join(BOXES, "#{request['provider']}-*")] - held
+    FileUtils.rm_rf(gone)
+    { "removed" => gone.size }
+  when "tidy" then {}
+  else raise Refusal.new("failed", "the fake takes no #{request['op']}")
+  end
+end
+
+def answer(request)
+  result = yield
+  send_line({ "notes" => [], "timings" => [] }.merge(result).merge("id" => request["id"], "ok" => true))
+rescue Refusal => error
+  send_line("id" => request["id"], "ok" => false, "error" => { "kind" => error.kind, "message" => error.message })
+rescue StandardError => error
+  send_line("id" => request["id"], "ok" => false, "error" => { "kind" => "failed", "message" => "#{error.class}: #{error.message}" })
+end
+
+threads = []
+while (line = $stdin.gets)
+  request = JSON.parse(line)
+  log(request["op"])
+  died = File.join(ROOT, "died")
+  if request["op"] == ENV["FAKE_PROVIDER_DIE_ON"] && !File.exist?(died)
+    File.write(died, "")
+    warn "the fake dies on #{request['op']}"
+    exit 3
+  end
+  case request["op"]
+  when "hello"
+    File.write(File.join(ROOT, "env.json"), JSON.generate(ENV.to_h.select { |name, _| name.start_with?("GEMBANI_", "FACTORY_") }))
+    send_line("say" => "the fake says hello")
+    providers = [ entry(NAME, counts: !ROOM.nil?) ]
+    providers << entry(OVERFLOW) if OVERFLOW
+    answer(request) do
+      { "protocol" => Integer(ENV["FAKE_PROVIDER_PROTOCOL"] || 1), "program" => "fake", "providers" => providers, "overflow" => OVERFLOW,
+        "queue" => ENV["FAKE_PROVIDER_QUEUE"]&.to_i, "seen" => request.slice("owner", "state", "check_timeout") }
+    end
+    File.write(File.join(ROOT, "hello.json"), JSON.generate(request))
+  when "shutdown"
+    threads.each(&:join)
+    answer(request) { {} }
+    break
+  else
+    threads << Thread.new(request) { |asked| answer(asked) { handle(asked) } }
+  end
+end
+LOCK.synchronize { HELD.values }.each { |held| FileUtils.rm_rf(held[:dir]) }
+log("ended")
