@@ -1,0 +1,67 @@
+says: a provider that does not answer the status question reports no `environment_status` capability and the call in carries no such key
+since: "2.30"
+needs: [environments]
+world:
+  agent: fresh
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  environments: test
+  host:
+    cpus: 4
+then:
+- event:
+    kind: machine
+    payload:
+      capabilities:
+        git:
+          version: git version 2.0.0
+        gh:
+          version: gh version 2.0.0 (example)
+          signed_in: true
+          login: octo
+        claude:
+          version:
+        codex:
+          version:
+        paneyard:
+          answers: true
+          default_backend: process
+          herdr: false
+        trials: true
+        gembani:
+          version: $client_version
+        work_refs: true
+        input_files: true
+        check_output: true
+        pull_requests: true
+        files_commit: true
+        repository_sets: true
+        operator_requests: true
+        operator_secrets: true
+        edit_pr: true
+        close_pr: true
+        host_load: true
+        environments:
+          provider: test
+- claim:
+    host:
+      cpus: 4
+- event:
+    kind: refs
+    payload:
+      repository: sim
+      origin: "<sandbox>/github/sim.git"
+      path: "<sandbox>/repos/sim.git"
+      refs:
+        main: base
+      commands: {}
+      services: {}
+- claim:
+    host:
+      cpus: 4
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
