@@ -300,9 +300,10 @@ class MachineChecksTest < ClientTest
     env = { "HOME" => ENV["HOME"], "GEMBANI_URL" => @server.url, "GEMBANI_TOKEN" => FakeFactory::TOKEN, "GEMBANI_STATE" => @state_file,
             "GEMBANI_REPOS" => @clones, "GEMBANI_CHECKS" => checks_dir, "PANEYARD_URL" => @paneyard.url, "PATH" => ENV["PATH"], "RUBYOPT" => nil }
     out = File.join(@sandbox, "machine.log")
-    pid = Process.spawn(env, RbConfig.ruby, PROGRAM, "machine", %i[out err] => out, unsetenv_others: true)
-    wait_for(20) { @server.kinds.include?("refs") } # its clone is made first
+    synced # the clone is made before the machine starts, so its first turn can take the check (a turn is 2 seconds)
     @server.add_command("check-step-9", "run_check", check_arguments(@start, key: "check-step-9"))
+    pid = Process.spawn(env, RbConfig.ruby, PROGRAM, "machine", %i[out err] => out, unsetenv_others: true)
+    wait_for(20) { @server.kinds.include?("refs") }
     wait_for(20) { @server.kinds.include?("check") }
     Process.kill("TERM", pid)
     Process.wait(pid)
@@ -390,14 +391,16 @@ class MachineChecksTest < ClientTest
   test "a check whose command is true is never read as failed while it ends" do
     commit = @start
     seen = []
-    200.times do |n|
-      key = "check-race-#{n % 4}"
-      checks.start!(key, source: @checkout, command: "true", commit: commit, base_branch: "main")
+    25.times do # 200 checks, 8 at a time: each one's end is looked at from the moment it starts
+      keys = Array.new(8) { |n| "check-race-#{n}" }
+      keys.each { |key| checks.start!(key, source: @checkout, command: "true", commit: commit, base_branch: "main") }
       deadline = Time.now + 20
-      loop do
-        state = checks.state(key)
-        seen << state
-        break if state != "running" || Time.now > deadline
+      until keys.empty? || Time.now > deadline
+        keys.reject! do |key|
+          state = checks.state(key)
+          seen << state
+          state != "running"
+        end
       end
     end
     assert_empty seen - %w[running passed], "no check was reported failed or interrupted"
