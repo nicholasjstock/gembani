@@ -182,8 +182,8 @@ class DigitalOceanEnvironmentTest < EnvironmentsTestCase
     box.start_check("k1", with: [])
     log = File.join(@sandbox, "log")
     began = Time.now
-    runner = Thread.new { box.run("sleep 30", env: {}, chdir: ".", log: log) }
-    wait_until("the command to be running on the droplet") { Dir[File.join(@ssh_root, "*", "containers", "*", "pids", "*")].any? }
+    runner = Thread.new { box.run("echo running; sleep 30", env: {}, chdir: ".", log: log) }
+    wait_until("the command to be running on the droplet") { File.exist?(log) && File.read(log).include?("running") }
     box.interrupt
     code = runner.value
     assert_operator Time.now - began, :<, 15
