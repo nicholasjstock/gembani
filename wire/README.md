@@ -90,6 +90,13 @@ know, a missing image or Dockerfile, a check that serves. `run_check`'s argument
 `environment: { name, provider, box, ready_seconds }` (`box` and `ready_seconds` once a box was made; how long it took to be ready, in seconds; a check that ran in several boxes at once, `shards:` of its environment, adds `boxes: [{ box, ready_seconds }]`, one per box, `box` and `ready_seconds` being the first's and the longest). The log and files are the check's as ever.
 In a case, `world.environments: test` gives the machine a provider of the tests' own (a directory per box), and `{ answers: false }` one that does not answer. Cases: `cases/run_check/environment*.yml`.
 
+### Agents in boxes (2.33, capability `agent_boxes`)
+
+A machine whose person switched on `GEMBANI_AGENT_BOXES` (`docker`, or `plugin` with a program that offers them) and gave it Claude's token runs each job's agent CLI in a box it makes for that job, and never on the computer; the machine still does every fetch, push and PR write. While it works it reports `agent_boxes: { provider }`, the same shape as `environments: { provider }`.
+A machine so switched on that cannot work (the provider does not offer agent boxes or does not answer, the token is missing) reports no `agent_boxes` and `jobs_unavailable: <why, in words>`: Lab places it no job, and a job that reaches it anyway fails its session in those words.
+The `job` event of such a job carries `environment: { name, provider, box, ready_seconds }`, where its agent ran, as a check's event does (with an overflow, the provider that really made the box); `environment_status` lists the agents' boxes with `for: "agent"`. In a case, `world.agent_boxes: test` gives the machine the capability,
+`{ unavailable: <words> }` gives it `jobs_unavailable`, and `{ provider: test, runs: { <run id>: { name, provider, box, ready_seconds } } }` says where a run's agent ran. Cases: `cases/machine/reports_agent_boxes.yml`, `cases/machine/cannot_run_jobs_in_boxes.yml`, `cases/queue_job/bundled_in_a_box_says_where_it_ran.yml`.
+
 ### Operator requests (2.20, capability `operator_requests`; docs/request-operator.md)
 
 A job's agent can call the tool `request_operator` and wait. The agent reports each call as an `operator_request` event

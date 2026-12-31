@@ -15,16 +15,30 @@
 #   FAKE_PROVIDER_STATUS      JSON: what the status question answers (hello says `status: true` then)
 #   FAKE_PROVIDER_STATUS_SLOW / _ERROR  seconds it takes to answer it / the error it fails with
 #   FAKE_PROVIDER_PROTOCOL    the protocol hello answers (1)
+#   FAKE_PROVIDER_AGENT       offer agent boxes (hello: `agent_boxes: true`; "why:<words>" offers none and says why). An agent box is a
+#                             container of support/fake_agent_docker (a chroot where every path is the one it is here), made and
+#                             removed through that script, so FAKE_BOX_ROOT (and FAKE_BOX_PATH, FAKE_BOX_BINDS) are its own settings. `exec`
+#                             answers the command line that runs in it. What was asked of it goes to $FAKE_PROVIDER_ROOT/agent-requests.log, one
+#                             JSON object a line (make, exec, remove, sweep; never an environment value).
+#   FAKE_PROVIDER_AGENT_UNAVAILABLE  why `unavailable` for agent boxes says it cannot make one now
+#   FAKE_PROVIDER_KEEP_ON_EXIT  at the end (stdin closed) the boxes it holds are left, as when a program cannot delete them
 require "json"
 require "fileutils"
 require "tmpdir"
+require "securerandom"
+require "rbconfig"
 
+# A setting of machine.env reaches the program as GEMBANI_FAKE_<name>: it is the same as FAKE_<name> (a reaper's environment has only those).
+ENV.each { |name, value| ENV[name.sub("GEMBANI_", "")] ||= value if name.start_with?("GEMBANI_FAKE_") }
 ROOT = ENV.fetch("FAKE_PROVIDER_ROOT")
 BOXES = File.join(ROOT, "boxes")
 FileUtils.mkdir_p(BOXES)
 NAME = ENV["FAKE_PROVIDER_NAME"] || "fake"
 OVERFLOW = ENV["FAKE_PROVIDER_OVERFLOW"]
 ROOM = ENV["FAKE_PROVIDER_ROOM"]&.to_i
+AGENT = ENV["FAKE_PROVIDER_AGENT"]
+AGENT_DOCKER = File.join(__dir__, "fake_agent_docker")
+$owner = nil
 
 $stdout.sync = true
 WRITE = Mutex.new
@@ -41,8 +55,26 @@ def log(text)
   File.open(File.join(ROOT, "requests.log"), "a") { |out| out.puts(text) }
 end
 
-def entry(name, counts: false)
-  { "name" => name, "counts" => counts, "status" => !ENV["FAKE_PROVIDER_STATUS"].nil? && name == NAME, "keeps" => false, "timed" => false, "shallow_source" => false, "local" => false, "shards_most" => 4 }
+def entry(name, counts: false, agent: false)
+  found = { "name" => name, "counts" => counts, "status" => !ENV["FAKE_PROVIDER_STATUS"].nil? && name == NAME, "keeps" => false, "timed" => false, "shallow_source" => false, "local" => false, "shards_most" => 4 }
+  return found unless agent && AGENT
+
+  AGENT.start_with?("why:") ? found.merge("agent_boxes" => false, "agent_boxes_why" => AGENT.sub("why:", "")) : found.merge("agent_boxes" => true)
+end
+
+def agent_log(request)
+  File.open(File.join(ROOT, "agent-requests.log"), "a") { |out| out.puts(JSON.generate(request.reject { |key, _| key == "env" }.merge("env_names" => request["env"].to_h.keys))) }
+end
+
+# Containers of the fake docker (an agent box is one): ended with what runs in them.
+def container_dir(name)
+  File.join(ENV.fetch("FAKE_BOX_ROOT"), "containers", name)
+end
+
+def remove_container(name)
+  dir = container_dir(name)
+  (File.read(File.join(dir, "pids")).split.each { |pid| Process.kill("KILL", pid.to_i) rescue nil }) rescue nil
+  FileUtils.rm_rf(dir)
 end
 
 class Refusal < StandardError
@@ -58,13 +90,54 @@ def box(request)
   LOCK.synchronize { HELD[request["box"]] } or raise Refusal.new("failed", "the fake holds no box #{request['box']}")
 end
 
+def make_agent(request)
+  agent_log(request)
+  raise Refusal.new("refused", "the fake offers no agent boxes") unless AGENT && !AGENT.start_with?("why:")
+
+  id = "fake-agent-#{SecureRandom.hex(3)}"
+  system(RbConfig.ruby, AGENT_DOCKER, "run", "-d", "--name", id, "--label", "io.gembani.machine=#{$owner}", "fake-image", out: File::NULL) or raise Refusal.new("failed", "the fake docker would not make #{id}")
+  handle = LOCK.synchronize { "h#{$made += 1}" }
+  LOCK.synchronize { HELD[handle] = { dir: container_dir(id), provider: request["provider"], agent: id } }
+  { "box" => handle, "box_id" => id, "prepared" => false, "user" => "0:0", "notes" => [ "made #{id} for #{request['spec']['name']} (agent, at most #{request['max_age']} s)" ], "timings" => [] }
+end
+
+def sweep_agents(request)
+  agent_log(request)
+  kept = LOCK.synchronize { HELD.values.filter_map { |each| each[:agent] } } + Array(request["except"])
+  found = Dir[File.join(ENV.fetch("FAKE_BOX_ROOT"), "containers", "*")].select do |dir|
+    File.read(File.join(dir, "labels")).include?("io.gembani.machine=#{$owner}") && !kept.include?(File.basename(dir))
+  end
+  found.each { |dir| remove_container(File.basename(dir)) }
+  { "removed" => found.size }
+end
+
 def handle(request)
   case request["op"]
-  when "unavailable" then { "why" => request["provider"] == NAME ? ENV["FAKE_PROVIDER_UNAVAILABLE"] : nil }
+  when "unavailable"
+    if request["for"] == "agent"
+      { "why" => ENV["FAKE_PROVIDER_AGENT_UNAVAILABLE"] }
+    else
+      { "why" => request["provider"] == NAME ? ENV["FAKE_PROVIDER_UNAVAILABLE"] : nil }
+    end
   when "reserve"
     LOCK.synchronize { ($used < ROOM.to_i) ? ($used += 1; true) : false }.then { |reserved| { "reserved" => reserved } }
   when "boxes_at_once" then { "count" => ROOM }
+  when "exec"
+    held = box(request)
+    agent_log(request)
+    argv = [ RbConfig.ruby, AGENT_DOCKER, "exec", "-i" ]
+    argv += [ "-u", request["user"] ] if request["user"]
+    argv += [ "-w", request["dir"] ] if request["dir"]
+    request["env"].to_h.each { |key, value| argv += [ "-e", "#{key}=#{value}" ] }
+    { "command" => argv + [ held[:agent] ] + request["argv"] }
+  when "remove"
+    agent_log(request)
+    remove_container(request["box_id"])
+    LOCK.synchronize { HELD.delete_if { |_, held| held[:agent] == request["box_id"] } }
+    {}
   when "make"
+    return make_agent(request) if request["purpose"] == "agent"
+
     if request["provider"] == NAME && (fail = ENV["FAKE_PROVIDER_FAIL_MAKE"])
       LOCK.synchronize { $used -= 1 } if ROOM && request["reserved"]
       kind, message = fail.split(":", 2)
@@ -136,9 +209,11 @@ def handle(request)
   when "destroy"
     held = LOCK.synchronize { HELD.delete(request["box"]) } or raise Refusal.new("failed", "the fake holds no box #{request['box']}")
     LOCK.synchronize { $used -= 1 } if held[:counted]
-    FileUtils.rm_rf(held[:dir])
+    held[:agent] ? remove_container(held[:agent]) : FileUtils.rm_rf(held[:dir])
     {}
   when "sweep"
+    return sweep_agents(request) if AGENT && $owner.to_s.start_with?("agent-")
+
     held = LOCK.synchronize { HELD.values.map { |each| each[:dir] } }
     gone = Dir[File.join(BOXES, "#{request['provider']}-*")] - held
     FileUtils.rm_rf(gone)
@@ -174,9 +249,10 @@ while (line = $stdin.gets)
   end
   case request["op"]
   when "hello"
+    $owner = request["owner"]
     File.write(File.join(ROOT, "env.json"), JSON.generate(ENV.to_h.select { |name, _| name.start_with?("GEMBANI_", "FACTORY_") }))
     send_line("say" => "the fake says hello")
-    providers = [ entry(NAME, counts: !ROOM.nil?) ]
+    providers = [ entry(NAME, counts: !ROOM.nil?, agent: true) ]
     providers << entry(OVERFLOW) if OVERFLOW
     answer(request) do
       { "protocol" => Integer(ENV["FAKE_PROVIDER_PROTOCOL"] || 1), "program" => "fake", "providers" => providers, "overflow" => OVERFLOW,
@@ -191,5 +267,7 @@ while (line = $stdin.gets)
     threads << Thread.new(request) { |asked| answer(asked) { handle(asked) } }
   end
 end
-LOCK.synchronize { HELD.values }.each { |held| FileUtils.rm_rf(held[:dir]) }
+unless ENV["FAKE_PROVIDER_KEEP_ON_EXIT"]
+  LOCK.synchronize { HELD.values }.each { |held| held[:agent] ? remove_container(held[:agent]) : FileUtils.rm_rf(held[:dir]) }
+end
 log("ended")

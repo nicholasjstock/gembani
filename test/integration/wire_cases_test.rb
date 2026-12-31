@@ -220,6 +220,7 @@ class WireCasesTest < ClientTest
     end
     @servers&.each(&:stop)
     ENV.update(@kept_env)
+    ENV.delete("GEMBANI_STATE")
   end
 
   WireCases.files.each do |file|
@@ -454,6 +455,19 @@ class WireCasesTest < ClientTest
         DirectoryProvider.new(root: File.join(@sandbox, "boxes"), available: world["environments"] != { "answers" => false })
       end
     end
+    # `agent_boxes: test`: this machine runs its jobs' agents in boxes of that provider; `agent_boxes: { unavailable: words }`: it is set to, and cannot
+    # (it says why it cannot run jobs now); `agent_boxes: { provider: test, runs: { run id: { name, provider, box, ready_seconds } } }`: the boxes the jobs' agents ran in.
+    boxes = world["agent_boxes"]
+    @agent_boxes = boxes.is_a?(Hash) ? boxes["provider"] : boxes
+    @jobs_unavailable = boxes["unavailable"] if boxes.is_a?(Hash)
+    if boxes
+      ENV["GEMBANI_STATE"] = File.join(@sandbox, "state", "machine.json")
+      records = Role::AgentBoxes::Records.new(Role::AgentBoxes.records_directory)
+      (boxes.is_a?(Hash) ? boxes.fetch("runs", {}) : {}).each do |run, where|
+        path = records.create(pid: Process.pid, kind: "docker", "run" => run, "name" => where["name"])
+        records.update(path, "id" => where["box"], "provider" => where["provider"], "ready_seconds" => where["ready_seconds"])
+      end
+    end
     @host = world["host"]
     @running = world.dig("operator", "running") # { run id => the job's key }
     server.fetch("result_files", {}).each { |result, files| files.each { |path, text| @server.result_files[[ result.to_i, path ]] = text } }
@@ -487,7 +501,7 @@ class WireCasesTest < ClientTest
     (@running || {}).each { |run, launch| state.watching[run] = { "workspace" => "sim", "launch" => launch } } # runs the agent follows, as queue_job made it
     own = @bundled ? { workspaces: Role::Workspaces.new(root: File.join(@sandbox, "workspaces"), repositories: kept) } : {}
     Role::Agent.new(server: server, state: state, worker: Role::Worker.new(paneyard: paneyard, repositories: kept, checks: checks, server: server, trials: Gembani::Trials.new(root: File.join(@sandbox, "trials")), operator: operator, **own),
-                    repositories: kept, checks: checks, operator: operator, capabilities: -> { Role::Capabilities.discover(paneyard: paneyard, environments: @service) }, disk: -> { @disk }, host: -> { @host || {} }, movement: (WaitingMovement.new(@moving_to) if @moving_to), environment_status: -> { @service&.status? ? @service.status_now : nil }, log: ->(line) { @said << line })
+                    repositories: kept, checks: checks, operator: operator, capabilities: -> { Role::Capabilities.discover(paneyard: paneyard, environments: @service, agent_boxes: @agent_boxes, jobs_unavailable: @jobs_unavailable) }, disk: -> { @disk }, host: -> { @host || {} }, movement: (WaitingMovement.new(@moving_to) if @moving_to), environment_status: -> { @service&.status? ? @service.status_now : nil }, agent_boxes: (Struct.new(:tidy).new if @agent_boxes), log: ->(line) { @said << line })
   end
 
   # Turns until one says nothing new and no check is running.

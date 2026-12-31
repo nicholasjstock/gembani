@@ -48,7 +48,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.32"
+  VERSION = "2.33"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -2023,9 +2023,10 @@ module Gembani
       places.any? { |place| File.file?(File.join(place, "iso3166.tab")) && %w[zone1970.tab zone.tab].any? { |tab| File.file?(File.join(place, tab)) } }
     end
 
-    def initialize(commit: PANEYARD_COMMIT, env: ENV)
+    def initialize(commit: PANEYARD_COMMIT, env: ENV, settings: nil)
       @commit = commit
       @env = env
+      @settings = settings
       home_directory = present(env["HOME"]) || Dir.home
       @home = File.expand_path(Gembani.env("PANEYARD_HOME") || File.join(home_directory, ".local", "share", "gembani", "paneyard"))
       @state = File.expand_path(Gembani.env("PANEYARD_STATE") || File.join(present(env["XDG_STATE_HOME"]) || File.join(home_directory, ".local", "state"), Gembani.suffixed("gembani", Gembani.instance(env)), "paneyard"))
@@ -2180,6 +2181,7 @@ module Gembani
       chosen = port(say)
       FileUtils.mkdir_p([ File.join(state, "storage"), File.join(state, "run_sessions"), File.dirname(log_file) ])
       write_extra_mcp_servers!
+      write_agent_script! if agent_boxes?
       log = File.open(log_file, "a")
       log.puts("--- #{Time.now.utc.iso8601} #{PROGRAM} #{VERSION}: starting Paneyard #{short} on port #{chosen}")
       log.flush
@@ -2237,7 +2239,8 @@ module Gembani
 
     # The whole environment it runs with: this one's, less what it must not inherit, then its own.
     def environment(chosen)
-      clean_env.merge(
+      boxes = agent_boxes? ? { "PANEYARD_PROCESS_AGENT" => agent_script } : {}
+      clean_env.merge(boxes).merge(
         "RAILS_ENV" => "production",
         "PORT" => chosen.to_s,
         "BINDING" => "127.0.0.1",
@@ -2257,6 +2260,33 @@ module Gembani
 
     def extra_mcp_servers_file
       File.join(state, "extra_mcp_servers.json")
+    end
+
+    # Whether this machine's agents run in boxes: GEMBANI_AGENT_BOXES in machine.env. Then Paneyard's process backend is always given the wrapper,
+    # whatever the provider offers: set wrong or not offered, the machine reports it cannot run jobs and a job's session fails in words; an agent never
+    # runs on the computer. Looked at once per instance.
+    def agent_boxes?
+      return @agent_boxes_look.active? if @agent_boxes_look
+
+      look = MachineRole::AgentBoxes.look(@settings || Settings.new)
+      begin
+        look.provider&.shutdown
+      rescue StandardError
+        nil
+      end
+      @agent_boxes_look = look
+      look.active?
+    end
+
+    # The script Paneyard's process backend runs in place of `claude` (PANEYARD_PROCESS_AGENT takes a script, run with Paneyard's Ruby):
+    # `gembani agent-box`, given claude's own arguments.
+    def agent_script
+      File.join(state, "agent_box_agent.rb")
+    end
+
+    def write_agent_script!(program: File.realpath(__FILE__))
+      FileUtils.mkdir_p(state)
+      Gembani.write_file(agent_script, "# Written by `#{PROGRAM} work` (agent boxes): runs a job's agent in a box.\nexec(RbConfig.ruby, #{program.inspect}, \"agent-box\", *ARGV)\n")
     end
 
     # Writes extra_mcp_servers_file: `gembani operator-mcp` (this program) as the server `request_operator`,
@@ -4742,7 +4772,7 @@ module Gembani
       # `bundled`: the commit of gembani's own Paneyard when that is the one `paneyard`
       # reaches (`gembani work`, GEMBANI_PANEYARD_BUNDLED), else nil: the server then knows
       # its jobs go to that Paneyard, process backend only.
-      def discover(paneyard: Paneyard.new(timeout: 5), bundled: MachineRole.presence(ENV["GEMBANI_PANEYARD_BUNDLED"]), environments: nil)
+      def discover(paneyard: Paneyard.new(timeout: 5), bundled: MachineRole.presence(ENV["GEMBANI_PANEYARD_BUNDLED"]), environments: nil, agent_boxes: nil, jobs_unavailable: nil)
         found = TOOLS.map { |name, command| [ name, { "version" => first_line(*command) } ] }.to_h
         found["gh"]["signed_in"] = succeeds?("gh", "auth", "status") if found["gh"]["version"]
         # The GitHub login `gh` is signed in as here (nil: none). The server sends a person's PR operations only to a machine whose login is theirs.
@@ -4780,6 +4810,13 @@ module Gembani
         # environment_status: the provider answers the status question (what it holds now), told with each call in as `environment_status`
         # (Environments::Reading). Only beside `environments`; a provider that does not answer it reports nothing.
         found["environment_status"] = true if found["environments"] && environments.status?
+        # agent_boxes: each job's agent runs in a box this provider makes (AgentBoxes), as `environments` says it: { provider }; reported only
+        # when this machine switched it on (GEMBANI_AGENT_BOXES) and it can make one now. A machine that switched it on and cannot says
+        # why it cannot run jobs now (`jobs_unavailable`); its agent is never run on the computer instead.
+        found["agent_boxes"] = { "provider" => agent_boxes.to_s } if agent_boxes
+        found["jobs_unavailable"] = jobs_unavailable.to_s if jobs_unavailable
+        # With agent boxes the agents' boxes are listed in `environment_status` too (`for: "agent"`), so it is told beside either.
+        found["environment_status"] = true if found["agent_boxes"]
         # The machine's CPUs, load, memory and swap are told with each call in (Host.load_report).
         found["host_load"] = true
         found
@@ -5941,9 +5978,38 @@ module Gembani
           nil
         end
 
-        # Removes the boxes and networks this machine made and has lost track of; how many.
-        def sweep
+        # Removes the boxes and networks this machine made and has lost track of; how many. `except`: ids (what a box's `id` says) that
+        # another holder keeps (agent boxes: a wrapper's), never removed.
+        def sweep(except: [])
           0
+        end
+
+        # Whether it can make a box for a job's agent (AgentBoxes) as well as for a check: a box whose exec streams stdin and stdout
+        # both ways for as long as the agent runs. A provider that cannot says why in `agent_boxes_why`.
+        def agent_boxes?
+          false
+        end
+
+        def agent_boxes_why
+          "the #{name} provider makes boxes for checks only"
+        end
+
+        # nil when it can make an agent box now, else why it cannot, in plain words.
+        def agent_unavailable
+          agent_boxes? ? unavailable : agent_boxes_why
+        end
+
+        # A box for a job's agent: made as `make` makes one, to be removed by its holder (never kept for another job), and by `max_age`
+        # seconds at the latest, whatever its holder does.
+        def make_agent(spec, max_age:)
+          make(spec)
+        end
+
+        # Removes one agent box by the id its `id` said, whoever made it in this machine's name: the reaper's, after the wrapper that held
+        # it is gone. `parts` and `network` are what a box that is a set of local containers also holds (a record of AgentBoxes keeps them).
+        # True when it is gone (or never was).
+        def remove(_id, parts: nil, network: nil)
+          raise NotImplementedError
         end
 
         # Called every turn of the agent: what a provider does now and then of its own (the Service's tidy).
@@ -6021,6 +6087,17 @@ module Gembani
 
         # Copies what is at `name` in the check's directory into the directory `local`.
         def fetch(_name, _local)
+          raise NotImplementedError
+        end
+
+        # The command line (an argv, run on this machine) that runs `argv` in the box with its stdin and stdout carried through, as
+        # `user` (nil: the image's own) in `dir`, with `env` (a Hash) given to it: for a job's agent, not for a check.
+        def exec_command(_argv, user: nil, dir: nil, env: {})
+          raise NotImplementedError
+        end
+
+        # "uid:gid" of the box's own user, once there is one.
+        def user
           raise NotImplementedError
         end
 
@@ -6303,7 +6380,7 @@ module Gembani
             each = each.transform_keys(&:to_s)
             { "id" => text(each["id"]), "environment" => text(each["environment"]), "state" => (each["state"] if STATES.include?(each["state"])),
               "since" => time(each["since"]), "cpus" => number(each["cpus"]), "memory" => number(each["memory"]),
-              "for" => ("checkpoint" if each["for"] == "checkpoint") }.compact
+              "for" => (each["for"] if %w[checkpoint agent].include?(each["for"])) }.compact
           end.reject { |box| box.empty? }
           capacity = %w[cpus boxes].to_h do |kind|
             from = raw.dig("capacity", kind) if raw["capacity"].is_a?(Hash)
@@ -6504,6 +6581,17 @@ module Gembani
         def shards_most
           32
         end
+
+        def agent_boxes?
+          true
+        end
+
+        # The container, its `with` images and network, by what a record of AgentBoxes kept of them.
+        def remove(id, parts: nil, network: nil)
+          call("rm", "-f", "-v", *Array(parts || id))
+          call("network", "rm", network) if network
+          true
+        end
         SERVICE_READY = 120
 
         attr_reader :owner
@@ -6587,15 +6675,18 @@ module Gembani
         PREPARED = "gembani-prepared"
         PREPARED_KEEP = 3
 
-        def sweep
+        # Removes what carries the owner's label, except the containers named in `except` (and with any, the networks too: they
+        # may be theirs).
+        def sweep(except: [])
           found = 0
-          ids, ok = call("ps", "-aq", "--filter", "label=#{LABEL}=#{@owner}")
-          if ok && !ids.split.empty?
-            call("rm", "-f", "-v", *ids.split)
-            found += ids.split.size
+          ids, ok = call("ps", "-a", "--format", "{{.Names}}", "--filter", "label=#{LABEL}=#{@owner}")
+          ids = ids.split - except if ok
+          if ok && !ids.empty?
+            call("rm", "-f", "-v", *ids)
+            found += ids.size
           end
           nets, ok = call("network", "ls", "-q", "--filter", "label=#{LABEL}=#{@owner}")
-          if ok && !nets.split.empty?
+          if ok && except.empty? && !nets.split.empty?
             call("network", "rm", *nets.split)
             found += nets.split.size
           end
@@ -6694,6 +6785,26 @@ module Gembani
 
         def id
           @name
+        end
+
+        attr_reader :user
+
+        # Every container of the box: its own and the `with` images beside it.
+        def parts
+          [ @name, *@withs ]
+        end
+
+        # The check's network, once there is one.
+        def network
+          @net
+        end
+
+        def exec_command(argv, user: nil, dir: nil, env: {})
+          options = [ "exec", "-i" ]
+          options += [ "-u", user ] if user
+          options += [ "-w", dir ] if dir
+          env.each { |key, value| options += [ "-e", "#{key}=#{value}" ] unless value.nil? }
+          @provider.command([ *options, @name, *argv ])
         end
 
         # Until it answers; then what it starts with is what a clean box has.
@@ -6869,7 +6980,11 @@ module Gembani
 
           attr_reader :path
 
-          def initialize(path, owner:, state:, environment: {}, say: ->(_) {}, check_timeout: nil, restart_after: RESTART_AFTER)
+          # `resweep`: a program started again sweeps what the one before made (every box of the owner it does not hold). A program
+          # of agent boxes (AgentBoxes) is one of several of one owner at once, each holding boxes the others must not touch, so
+          # it never does.
+          def initialize(path, owner:, state:, environment: {}, say: ->(_) {}, check_timeout: nil, restart_after: RESTART_AFTER, resweep: true)
+            @resweep = resweep
             @path = path
             @owner = owner
             @state = state
@@ -7023,7 +7138,7 @@ module Gembani
 
             @hello = hello
             @why = nil
-            resweep if restarted
+            resweep if restarted && @resweep
             true
           rescue Error, SystemCallError => error
             @why = "the plug-in program #{label} did not start: #{error.message}#{" (it said: #{@stderr.last(3).join(' / ')})" unless @stderr.empty?}"
@@ -7191,6 +7306,46 @@ module Gembani
           (entry && Integer(entry["shards_most"], exception: false)) || super
         end
 
+        # What the program's hello says of agent boxes (AgentBoxes): `agent_boxes: true` on the provider's entry. Missing is false.
+        def agent_boxes?
+          flag("agent_boxes")
+        end
+
+        def agent_boxes_why
+          return "the plug-in program #{@program.label} offers no provider" unless entry
+
+          said = entry["agent_boxes_why"].to_s.strip
+          said.empty? ? "the plug-in program #{@program.label} does not offer agent boxes (its hello for #{name} has no `agent_boxes: true`)" : said
+        end
+
+        def agent_unavailable
+          return agent_boxes_why unless agent_boxes?
+
+          ask("unavailable", { "for" => "agent" }, timeout: LOOK)["why"]
+        rescue Error => error
+          error.message
+        end
+
+        # A box for a job's agent: `make` with `purpose: "agent"` and the age it may not outlive; gembani never reserves room for it, keeps
+        # it or gives it to another job. The box's own user comes in the answer (`user`).
+        def make_agent(spec, max_age:)
+          answer = ask("make", { "spec" => Plugin.spec_of(spec), "reserved" => false, "spill" => false, "purpose" => "agent", "max_age" => max_age })
+          box = Box.new(self, answer["box"].to_s, answer["box_id"].to_s, @program.generation)
+          box.signature = spec.signature
+          box.user = answer["user"].to_s
+          box.made_by = answer["provider"].to_s
+          box.heard(answer)
+          box
+        end
+
+        def remove(id, parts: nil, network: nil)
+          ask("remove", { "box_id" => id.to_s })
+          true
+        rescue Error => error
+          @program.instance_variable_get(:@say)&.call("environments: #{name}: could not remove #{id}: #{error.message}")
+          false
+        end
+
         # The boxes that may wait for room before one goes to the overflow provider, as the program says it (nil: one wave).
         def overflow_queue
           return nil unless @role == :first && (hello = @program.offered)
@@ -7222,10 +7377,10 @@ module Gembani
           box.heard(box.ask("keep", { "spec" => Plugin.spec_of(spec), "provider" => name }))["kept"] == true
         end
 
-        def sweep
+        def sweep(except: [])
           return 0 unless entry
 
-          ask("sweep")["removed"].to_i
+          ask("sweep", except.empty? ? {} : { "except" => except.map(&:to_s) })["removed"].to_i
         rescue Error => error
           @program.instance_variable_get(:@say)&.call("environments: #{name}: the sweep did not finish: #{error.message}")
           0
@@ -7272,6 +7427,21 @@ module Gembani
 
           def id
             @id
+          end
+
+          # "uid:gid" of the box's own user (an agent box's `make` says it), and the name of the provider that really made it (an overflow's).
+          attr_accessor :user, :made_by
+
+          # The command line the program says runs `argv` in the box (an `exec` request): gembani runs it itself, so the agent's streams
+          # never go through the program's JSON lines.
+          def exec_command(argv, user: nil, dir: nil, env: {})
+            answer = ask("exec", { "argv" => argv.map(&:to_s), "user" => user, "dir" => dir, "env" => env.to_h.transform_keys(&:to_s).compact }, timeout: QUICK)
+            command = answer["command"]
+            unless command.is_a?(Array) && !command.empty? && command.all? { |word| word.is_a?(String) }
+              raise Failed, "the plug-in program #{@provider.program.label} answered `exec` with no command line (an array of strings)"
+            end
+
+            command
           end
 
           # What the program's answer has to say of the box (notes for the check's output, timings for its log); the answer.
@@ -7770,8 +7940,9 @@ module Gembani
       # The providers that were gembani's and are a program of their own now, gembani-cloud: a machine.env that still names
       # one is told, in plain words, what to set instead. Nothing falls back to another provider.
       MOVED = %w[digitalocean microvm].freeze
-      # Never given to a plug-in program: the machine's own credential for Factory.
-      WITHHELD = %w[GEMBANI_URL GEMBANI_TOKEN FACTORY_URL FACTORY_TOKEN].freeze
+      # Never given to a plug-in program: the machine's own credential for Factory, and the Claude token of agent boxes (it goes into the
+      # box of a job's agent, by gembani, and nowhere else).
+      WITHHELD = %w[GEMBANI_URL GEMBANI_TOKEN FACTORY_URL FACTORY_TOKEN GEMBANI_CLAUDE_TOKEN].freeze
 
       # The provider the machine's settings name (GEMBANI_ENVIRONMENTS: docker, or plugin with GEMBANI_ENVIRONMENTS_PLUGIN the
       # path of its program), as a Service; nil when none is switched on. `say` is told of a name this version has no
@@ -7822,6 +7993,930 @@ module Gembani
           given[name] = value if name.end_with?("TOKEN") || ENV[name].to_s.empty?
         end
         given
+      end
+    end
+
+    # Agents in boxes (GEMBANI_AGENT_BOXES): `gembani work` runs each job's agent CLI in a box made for that job, not on this
+    # machine. This machine stays the standing machine: it keeps the clones, the gh login and the machine token, and does every
+    # fetch, push and PR write as before. Paneyard's process backend starts `Wrapper` (through a script of the state directory,
+    # OwnPaneyard#write_agent_script!) in place of `claude`, with claude's own arguments, the job's worktree as its directory and its
+    # stream-json on stdin and stdout. The wrapper:
+    #   - makes a box through an Environments provider (a new box has no way out until a check starts in it, and the agent needs
+    #     Claude's API), from the environment of the job's repository named GEMBANI_AGENT_ENVIRONMENT (default `agent`), else
+    #     gembani's own image (sandbox/agent/Dockerfile);
+    #   - copies the worktree (no .git), the scratch and brief folders into it at the same paths, and makes a repository there
+    #     from a bundle of the worktree's branch;
+    #   - rewrites the job's MCP config for the box: Paneyard's address becomes a listener on 127.0.0.1 in the box, and each
+    #     request it hears goes back over that listener's own stdin and stdout (one `docker exec -i`) to be made of Paneyard here.
+    #     The box needs no network path to this machine. request_operator, a command of this machine, is carried the same way;
+    #   - before every tools/call that is not permission_prompt, brings the box's new commits and files home into the worktree, so
+    #     the handoff reads it as if the agent had worked there;
+    #   - runs claude in the box with stdin and stdout passed through. The box holds one credential: GEMBANI_CLAUDE_TOKEN, in a
+    #     0600 file of its user. Nothing of GitHub's, no machine token, no provider's credential.
+    # The boxes are a provider's, as a check's are: the built-in `docker`, or any plug-in program that offers agent boxes in its hello
+    # (docs/environment-plugins.md, "Agent boxes": it makes the box, and answers `exec` with the command line gembani runs itself, so
+    # the agent's streams never go through the program's JSON lines). gembani holds nothing of any one provider's.
+    # The box is removed by a reaper (a process of its own that waits for the wrapper to be gone), and, should that fail, by the
+    # machine agent's tidy: each box has a record in the state directory (its id, the wrapper's pid, when).
+    module AgentBoxes
+      PROVIDERS = %w[docker plugin].freeze
+      OFF = %w[off none false no 0].freeze
+      ENVIRONMENT = "agent"
+      # A box older than this is removed whatever its wrapper does (GEMBANI_AGENT_BOXES_MAX_AGE, seconds).
+      MAX_AGE = 6 * 3600
+      TIDY_EVERY = 120
+      IGNORED_MOST = 64 * 1024 * 1024
+      # A job that cannot be run in a box: said in plain words, and its session fails with them.
+      class Refused < StandardError; end
+
+      # The image gembani makes boxes from when the repository declares no environment of the name (sandbox/agent/Dockerfile,
+      # which a test holds to the same text): the tools a session needs and Claude Code, as an unprivileged user. No credential.
+      DOCKERFILE = <<~'DOCKERFILE'.freeze
+        # A box an agent's CLI runs in: the tools a session needs and Claude Code, as an unprivileged user. No credential.
+        FROM ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18
+        ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 TZ=Etc/UTC
+        RUN apt-get update && apt-get install -y --no-install-recommends ruby git curl ca-certificates tzdata tar xz-utils less procps \
+            && rm -rf /var/lib/apt/lists/*
+        RUN userdel -r ubuntu 2>/dev/null || true; useradd -m -u 1000 -s /bin/bash gembani
+        USER gembani
+        WORKDIR /home/gembani
+        ARG CLAUDE_VERSION=2.1.348
+        RUN curl -fsSL https://claude.ai/install.sh | bash -s "$CLAUDE_VERSION"
+        ENV PATH=/home/gembani/.local/bin:$PATH CLAUDE_CONFIG_DIR=/home/gembani/.claude
+        RUN mkdir -p ~/.claude
+      DOCKERFILE
+
+      # What GEMBANI_AGENT_BOXES, GEMBANI_CLAUDE_TOKEN and GEMBANI_AGENT_ENVIRONMENT say, read from machine.env only (as a provider's
+      # token is): `wanted` is what was asked for (nil: boxes are off), `provider` that when this version has it (docker, or plugin:
+      # the program GEMBANI_ENVIRONMENTS_PLUGIN names), `problem` why it cannot work as set, in plain words.
+      Choice = Struct.new(:wanted, :provider, :token, :environment, :problem, :max_age, :program, keyword_init: true) do
+        def on?
+          !wanted.nil?
+        end
+      end
+
+      def self.choice(settings)
+        saved = settings.read
+        wanted = saved["GEMBANI_AGENT_BOXES"].to_s.strip.downcase
+        return Choice.new if wanted.empty? || OFF.include?(wanted)
+
+        token = saved["GEMBANI_CLAUDE_TOKEN"].to_s.strip
+        program = settings.value("ENVIRONMENTS_PLUGIN").to_s.strip
+        problem = if !PROVIDERS.include?(wanted)
+          "GEMBANI_AGENT_BOXES=#{wanted} names no provider this version has (#{PROVIDERS.join(' and ')} are the ones; a provider of a cloud account is a plug-in program: " \
+            "GEMBANI_AGENT_BOXES=plugin and GEMBANI_ENVIRONMENTS_PLUGIN=<its path>)"
+        elsif wanted == "plugin" && program.empty?
+          "GEMBANI_AGENT_BOXES=plugin names no program: set GEMBANI_ENVIRONMENTS_PLUGIN to the path of the provider's program (gembani-cloud's bin/gembani-cloud, say)"
+        elsif token.empty?
+          "agent boxes are switched on (GEMBANI_AGENT_BOXES=#{wanted}) but this machine has no GEMBANI_CLAUDE_TOKEN: run `claude setup-token` once and put the token " \
+            "it prints in this machine's machine.env"
+        end
+        environment = saved["GEMBANI_AGENT_ENVIRONMENT"].to_s.strip
+        age = Integer(saved["GEMBANI_AGENT_BOXES_MAX_AGE"].to_s, exception: false)
+        Choice.new(wanted: wanted, provider: (wanted if PROVIDERS.include?(wanted)), token: token, problem: problem, program: (File.expand_path(program) unless program.empty?),
+                   environment: environment.empty? ? ENVIRONMENT : environment, max_age: [ age || MAX_AGE, 600 ].max)
+      end
+
+      # The directory of the agent's own state (machine.json's), where the boxes' records are kept.
+      def self.state
+        File.dirname(File.expand_path(Gembani.env("STATE") || Gembani.place(STATE_FILE)))
+      end
+
+      def self.records_directory
+        File.join(state, "agent-boxes")
+      end
+
+      # The owner of the boxes agents make: this machine's, with a tag of its own, so the sweep of the machine's environments
+      # (which removes what it does not hold) never takes one. It follows the checks directory and the instance, as the checks'
+      # owner does (MachineRole.box_owner): two instances on one computer never sweep each other's agent boxes.
+      def self.owner
+        "agent-#{MachineRole.box_owner(File.expand_path(Gembani.env('CHECKS') || Gembani.place(Checks::DIRECTORY)), Gembani.instance)}"
+      end
+
+      # The Environments provider the choice names (the one for checks is another, with another owner). A plug-in program is started
+      # here for this process alone, under the agent owner, and sweeps nothing when it is started again (a wrapper's boxes are not
+      # its to sweep: the tidy and the reaper know whose is whose).
+      def self.provider(choice, settings, say: ->(_) {})
+        return Environments::Docker.new(owner: owner) if choice.provider == "docker"
+
+        program = Environments::Plugin::Program.new(choice.program, owner: owner, state: state, environment: Environments.plugin_environment(settings), say: say,
+                                                    check_timeout: Checks::TIMEOUT, resweep: false)
+        Environments::Plugin.new(program)
+      end
+
+      # What agent boxes are on this machine now: `choice`, the `provider` (nil when there is none to ask), `problem` (why they cannot
+      # work as set, a provider that does not offer them included: the machine then says it cannot run jobs now, and a job's session
+      # that reaches it fails with those words). A machine whose settings say GEMBANI_AGENT_BOXES never runs an agent on the computer.
+      Look = Struct.new(:choice, :provider, :problem, keyword_init: true) do
+        # Switched on (working or not): Paneyard's process backend is given the wrapper.
+        def active?
+          choice.on?
+        end
+      end
+
+      def self.look(settings, say: ->(_) {}, provider: nil)
+        choice = choice(settings)
+        return Look.new(choice: choice) unless choice.on?
+        return Look.new(choice: choice, problem: choice.problem) if choice.problem
+
+        provider ||= provider(choice, settings, say: say)
+        if choice.provider == "plugin"
+          unless provider.program.offered
+            return Look.new(choice: choice, provider: provider, problem: provider.program.why || "the plug-in program #{provider.program.label} is not running")
+          end
+          return Look.new(choice: choice, provider: provider, problem: provider.agent_boxes_why) unless provider.agent_boxes?
+        end
+        Look.new(choice: choice, provider: provider)
+      end
+
+      # Why agents cannot run in boxes now, in plain words; nil when boxes are off, or work.
+      def self.problem(look)
+        return nil unless look.active?
+        return look.problem if look.problem
+
+        why = look.provider.agent_unavailable
+        why && "the #{look.provider.name} provider does not answer: #{why}"
+      end
+
+      # The provider's name when agents run in boxes and it works now (the capability `agent_boxes: { provider }`), else nil.
+      def self.working(look)
+        look.provider.name if look.active? && problem(look).nil?
+      end
+
+      # Why this machine cannot run a job now (the capability `jobs_unavailable`), in plain words; nil when it can, or agent boxes are not on.
+      def self.jobs_unavailable(look)
+        said = problem(look)
+        "this machine runs its jobs in boxes (GEMBANI_AGENT_BOXES=#{look.choice.wanted}) and never on the computer itself, and now: #{said}" if said
+      end
+
+      # What `work` and `status` say.
+      def self.lines(look)
+        return [] unless look.choice.on?
+
+        said = problem(look)
+        if said
+          [ "Agent boxes: #{said}. This machine reports that it cannot run jobs now, and a job's session that reaches it fails with those words; it never runs on this computer instead." ]
+        else
+          [ "Agent boxes: each job's agent runs in a #{look.provider.name} box made for it (the environment `#{look.choice.environment}` of its repository, else gembani's own image); " \
+            "this machine does every fetch, push and PR write as before." ]
+        end
+      end
+
+      # One record per box, a file of the state directory: { "kind", "id", "parts", "network", "pid", "made_at" }. Written before
+      # the box is made (with no id: something is being made), so what a wrapper made and lost is found.
+      class Records
+        def initialize(directory, clock: -> { Time.now.to_i })
+          @directory = directory
+          @clock = clock
+        end
+
+        def create(pid:, kind:, **more)
+          FileUtils.mkdir_p(@directory, mode: 0o700)
+          path = File.join(@directory, "#{pid}-#{SecureRandom.hex(3)}.json")
+          write(path, more.transform_keys(&:to_s).merge("kind" => kind, "id" => nil, "pid" => pid, "made_at" => @clock.call))
+          path
+        end
+
+        def update(path, fields)
+          write(path, read(path).merge(fields))
+        end
+
+        def read(path)
+          JSON.parse(File.read(path))
+        end
+
+        def remove(path)
+          FileUtils.rm_f(path)
+        end
+
+        def all
+          Dir[File.join(@directory, "*.json")].sort.filter_map do |path|
+            read(path).merge("path" => path)
+          rescue SystemCallError, JSON::ParserError
+            nil
+          end
+        end
+
+        private
+
+        def write(path, fields)
+          File.open("#{path}.tmp", File::WRONLY | File::CREAT | File::TRUNC, 0o600) { |out| out.write(JSON.generate(fields)) }
+          File.rename("#{path}.tmp", path)
+        end
+      end
+
+      # The record of the box of a run's agent (the run's id as the scratch folder is named), when one is left: { "name", "provider", "box",
+      # "ready_seconds" } is what a job's event says of where its agent ran, as a check's does.
+      def self.record_of(run)
+        wanted = OperatorRequests.sanitize(run)
+        Records.new(records_directory).all.find { |each| each["run"] == wanted && each["id"] }
+      end
+
+      def self.environment_of(run)
+        found = record_of(run)
+        return unless found && found["provider"]
+
+        { "name" => found["name"], "provider" => found["provider"], "box" => found["id"], "ready_seconds" => found["ready_seconds"] }.compact
+      end
+
+      # The directory of a wrapper's socket (made for it alone, in the temporary directory) goes with the box.
+      def self.remove_socket(path)
+        directory = File.dirname(path.to_s)
+        FileUtils.rm_rf(directory) if File.basename(path.to_s) == "s" && File.basename(directory).start_with?("gembani-")
+      end
+
+      def self.alive?(pid)
+        Process.kill(0, pid.to_i)
+        true
+      rescue Errno::ESRCH
+        false
+      rescue Errno::EPERM
+        true
+      end
+
+      # The machine agent's tidy, every turn (the second line: the reaper is the first): removes the boxes agents made whose wrapper
+      # is gone or that are past the age limit, whether or not a record of them is left. A box being made now (a record with no id)
+      # holds the tidy back, so it never takes it. The provider is asked to sweep everything of the agent owner except the ids of the
+      # boxes of live wrappers (a plug-in program removes what carries the owner's mark, local containers are found by their label).
+      class Tidy
+        def initialize(look:, say: ->(_) {}, clock: -> { Time.now.to_i }, every: TIDY_EVERY)
+          @look = look
+          @say = say
+          @clock = clock
+          @every = every
+        end
+
+        def tidy
+          return unless @look.active? && @look.provider && AgentBoxes.problem(@look).nil?
+
+          now = @clock.call
+          return if @last && now - @last < @every
+
+          @last = now
+          records = Records.new(AgentBoxes.records_directory, clock: @clock)
+          live, stale = records.all.partition { |each| AgentBoxes.alive?(each["pid"]) && now - each["made_at"].to_i < @look.choice.max_age }
+          return if live.any? { |each| each["id"].nil? }
+
+          found = @look.provider.sweep(except: live.flat_map { |each| Array(each["parts"] || each["id"]) }.map(&:to_s))
+          stale.each { |each| records.remove(each["path"]) }
+          @say.call("agent boxes: removed #{found} left over (their agent had ended)") if found.to_i.positive?
+        rescue StandardError => error
+          @say.call("agent boxes: the tidy did not finish (#{MachineRole.cut("#{error.class}: #{error.message}", 200)})")
+        end
+      end
+
+      # What the machine says of the boxes of agents (`environment_status`, with `for: "agent"`): the boxes of wrappers alive, from their records, laid over what the
+      # agents' provider says of what it holds (its status, when it answers one). The shape of Environments::Service, for Environments::Reading.
+      class StatusSource
+        def initialize(look, clock: -> { Time.now.to_i })
+          @look = look
+          @clock = clock
+        end
+
+        def status?
+          AgentBoxes.problem(@look).nil?
+        end
+
+        def status_now
+          now = @clock.call
+          held = Records.new(AgentBoxes.records_directory).all.select { |each| each["id"] && AgentBoxes.alive?(each["pid"]) && now - each["made_at"].to_i < @look.choice.max_age }.map do |each|
+            { "id" => each["id"], "environment" => (each["name"] || @look.choice.environment), "state" => "running", "since" => Time.at(each["made_at"].to_i).utc.iso8601, "for" => "agent" }
+          end
+          Environments::Status.report(@look.provider.name, (@look.provider.status? ? @look.provider.status : {}), held, { "made" => held.size })
+        end
+      end
+
+      # Both of a machine's providers in one report: the checks' (when it has them) and the agents' (their boxes added, `for: "agent"`).
+      class StatusReading
+        def initialize(checks, agents)
+          @checks = checks
+          @agents = agents
+        end
+
+        def call
+          theirs = @checks&.call
+          mine = @agents&.call
+          return theirs || mine unless theirs && mine
+
+          known = theirs.fetch("boxes", []).filter_map { |each| each["id"] }
+          theirs.merge("boxes" => theirs.fetch("boxes", []) + mine.fetch("boxes", []).reject { |each| known.include?(each["id"]) })
+        end
+      end
+
+      # The reaper: a process of its own (`gembani agent-box --reap <pid> <record>`, with a clean environment and `/` as its directory,
+      # or Paneyard would take it for something the job left running) that waits until the wrapper is gone, then removes its box.
+      def self.reap(pid, record, settings, out: $stdout, provider: nil)
+        out.sync = true
+        said = ->(text) { out.puts "#{Time.now.utc.strftime('%H:%M:%S')} #{text}" }
+        sleep 0.5 while alive?(pid)
+        records = Records.new(File.dirname(record))
+        found = records.read(record)
+        AgentBoxes.remove_socket(found["socket"])
+        return records.remove(record) if found["id"].nil?
+
+        provider ||= provider(choice(settings), settings, say: said)
+        if provider.remove(found["id"], parts: found["parts"], network: found["network"])
+          said.call("box #{found['id']} removed")
+          records.remove(record)
+        else
+          said.call("box #{found['id']} NOT removed: the machine agent's tidy tries again, or remove it by hand")
+        end
+      rescue SystemCallError, JSON::ParserError => error
+        said&.call("the reaper could not read #{record}: #{error.message}")
+      ensure
+        provider&.shutdown
+      end
+
+      # What `gembani agent-box` does: the wrapper, or (--reap) its reaper. Never prints on stdout, which is the agent's.
+      def self.main(arguments, settings)
+        return reap(arguments[1].to_i, arguments[2], settings) if arguments.first == "--reap"
+
+        Wrapper.new(arguments, settings: settings).run
+      end
+
+      # Runs one job's agent in a box (see the module's comment).
+      class Wrapper
+        KEPT = %w[authorization content-type accept mcp-session-id mcp-protocol-version].freeze
+        # A listener in the box: HTTP on 127.0.0.1 (a port the box chooses), each request given to the process that started it
+        # on its stdout as a line of JSON and answered by a line on its stdin.
+        RELAY = <<~'RUBY'.freeze
+          require "socket"
+          require "json"
+          server = TCPServer.new("127.0.0.1", 0)
+          $stdout.sync = true
+          waiting = {}
+          lock = Mutex.new
+          out = Mutex.new
+          count = 0
+          Thread.new do
+            $stdin.each_line do |line|
+              said = JSON.parse(line) rescue next
+              queue = lock.synchronize { waiting.delete(said["id"]) }
+              queue << said if queue
+            end
+            exit
+          end
+          puts JSON.generate("ready" => true, "port" => server.addr[1])
+          loop do
+            Thread.new(server.accept) do |socket|
+              begin
+                loop do
+                  first = socket.gets or break
+                  verb, path, = first.split(" ")
+                  headers = {}
+                  while (line = socket.gets) && line != "\r\n"
+                    name, value = line.split(":", 2)
+                    headers[name.strip.downcase] = value.to_s.strip
+                  end
+                  body = headers["content-length"] ? socket.read(headers["content-length"].to_i) : ""
+                  queue = Queue.new
+                  id = lock.synchronize { count += 1; waiting[count] = queue; count }
+                  out.synchronize { puts JSON.generate("id" => id, "verb" => verb, "path" => path, "headers" => headers, "body" => [body.to_s].pack("m0")) }
+                  answer = queue.pop
+                  bytes = answer["body"].to_s.unpack1("m")
+                  socket.write("HTTP/1.1 #{answer['status']} -\r\n" + answer["headers"].map { |name, value| "#{name}: #{value}\r\n" }.join +
+                               "content-length: #{bytes.bytesize}\r\nconnection: keep-alive\r\n\r\n")
+                  socket.write(bytes)
+                end
+              rescue StandardError
+                nil
+              ensure
+                socket.close rescue nil
+              end
+            end
+          end
+        RUBY
+
+        # A command of this machine's MCP servers carried into the box: `serve FILE` listens on 127.0.0.1 (its port written to FILE)
+        # and carries what a connection says to its own stdout and what comes on its stdin back to the connection (it is the one
+        # `docker exec -i` whose stdio is joined to the command here); `connect PORT` is the stdio server claude starts, which
+        # joins its own stdin and stdout to a connection.
+        PIPE = <<~'RUBY'.freeze
+          require "socket"
+          mode, argument = ARGV
+          if mode == "serve"
+            server = TCPServer.new("127.0.0.1", 0)
+            File.write("#{argument}.tmp", server.addr[1].to_s)
+            File.rename("#{argument}.tmp", argument)
+            $stdout.sync = true
+            current = nil
+            Thread.new do
+              while (data = ($stdin.readpartial(65_536) rescue nil))
+                (current.write(data) rescue nil)
+              end
+              exit
+            end
+            loop do
+              current = server.accept
+              while (data = (current.readpartial(65_536) rescue nil))
+                $stdout.write(data)
+              end
+              current.close rescue nil
+            end
+          else
+            socket = TCPSocket.new("127.0.0.1", argument.to_i)
+            $stdout.sync = true
+            Thread.new do
+              while (data = ($stdin.readpartial(65_536) rescue nil))
+                socket.write(data)
+              end
+              (socket.close_write rescue nil)
+            end
+            while (data = (socket.readpartial(65_536) rescue nil))
+              $stdout.write(data)
+            end
+          end
+        RUBY
+
+        # Prints, as one tar, what changed in the box's worktree since the commit given: the new commits as a bundle, the files that
+        # differ from HEAD or are untracked, and the names of those deleted.
+        SYNC = <<~'SH'.freeze
+          cd "$1" || exit 1
+          last=$2
+          stamp=$3
+          most=$4
+          S=$(mktemp -d) && mkdir "$S/.gembani-sync" && M=$S/.gembani-sync || exit 1
+          head=$(git rev-parse HEAD) || exit 1
+          echo "$head" > "$M/head"
+          git symbolic-ref -q --short HEAD > "$M/branch"
+          if [ "$head" != "$last" ]; then
+            git bundle create -q "$M/bundle" "$last..HEAD" 2> /dev/null || git bundle create -q "$M/bundle" HEAD || exit 1
+          fi
+          git diff -z --name-only --diff-filter=D HEAD > "$M/deleted"
+          git ls-files -z -o --exclude-standard > "$M/untracked"
+          { git diff -z --name-only --diff-filter=d HEAD; cat "$M/untracked"; } > "$S/list"
+          # Files git ignores that the job wrote (a report under tmp/, say), unless there is a great deal of them.
+          git ls-files -z -o -i --exclude-standard | xargs -0 -r sh -c 'for f; do [ -f "$f" ] && [ "$f" -nt "$0" ] && printf "%s\0" "$f"; done' "$stamp" > "$S/ignored"
+          size=$(xargs -0 -r du -cb < "$S/ignored" 2> /dev/null | tail -1 | cut -f1)
+          if [ "${size:-0}" -le "$most" ]; then cat "$S/ignored" >> "$S/list"; else echo "${size}" > "$M/ignored-left"; fi
+          tar -cf - -C "$S" .gembani-sync -C "$1" --null --no-recursion -T "$S/list"
+          status=$?
+          rm -rf "$S"
+          exit $status
+        SH
+
+        # One repository of the job: its worktree here (`dir`; `rel` from the job's directory, "." when the job has one worktree and
+        # starts in it), the commit the box's copy was last brought home from (`head`) and the files it had then (`untracked`).
+        Repo = Struct.new(:rel, :dir, :branch, :head, :untracked, :tmp, keyword_init: true)
+
+        # What the agent is told at the start of a session in a box (claude's --append-system-prompt): what a session on a machine
+        # has that this one has not.
+        TOLD = "This session runs in a box, not on the person's computer. There is no `gh` here and no GitHub login or token: the machine does every " \
+               "fetch, push and pull request write (use the Paneyard tools), and the repositories here have no remote. A session reopened after an " \
+               "end starts without its earlier conversation. Ignored files over 64 MiB stay behind when your work comes home; files you write are brought " \
+               "home before each Paneyard tool call and after your last message.".freeze
+
+        # `provider`: an Environments provider to make the box with, in place of the one the settings name.
+        def initialize(argv, settings:, env: ENV, provider: nil, program: File.realpath(__FILE__))
+          @argv = argv
+          @settings = settings
+          @env = env
+          @cwd = Dir.pwd
+          @program = program
+          @provider = provider
+          @tag = "gembani-agent-#{SecureRandom.hex(4)}"
+          @tmp = "/tmp/#{@tag}"
+          @sync = Mutex.new
+          @scratch = env["PANEYARD_SCRATCH"]
+          @run = File.basename(@scratch.to_s) unless @scratch.to_s.empty?
+          @dirs = [ env["PANEYARD_SCRATCH"], env["PANEYARD_BRIEF_DIR"] ].compact.uniq.select { |dir| File.directory?(dir) }
+          @dirs.reject! { |dir| @dirs.any? { |other| other != dir && dir.start_with?("#{other}/") } } # the brief folder is in the scratch folder
+          @inputs = []
+          @repos = []
+          @log = $stderr
+          @log.sync = true
+        end
+
+        def run
+          at = Time.now
+          # Paneyard ends a session by signalling its process group, and kills it soon after: nothing is done here but leaving.
+          # What the agent made came home before its last call to Paneyard, and the reaper removes the box.
+          %w[TERM INT HUP].each { |signal| trap(signal) { exit!(143) } }
+          choice = AgentBoxes.choice(@settings)
+          raise Refused, choice.problem || "agent boxes are not switched on (GEMBANI_AGENT_BOXES): this agent is not run on the computer instead" unless choice.on? && !choice.problem
+          raise Refused, "this job's agent is not claude (its arguments have no --mcp-config): jobs in boxes run claude only, so a codex or opencode job was not run, here or anywhere" unless @argv.include?("--mcp-config")
+
+          @repos = repositories
+          spec = specification(choice)
+          @provider ||= AgentBoxes.provider(choice, @settings, say: method(:say))
+          why = @provider.agent_unavailable
+          raise Refused, "the #{@provider.name} provider does not answer: #{why}" if why
+
+          make(choice, spec, at)
+          say "box #{@box.id} made in #{(Time.now - at).round(1)} s"
+          at = Time.now
+          check_tools
+          push(choice)
+          say "#{@repos.map(&:rel).join(', ')}, scratch, brief#{" and #{@inputs.size} input director#{@inputs.size == 1 ? 'y' : 'ies'}" unless @inputs.empty?} copied in in #{(Time.now - at).round(1)} s"
+          relay
+          secrets
+          status = agent
+          say "the agent ended (#{status})"
+          finish(status)
+        rescue Refused, Environments::Error => error
+          say error.message
+          $stderr.puts "gembani agent box: #{error.message}"
+          finish(70)
+        rescue StandardError => error
+          say "#{error.class}: #{error.message}\n  #{error.backtrace.first(6).join("\n  ")}"
+          $stderr.puts "gembani agent box: #{error.message}"
+          finish(70)
+        end
+
+        private
+
+        def say(text)
+          @log.puts "#{Time.now.utc.strftime('%H:%M:%S')} agent box: #{text}"
+        end
+
+        def inside(*argv, user: nil, dir: nil, env: {})
+          @box.exec_command(argv, user: user, dir: dir, env: env)
+        end
+
+        def sh!(what, script, *arguments, user: nil, input: nil)
+          out, err, status = Open3.capture3(*inside("sh", "-c", script, "sh", *arguments, user: user), stdin_data: input.to_s, binmode: true)
+          raise Refused, "#{what}: #{(err.empty? ? out : err).strip[0, 600]}" unless status.success?
+
+          out
+        end
+
+        def local!(what, *command, dir: @cwd, input: nil)
+          out, err, status = Open3.capture3(*command, chdir: dir, stdin_data: input.to_s, binmode: true)
+          raise Refused, "#{what}: #{(err.empty? ? out : err).strip[0, 600]}" unless status.success?
+
+          out
+        end
+
+        # The job's repositories: its one worktree (the job starts in it), or a worktree of each in the job directory it starts in
+        # (a job of a project of several repositories). Each goes into the box at the same path.
+        def repositories
+          return [ Repo.new(rel: ".", dir: @cwd) ] if File.exist?(File.join(@cwd, ".git"))
+
+          found = Dir.children(@cwd).sort.map { |name| File.join(@cwd, name) }.select { |dir| File.directory?(dir) && File.exist?(File.join(dir, ".git")) }
+          raise Refused, "#{@cwd} is neither a worktree nor a job directory with a worktree of each repository in it: there is nothing to copy into a box" if found.empty?
+
+          found.map { |dir| Repo.new(rel: File.basename(dir), dir: dir) }
+        end
+
+        def set?
+          @repos.size > 1 || @repos.first.rel != "."
+        end
+
+        # The repository whose environment gives the image: the only worktree, else the job's primary (the brief names it).
+        def primary
+          return @repos.first unless set?
+
+          prompt = File.join(File.dirname(File.dirname(@scratch.to_s)), @run.to_s, "prompt.txt")
+          named = (File.read(prompt)[/^- `([^`\n]+)` \(primary\)/, 1] rescue nil)
+          @repos.find { |each| each.rel == named }
+        end
+
+        # The image: the environment of the job's (primary) repository (factory.yml on origin's base, read in the machine's clone, as a check's
+        # is) the settings name, else gembani's own, and the session's log says which.
+        def specification(choice)
+          main = primary
+          return own_image("the job's primary repository is not named in its brief, so there is no factory.yml to read an environment from") unless main
+
+          common = Open3.capture2("git", "rev-parse", "--path-format=absolute", "--git-common-dir", chdir: main.dir).first.strip
+          repository = File.basename(File.dirname(common)).sub(/\.git\z/, "")
+          base, = Open3.capture2("git", "--git-dir=#{common}", "symbolic-ref", "-q", "refs/remotes/origin/HEAD", err: File::NULL)
+          base = base.strip.start_with?("refs/remotes/origin/") ? base.strip : "refs/remotes/origin/main"
+          read = lambda do |path|
+            out, status = Open3.capture2("git", "--git-dir=#{common}", "cat-file", "blob", "#{base}:#{path}", err: File::NULL)
+            status.success? ? out : nil
+          end
+          document = begin
+            require "yaml"
+            YAML.safe_load(read.call(Repositories::COMMANDS_FILE).to_s)
+          rescue Psych::Exception
+            nil
+          end
+          declared = document.is_a?(Hash) ? document["environments"] : nil
+          if declared.is_a?(Hash) && declared.key?(choice.environment)
+            spec = Environments.resolve(declared, choice.environment, read: read, repository: repository)
+            say "image: the environment #{choice.environment} of #{repository}'s #{Repositories::COMMANDS_FILE} (#{spec.path})#{" with #{spec.with.join(', ')} beside it" unless spec.with.empty?}"
+            spec
+          else
+            own_image("#{repository}'s #{Repositories::COMMANDS_FILE} on origin's base declares no environment named #{choice.environment}", repository)
+          end
+        rescue Environments::Refused => error
+          raise Refused, "the environment #{choice.environment} for this job's agent: #{error.message}"
+        end
+
+        def own_image(why, repository = "")
+          say "image: gembani's own (sandbox/agent/Dockerfile): #{why}"
+          Environments::Spec.new(name: ENVIRONMENT, dockerfile: DOCKERFILE, path: "sandbox/agent/Dockerfile", with: [], cpus: 2, memory: 4,
+                                 repository: repository, context: {}, prepare_from: {})
+        end
+
+        def make(choice, spec, began)
+          @records = Records.new(AgentBoxes.records_directory)
+          @record = @records.create(pid: Process.pid, kind: choice.provider, "run" => @run, "cwd" => @cwd, "repositories" => @repos.map(&:rel), "name" => spec.name)
+          @box = @provider.make_agent(spec, max_age: choice.max_age)
+          @records.update(@record, "id" => @box.id.to_s)
+          reaper
+          # A new box is on a network with no way out until a check starts in it: the agent needs Claude's API. The environment's
+          # `with` images (a database beside the box) are started here.
+          @box.start_check("agent", with: spec.with)
+          made_by = @box.respond_to?(:made_by) && !@box.made_by.to_s.empty? ? @box.made_by.to_s : @provider.name
+          @records.update(@record, "parts" => (@box.parts if @box.respond_to?(:parts)), "network" => (@box.network if @box.respond_to?(:network)),
+                                   "provider" => made_by, "ready_seconds" => (Time.now - began).round(3))
+          @box.notes.each { |note| say(note) }
+        end
+
+        # A process of its own that outlives this one, however it ends (Paneyard kills a session's group), and then removes the box.
+        # It has none of the job's environment and is not in its folders.
+        def reaper
+          log = File.join(File.dirname(@record), "reaper.log")
+          environment = { "PATH" => @env["PATH"], "HOME" => @env["HOME"], "GEMBANI_ENV" => @settings.file, "GEMBANI_INSTANCE" => @env["GEMBANI_INSTANCE"],
+                          "GEMBANI_STATE" => @env["GEMBANI_STATE"], "GEMBANI_CHECKS" => @env["GEMBANI_CHECKS"] }.compact
+          pid = Process.spawn(environment, RbConfig.ruby, @program, "agent-box", "--reap", Process.pid.to_s, @record,
+                              unsetenv_others: true, pgroup: true, chdir: "/", in: File::NULL, out: [ log, "a" ], err: [ log, "a" ])
+          Process.detach(pid)
+        end
+
+        # The image must have what a session runs on: said before anything is copied.
+        def check_tools
+          missing = sh!("could not look in the box", 'for tool in claude git ruby tar; do command -v "$tool" > /dev/null 2>&1 || echo "$tool"; done').split
+          return if missing.empty?
+
+          raise Refused, "the box's image has no #{missing.join(', ')}: an agent's box needs claude, git, ruby and tar; " \
+                         "the environment's Dockerfile must install them, or the repository declares no environment of that name and gembani's own image is used"
+        end
+
+        # tar of a local directory into the same path in the box.
+        def copy_in(dir, exclude: [])
+          sh!("could not make #{dir} in the box", 'mkdir -p "$1" && chown "$2" "$1"', dir, @box.user, user: "0")
+          read, write = IO.pipe
+          packing = Process.spawn("tar", "-C", dir, *exclude.map { |each| "--exclude=#{each}" }, "-cf", "-", ".", out: write)
+          write.close
+          taking = Process.spawn(*inside("tar", "-C", dir, "--no-same-owner", "-xf", "-"), in: read)
+          read.close
+          [ packing, taking ].each do |pid|
+            Process.wait(pid)
+            raise Refused, "could not copy #{dir} into the box" unless $?.success?
+          end
+        end
+
+        # The machine's directories of input files and checkouts (<repos>/inputs/<key>) that the brief names, each at the path it names. A
+        # checkout goes without its .git (it borrows objects from the machine's own clone); none comes home.
+        def input_directories
+          root = File.expand_path(Gembani.env("REPOS") || Gembani.place(Repositories::DIRECTORY))
+          pattern = %r{#{Regexp.escape(File.join(root, 'inputs'))}/run-\d+}
+          texts = [ File.join(File.dirname(File.dirname(@scratch.to_s)), @run.to_s, "prompt.txt") ]
+          texts += Dir.glob(File.join(@env["PANEYARD_BRIEF_DIR"].to_s, "**", "*")).select { |file| File.file?(file) } if @env["PANEYARD_BRIEF_DIR"]
+          texts.flat_map { |file| (File.read(file, mode: "rb").scan(pattern) rescue []) }.uniq.select { |dir| File.directory?(dir) }
+        end
+
+        def push(choice)
+          sh!("could not make a place in the box", 'mkdir -p "$1" && chown "$2" "$1" && chmod 700 "$1"', @tmp, @box.user, user: "0")
+          copy_in(@cwd, exclude: @repos.map { |repo| repo.rel == "." ? "./.git" : "./#{repo.rel}/.git" })
+          @dirs.each { |dir| copy_in(dir) }
+          @inputs = input_directories
+          @inputs.each { |dir| copy_in(dir, exclude: [ ".git" ]) }
+          @repos.each_with_index { |repo, index| push_repository(repo, index) }
+          sh!("could not mark the start in the box", 'touch "$1/start"', @tmp)
+          # The one credential of the box: a file of its user's, written from stdin (never an argument, never a log).
+          sh!("could not give the box its settings", 'umask 077; cat > "$HOME/.agent.env"', input: "CLAUDE_CODE_OAUTH_TOKEN=#{choice.token}\n")
+          sh!("could not put the listener in the box", 'cat > "$1"', "#{@tmp}/relay.rb", input: RELAY)
+          sh!("could not put the listener in the box", 'cat > "$1"', "#{@tmp}/pipe.rb", input: PIPE)
+          config
+        end
+
+        # The repository's branch as a bundle (each from its own, at its own commit): cloned in the box under the worktree's files,
+        # with no remote.
+        def push_repository(repo, index)
+          repo.head = local!("#{repo.rel}: the worktree has no commit", "git", "rev-parse", "HEAD", dir: repo.dir).strip
+          repo.branch = local!("#{repo.rel}: the worktree is on no branch", "git", "symbolic-ref", "--short", "HEAD", dir: repo.dir).strip
+          repo.untracked = []
+          repo.tmp = "#{@tmp}/r#{index}"
+          Dir.mktmpdir("gembani-box") do |tmp|
+            bundle = File.join(tmp, "repository.bundle")
+            local!("#{repo.rel}: could not bundle the worktree's branch", "git", "bundle", "create", "-q", bundle, repo.branch, dir: repo.dir)
+            sh!("could not make a place in the box", 'mkdir -p "$1"', repo.tmp)
+            sh!("#{repo.rel}: could not copy the repository into the box", 'cat > "$1"', "#{repo.tmp}/repository.bundle", input: File.binread(bundle))
+          end
+          identity = %w[user.name user.email].to_h { |key| [ key, Open3.capture2("git", "config", key, chdir: repo.dir).first.strip ] }
+          sh!("#{repo.rel}: could not make the repository in the box", <<~'SH', repo.dir, repo.branch, identity["user.name"], identity["user.email"], repo.tmp)
+            cd "$1" || exit 1
+            git clone -q --no-checkout -b "$2" "$5/repository.bundle" "$5/repository" && mv "$5/repository/.git" .git && rm -rf "$5/repository" "$5/repository.bundle" || exit 1
+            git reset -q && git remote remove origin
+            [ -z "$3" ] || git config user.name "$3"
+            [ -z "$4" ] || git config user.email "$4"
+          SH
+        end
+
+        # The job's MCP config with Paneyard's address replaced by the listener's in the box, and every server that is a command of
+        # this machine (gembani's own `mcp`, request_operator, the job's extra servers) carried there. A server that is neither is left
+        # out, and said (in the session's log, and to the agent).
+        def config
+          at = @argv.index("--mcp-config") or return
+          path = @argv[at + 1]
+          read = JSON.parse(File.read(path))
+          servers = read["mcpServers"] || {}
+          paneyard = servers["paneyard"]
+          @paneyard = URI(paneyard.fetch("url")) if paneyard
+          there = {}
+          if paneyard
+            start_listener
+            there["paneyard"] = paneyard.merge("url" => "http://127.0.0.1:#{@port}#{@paneyard.path}")
+          end
+          @left = []
+          servers.each do |name, server|
+            next if name == "paneyard"
+
+            if server["command"]
+              there[name] = carry(name, server)
+            else
+              @left << name
+            end
+          end
+          say "not in the box: MCP server#{'s' if @left.size > 1} #{@left.join(', ')} (not a command of this machine, and not Paneyard's)" unless @left.empty?
+          sh!("could not write the MCP config in the box", 'mkdir -p "$(dirname "$1")" && umask 077 && cat > "$1" && chown "$2" "$1"', path, @box.user,
+              user: "0", input: JSON.pretty_generate(read.merge("mcpServers" => there)))
+        rescue Errno::ENOENT, JSON::ParserError, KeyError => error
+          raise Refused, "the job's MCP config could not be read (#{error.message}): its agent would run without Paneyard's tools"
+        end
+
+        def start_listener
+          @relay_in, @relay_out, = Open3.popen2(*inside("ruby", "#{@tmp}/relay.rb"))
+          ready = (JSON.parse(@relay_out.gets.to_s) rescue {})
+          raise Refused, "the listener in the box did not start" unless ready["ready"]
+
+          @port = ready["port"]
+        end
+
+        # A command of this machine (request_operator, gembani's own mcp, an extra server): started here, its stdin and stdout joined to one more
+        # `docker exec -i` that serves a port in the box, which a small stdio server of the same name in the box's MCP config connects to.
+        def carry(name, server)
+          file = "#{@tmp}/#{name.gsub(/[^A-Za-z0-9_.-]/, '_')}.port"
+          stdin, stdout, = Open3.popen2(*inside("ruby", "#{@tmp}/pipe.rb", "serve", file))
+          port = ""
+          100.times do
+            port = sh!("could not look in the box", 'cat "$1" 2> /dev/null; true', file).strip
+            break unless port.empty?
+
+            sleep 0.1
+          end
+          raise Refused, "the stdio server #{name} could not be carried into the box" if port.empty?
+
+          pid = Process.spawn(@env.to_h.merge(server["env"].to_h.transform_values(&:to_s)), server["command"], *Array(server["args"]), in: stdout, out: stdin, err: @log)
+          (@carried ||= []) << pid
+          stdout.close
+          stdin.close
+          Process.detach(pid)
+          { "command" => "ruby", "args" => [ "#{@tmp}/pipe.rb", "connect", port ] }.merge(server.slice("timeout"))
+        end
+
+        # This side of the listener: each request it hears is made of Paneyard here and answered.
+        def relay
+          return unless @relay_out
+
+          write = Mutex.new
+          Thread.new do
+            @relay_out.each_line do |line|
+              asked = (JSON.parse(line) rescue next)
+              Thread.new do
+                answer = answer(asked)
+                write.synchronize { @relay_in.puts(JSON.generate(answer.merge("id" => asked["id"]))) }
+              rescue StandardError => error
+                say "relay: #{error.class}: #{error.message}"
+                (write.synchronize { @relay_in.puts(JSON.generate("id" => asked["id"], "status" => 502, "headers" => {}, "body" => "")) } rescue nil)
+              end
+            end
+          end
+        end
+
+        def answer(asked)
+          body = asked["body"].to_s.unpack1("m")
+          # A stream of the server's own messages: Paneyard's endpoint has none.
+          return { "status" => 405, "headers" => { "allow" => "POST" }, "body" => "" } if asked["verb"] == "GET"
+
+          call = (JSON.parse(body) rescue nil)
+          tool = call.dig("params", "name") if call.is_a?(Hash) && call["method"] == "tools/call"
+          if tool && tool != "permission_prompt"
+            say "the agent calls #{tool}: bringing its work home first"
+            pull
+          end
+          request = Net::HTTP.const_get(asked["verb"].capitalize).new(asked["path"])
+          asked["headers"].slice(*KEPT).each { |name, value| request[name] = value }
+          request.body = body unless body.empty?
+          said = Net::HTTP.start(@paneyard.host, @paneyard.port, read_timeout: 600) { |http| http.request(request) }
+          headers = { "content-type" => said["content-type"], "mcp-session-id" => said["mcp-session-id"] }.compact
+          { "status" => said.code.to_i, "headers" => headers, "body" => [said.body.to_s].pack("m0") }
+        end
+
+        # A secret the machine agent delivers (the operator's, for a request_operator call that asked for one) goes into the box over the
+        # provider's exec, by this process, which holds the box: the agent listens on a socket of the state directory (owner only), is told a
+        # path and the secret, and writes the file. It is never an argument, a log, a record or a file of this side.
+        def secrets
+          # A directory of its own (owner only) with a short path: a socket's path may be 108 bytes at most.
+          @socket_dir = Dir.mktmpdir("gembani-", Dir.exist?("/tmp") ? "/tmp" : Dir.tmpdir)
+          path = File.join(@socket_dir, "s")
+          @secret_socket = UNIXServer.new(path)
+          File.chmod(0o600, path)
+          @records.update(@record, "socket" => path)
+          Thread.new do
+            loop do
+              connection = @secret_socket.accept
+              Thread.new(connection) { |each| take_secret(each) }
+            end
+          rescue StandardError
+            nil
+          end
+        rescue SystemCallError, ArgumentError => error
+          say "the operator's secrets cannot reach this box (no socket: #{error.message})"
+        end
+
+        def take_secret(connection)
+          asked = JSON.parse(connection.gets.to_s)
+          path = asked["path"].to_s
+          secret = asked["secret"].to_s
+          inside_job = path.start_with?("/") && !path.split("/").include?("..") && (@repos.map(&:dir) + [ @cwd ]).any? { |dir| path.start_with?("#{dir}/") }
+          raise Refused, "#{path.inspect} is not a file of this job's worktrees" unless inside_job && !secret.empty?
+
+          sh!("could not write the file in the box", 'umask 077; mkdir -p "$(dirname "$1")" && cat > "$1.tmp" && chown "$2" "$1.tmp" && mv "$1.tmp" "$1"', path, @box.user,
+              user: "0", input: secret)
+          connection.puts JSON.generate("ok" => true)
+          say "a secret was written to #{path} in the box"
+        rescue StandardError => error
+          (connection.puts JSON.generate("ok" => false, "why" => MachineRole.cut(error.message.to_s, 300)) rescue nil)
+        ensure
+          connection.close rescue nil
+        end
+
+        # The box's commits and files, brought into each worktree here; then the scratch and brief folders.
+        def pull
+          @sync.synchronize do
+            at = Time.now
+            @repos.each { |repo| pull_repository(repo) }
+            @dirs.each do |dir|
+              packed = sh!("could not pack #{dir} in the box", 'tar -C "$1" -cf - .', dir)
+              local!("could not unpack #{dir}", "tar", "-C", dir, "-xf", "-", dir: dir, input: packed)
+            end
+            say "work brought home in #{(Time.now - at).round(1)} s (#{@repos.map { |repo| "#{repo.rel} #{repo.head[0, 12]}" }.join(', ')})"
+          end
+        end
+
+        def pull_repository(repo)
+          Dir.mktmpdir("gembani-box") do |tmp|
+            packed = sh!("could not pack the box's work in #{repo.rel}", SYNC, repo.dir, repo.head, "#{@tmp}/start", IGNORED_MOST.to_s)
+            local!("could not unpack the box's work", "tar", "-C", tmp, "-xf", "-", dir: tmp, input: packed)
+            meta = File.join(tmp, ".gembani-sync")
+            head = File.read(File.join(meta, "head")).strip
+            if head != repo.head
+              local!("#{repo.rel}: could not take the box's commits", "git", "fetch", "-q", File.join(meta, "bundle"), "HEAD", dir: repo.dir)
+              repo.head = head
+            end
+            local!("#{repo.rel}: could not move the worktree to the box's commit", "git", "reset", "-q", "--hard", head, dir: repo.dir)
+            untracked = File.read(File.join(meta, "untracked")).split("\0")
+            gone = File.read(File.join(meta, "deleted")).split("\0") + (repo.untracked - untracked)
+            gone.each { |name| FileUtils.rm_f(File.join(repo.dir, name)) if inside?(repo, name) }
+            repo.untracked = untracked
+            say "#{repo.rel}: ignored files left in the box (over #{IGNORED_MOST / 1024 / 1024} MiB): #{File.read(File.join(meta, 'ignored-left')).strip} bytes of them" if File.exist?(File.join(meta, "ignored-left"))
+            FileUtils.rm_rf(meta)
+            local!("#{repo.rel}: could not copy the box's files into the worktree", "cp", "-a", "#{tmp}/.", repo.dir) unless Dir.empty?(tmp)
+          end
+        end
+
+        def inside?(repo, name)
+          File.expand_path(name, repo.dir).start_with?("#{repo.dir}/")
+        end
+
+        # claude in the box, this process's stdin and stdout its own. Nothing of an earlier conversation is in a new box: `--resume` is left out,
+        # and the agent is told what a box lacks.
+        def agent
+          passed = %w[TMPDIR PANEYARD_SCRATCH PANEYARD_BRIEF_DIR LANG LC_ALL].to_h { |name| [ name, @env[name] ] }
+          arguments = @argv.dup
+          if (at = arguments.index("--resume"))
+            say "a reopened session starts without its earlier conversation (--resume #{arguments[at + 1]} left out)"
+            arguments.slice!(at, 2)
+          end
+          told = TOLD
+          told += " MCP servers not available here: #{@left.join(', ')}." unless @left.to_a.empty?
+          say "told to the agent: #{told}"
+          command = inside("sh", "-c", 'set -a; . "$HOME/.agent.env"; set +a; exec claude "$@"', "sh", *arguments, "--append-system-prompt", told, dir: @cwd, env: passed)
+          @agent = Process.spawn(*command, in: $stdin, out: $stdout, err: $stderr)
+          Process.wait(@agent)
+          $?.exitstatus || 1
+        end
+
+        def finish(status)
+          if @box && @repos.all?(&:head) && @repos.all? { |repo| Dir.exist?(repo.dir) }
+            begin
+              pull
+            rescue StandardError => error
+              say "the last look at the box failed: #{error.message}"
+            end
+          end
+          Array(@carried).each do |pid|
+            Process.kill("TERM", pid)
+          rescue SystemCallError
+            nil
+          end
+          FileUtils.rm_rf(@socket_dir) if @socket_dir
+          exit!(status)
+        end
       end
     end
 
@@ -8320,9 +9415,12 @@ module Gembani
              "or to a file in this job's own workspace (kind workspace_file, with path); not to a host path outside the workspace, " \
              "an environment variable, a command line or another job's container"
 
-      def initialize(paneyard: nil, docker: "docker")
+      # `boxes`: this machine runs its jobs' agents in boxes (AgentBoxes): a job has no container of its own on this machine, and a file in its
+      # workspace is written in its box, over the provider's exec, by the wrapper that holds the box.
+      def initialize(paneyard: nil, docker: "docker", boxes: false)
         @paneyard = paneyard
         @docker = docker
+        @boxes = boxes
       end
 
       # The destination as the job named it, made plain and checked: a Hash with the kind, the container and the
@@ -8336,6 +9434,8 @@ module Gembani
 
         path = destination["path"]
         raise Refused, "secret_destination needs a path: text of at most 500 characters, with no line break" unless path.is_a?(String) && !path.empty? && path.length <= 500 && !path.match?(/[\0\r\n]/)
+
+        raise Refused, "this job's agent runs in a box: a secret can go only to a file in its workspace (kind workspace_file, with path), written in the box" if @boxes && kind == "container_file"
 
         if kind == "container_file"
           container = destination["container"]
@@ -8360,6 +9460,8 @@ module Gembani
 
       # Writes the secret once. Raises Failed, saying why, without the secret.
       def deliver(destination, secret, run_id:, run:, workspace:)
+        return deliver_in_box(destination, secret, run_id: run_id, workspace: workspace) if @boxes
+
         if destination["kind"] == "container_file"
           begin
             inspect_container(destination["container"], run)
@@ -8384,6 +9486,26 @@ module Gembani
       end
 
       private
+
+      # The secret goes to the wrapper that holds the job's box (a socket of the state directory, owner only), which writes the file in the box.
+      def deliver_in_box(destination, secret, run_id:, workspace:)
+        path = begin
+          inside_workspace(destination["path"], run_id, workspace)
+        rescue Refused => error
+          raise Failed, error.message
+        end
+        record = AgentBoxes.record_of(run_id)
+        raise Failed, "this job's box is gone (its agent has ended): the secret was not delivered" unless record && record["socket"]
+
+        answer = UNIXSocket.open(record["socket"]) do |connection|
+          connection.puts JSON.generate("path" => path, "secret" => secret)
+          connection.close_write
+          JSON.parse(connection.gets.to_s)
+        end
+        raise Failed, "the box could not write the file: #{MachineRole.cut(answer['why'].to_s, 300)}" unless answer["ok"]
+      rescue SystemCallError, JSON::ParserError, IOError
+        raise Failed, "the job's box did not answer: the secret was not delivered"
+      end
 
       # Running, and carrying this job's label.
       def inspect_container(container, run)
@@ -9051,11 +10173,13 @@ module Gembani
       # `disk`: how much room there is ({ "free", "size" } in bytes, or nil), told to the
       # server with each call in. `repositories` and `checks`: the machine's clones and its
       # checks, when it keeps them (nil: it keeps none, and says it looked at none).
-      # `trials`: the copies of factory.yml kept for trial runs, whose old ones it removes.
+      # `trials`: the copies of factory.yml kept for trial runs, whose old ones it removes. `agent_boxes`: removes the boxes of
+      # agents that ended (AgentBoxes::Tidy; nil: none).
       # `movement`: when `work` runs this agent (Movement; nil: it does not move). Once it finds a
       # newer gembani it takes no more work, and `run` returns :move as soon as nothing it started runs.
       def initialize(server:, state:, worker: Worker.new, repositories: nil, checks: nil, capabilities: -> { Capabilities.discover },
-                     disk: -> { nil }, host: -> { {} }, environment_status: -> { nil }, log: ->(line) { puts line }, trials: nil, movement: nil, operator: nil)
+                     disk: -> { nil }, host: -> { {} }, environment_status: -> { nil }, log: ->(line) { puts line }, trials: nil, movement: nil, operator: nil, agent_boxes: nil)
+        @agent_boxes = agent_boxes
         @operator = operator
         @environment_status = environment_status
         @operator.emit = method(:emit) if @operator
@@ -9094,6 +10218,7 @@ module Gembani
         look_for_newer
         report_capabilities
         @checks&.tidy
+        @agent_boxes&.tidy
         flush
         @operator&.collect # before the commands: an answer may be handed out for a request just made
         # Once it will move it still calls in every turn (a cancel, an answer for a job that waits, a stop for a check are
@@ -9345,12 +10470,16 @@ module Gembani
           end
           entry.delete("unread")
           entry["model"] = run["actualModel"] if run["actualModel"]
+          # Where its agent ran, once it has a box (AgentBoxes): kept here, the box's record goes with the box.
+          if @agent_boxes && !entry["environment"] && (where = AgentBoxes.environment_of(run_id))
+            entry["environment"] = where
+          end
           over = TERMINAL.include?(run["status"])
           upload(entry, run) if over && !entry["uploaded"]
-          digest = Digest::SHA256.hexdigest(JSON.generate(stable(run)))
+          digest = Digest::SHA256.hexdigest(JSON.generate(entry["environment"] ? [ stable(run), entry["environment"] ] : stable(run)))
           if digest != entry["digest"]
             entry["digest"] = digest
-            emit("job", { "run" => run })
+            emit("job", { "run" => run, "environment" => entry["environment"] }.compact)
             outcome = run["session"].is_a?(Hash) ? run["session"]["outcome"] : nil
             say("#{run_id}: #{run['status']}#{" (#{outcome})" if outcome}")
           end
@@ -9452,18 +10581,28 @@ module Gembani
         out.puts "machine: checks that name an environment run in #{environments.name} boxes (#{environments.unavailable || 'it answers'})#{"; removed #{found} left over from before" if found.positive?}"
       end
       checks = Checks.new(root: checks_root, environments: environments)
+      # Agent boxes (GEMBANI_AGENT_BOXES): the provider this process asks (the capability, the tidy), and what the machine's log says of them.
+      agent_look = AgentBoxes.look(settings, say: say)
+      AgentBoxes.lines(agent_look).each { |line| out.puts "machine: #{line}" }
+      boxes_need_own = "agent boxes need gembani's own Paneyard (`#{PROGRAM} work`): a Paneyard of another kind would run the agent on this computer" if agent_look.active? && !bundled
+      out.puts "machine: #{boxes_need_own}; jobs are not run" if boxes_need_own
+      agent_boxes = AgentBoxes::Tidy.new(look: agent_look, say: say) if agent_look.active?
       trials = Trials.new
       server = ServerClient.new(url: settings.url, token: settings.token)
       movement.paneyard = Paneyard.new(url: paneyard_url, timeout: 10) if movement && bundled && paneyard_url
-      operator = OperatorRequests.new(state: state, log: say, secrets: OperatorSecrets.new(paneyard: Paneyard.new(url: paneyard_url, timeout: 10)))
+      operator = OperatorRequests.new(state: state, log: say, secrets: OperatorSecrets.new(paneyard: Paneyard.new(url: paneyard_url, timeout: 10), boxes: agent_look.active?))
       worker = Worker.new(paneyard: Paneyard.new(url: paneyard_url, timeout: 30), repositories: repositories, checks: checks, workspaces: workspaces,
                           bundled: !bundled.nil?, before: before, trials: trials, server: server, operator: operator)
       Agent.new(server: server, state: state, worker: worker, repositories: repositories, checks: checks,
-                capabilities: -> { Capabilities.discover(paneyard: Paneyard.new(url: paneyard_url, timeout: 5), bundled: bundled, environments: environments) },
+                capabilities: -> { Capabilities.discover(paneyard: Paneyard.new(url: paneyard_url, timeout: 5), bundled: bundled, environments: environments, agent_boxes: (AgentBoxes.working(agent_look) if bundled),
+                                                              jobs_unavailable: (boxes_need_own || AgentBoxes.jobs_unavailable(agent_look))) },
                 disk: -> { Disk.measure(state_file) }, host: -> { Host.load_report },
-                environment_status: (environments ? Environments::Reading.new(environments) : -> { nil }), log: ->(line) { out.puts line }, trials: trials, movement: movement, operator: operator).run
+                environment_status: AgentBoxes::StatusReading.new((Environments::Reading.new(environments) if environments),
+                                                                                  (Environments::Reading.new(AgentBoxes::StatusSource.new(agent_look)) if agent_look.active? && agent_look.provider)),
+                log: ->(line) { out.puts line }, trials: trials, movement: movement, operator: operator, agent_boxes: agent_boxes).run
     ensure
       environments&.shutdown # the machine stops (or moves): every box and network it made goes
+      agent_look&.provider&.shutdown # a plug-in program of the agent boxes' tidy ends; the boxes of jobs running are theirs, not its to let go
     end
   end
 
@@ -9808,6 +10947,7 @@ module Gembani
       case @arguments.first
       when "mcp" then Mcp.new(@settings).run
       when "operator-mcp" then OperatorMcp.new.run
+      when "agent-box" then MachineRole::AgentBoxes.main(@arguments.drop(1), @settings) # not in USAGE: what Paneyard runs in place of claude when agents run in boxes
       when "setup" then setup
       when "login" then login(positional)
       when "logout" then logout
@@ -10421,7 +11561,7 @@ module Gembani
     # (one is installed here), the new program installs the Paneyard it pins, and the
     # service is started again so both run; one run by hand is told to restart.
     def paneyard_follows(target, newer, replaced:)
-      own = OwnPaneyard.new
+      own = OwnPaneyard.new(settings: @settings)
       return unless paneyard_mode == "bundled" && (own.installed? || own.others.any?)
 
       said, status = Open3.capture2e(RbConfig.ruby, target, "work", "--prepare")
@@ -10467,6 +11607,9 @@ module Gembani
         "#{missing.empty? ? ', and run jobs (`' + PROGRAM + ' work`)' : '. It cannot run jobs: ' + missing.map { |need| need.split(':').first }.join(', ') + ' missing (optional)'}."
       role_lines.each { |line| @out.puts line }
       instance_lines.each { |line| @out.puts line }
+      agent_look = MachineRole::AgentBoxes.look(@settings)
+      MachineRole::AgentBoxes.lines(agent_look).each { |line| @out.puts line }
+      agent_look.provider&.shutdown
       paneyard_status.each { |line| @out.puts line }
       copies = Checkout.new(nil).list(sizes: false).size
       @out.puts "#{copies} throwaway #{copies == 1 ? 'copy' : 'copies'} from checkout on this machine (`#{PROGRAM} checkout list`)." if copies.positive?
@@ -10883,7 +12026,7 @@ module Gembani
         return
       end
 
-      own = OwnPaneyard.new
+      own = OwnPaneyard.new(settings: @settings)
       environment = { "GEMBANI_URL" => @settings.url, "GEMBANI_TOKEN" => @settings.token, "GEMBANI_WORK_MOVES" => "1" }
       moved = Supervisor.new(paneyard: own, machine: machine_command, environment: environment, before: paneyard_before(own), pid_file: pid_file, out: @out).run
       move_to_newer if moved == :move
