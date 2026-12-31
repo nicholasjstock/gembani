@@ -1,0 +1,99 @@
+says: a machine whose provider answers the status question reports the capability and tells what the provider holds with each call in, as `environment_status`, beside `host`
+since: "2.30"
+needs: [environments, environment_status]
+world:
+  agent: fresh
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  environments:
+    status:
+      provider: test
+      boxes:
+      - { id: b-77, state: ready, since: "2026-12-31T10:00:00Z", cpus: 2, memory: 4, for: checkpoint }
+      capacity:
+        cpus: { in_use: 6, limit: 8 }
+        boxes: { in_use: 3, limit: 10 }
+      counts: { lost: 1, rate_refused: 4 }
+      last_error: { message: "droplet 5 vanished", at: "2026-12-31T10:05:00Z" }
+      ready_seconds: [ 41.5, 38.25 ]
+      token: not-a-key-of-the-status
+  host:
+    cpus: 4
+then:
+- event:
+    kind: machine
+    payload:
+      capabilities:
+        git:
+          version: git version 2.0.0
+        gh:
+          version: gh version 2.0.0 (example)
+          signed_in: true
+          login: octo
+        claude:
+          version:
+        codex:
+          version:
+        paneyard:
+          answers: true
+          default_backend: process
+          herdr: false
+        trials: true
+        gembani:
+          version: $client_version
+        work_refs: true
+        input_files: true
+        check_output: true
+        pull_requests: true
+        files_commit: true
+        repository_sets: true
+        operator_requests: true
+        operator_secrets: true
+        edit_pr: true
+        close_pr: true
+        host_load: true
+        environments:
+          provider: test
+        environment_status: true
+- claim:
+    host:
+      cpus: 4
+    environment_status:
+      provider: test
+      boxes:
+      - { id: b-77, state: ready, since: "2026-12-31T10:00:00Z", cpus: 2, memory: 4, for: checkpoint }
+      capacity:
+        cpus: { in_use: 6, limit: 8 }
+        boxes: { in_use: 3, limit: 10 }
+      counts: { made: 0, reused: 0, failed: 0, swept: 0, lost: 1, rate_refused: 4 }
+      last_error: { message: "droplet 5 vanished", at: "2026-12-31T10:05:00Z" }
+      ready_seconds: [ 41.5, 38.25 ]
+- event:
+    kind: refs
+    payload:
+      repository: sim
+      origin: "<sandbox>/github/sim.git"
+      path: "<sandbox>/repos/sim.git"
+      refs:
+        main: base
+      commands: {}
+      services: {}
+- claim:
+    host:
+      cpus: 4
+    environment_status:
+      provider: test
+      boxes:
+      - { id: b-77, state: ready, since: "2026-12-31T10:00:00Z", cpus: 2, memory: 4, for: checkpoint }
+      capacity:
+        cpus: { in_use: 6, limit: 8 }
+        boxes: { in_use: 3, limit: 10 }
+      counts: { made: 0, reused: 0, failed: 0, swept: 0, lost: 1, rate_refused: 4 }
+      last_error: { message: "droplet 5 vanished", at: "2026-12-31T10:05:00Z" }
+      ready_seconds: [ 41.5, 38.25 ]
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

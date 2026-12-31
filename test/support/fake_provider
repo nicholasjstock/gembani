@@ -12,6 +12,8 @@
 #   FAKE_PROVIDER_FAIL_MAKE   kind:message, the answer to every make of the first provider
 #   FAKE_PROVIDER_UNAVAILABLE why it cannot make a box now
 #   FAKE_PROVIDER_DIE_ON      an op: on the first one asked, it says so on stderr and exits 3 (once: a marker file)
+#   FAKE_PROVIDER_STATUS      JSON: what the status question answers (hello says `status: true` then)
+#   FAKE_PROVIDER_STATUS_SLOW / _ERROR  seconds it takes to answer it / the error it fails with
 #   FAKE_PROVIDER_PROTOCOL    the protocol hello answers (1)
 require "json"
 require "fileutils"
@@ -40,7 +42,7 @@ def log(text)
 end
 
 def entry(name, counts: false)
-  { "name" => name, "counts" => counts, "keeps" => false, "timed" => false, "shallow_source" => false, "local" => false, "shards_most" => 4 }
+  { "name" => name, "counts" => counts, "status" => !ENV["FAKE_PROVIDER_STATUS"].nil? && name == NAME, "keeps" => false, "timed" => false, "shallow_source" => false, "local" => false, "shards_most" => 4 }
 end
 
 class Refusal < StandardError
@@ -142,6 +144,11 @@ def handle(request)
     FileUtils.rm_rf(gone)
     { "removed" => gone.size }
   when "tidy" then {}
+  when "status"
+    sleep ENV["FAKE_PROVIDER_STATUS_SLOW"].to_f if ENV["FAKE_PROVIDER_STATUS_SLOW"]
+    raise Refusal.new("failed", ENV["FAKE_PROVIDER_STATUS_ERROR"]) if ENV["FAKE_PROVIDER_STATUS_ERROR"]
+
+    { "status" => JSON.parse(ENV.fetch("FAKE_PROVIDER_STATUS")) }
   else raise Refusal.new("failed", "the fake takes no #{request['op']}")
   end
 end

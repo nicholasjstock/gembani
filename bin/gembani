@@ -48,7 +48,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.29"
+  VERSION = "2.30"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -4279,8 +4279,9 @@ module Gembani
       # `looked`: when each of its clones was last in step with origin. `disk`: how much room
       # it has ({ "free", "size" } in bytes), when it knows.
       # `host`: its CPUs, load, memory and swap (Host.load_report), only the keys it could read.
-      def claim(looked: {}, disk: nil, host: nil)
-        post("/machine/commands", JSON.generate({ "looked" => looked, "disk" => disk, "host" => (host unless host.nil? || host.empty?) }.reject { |_, value| value.nil? }), "application/json")
+      def claim(looked: {}, disk: nil, host: nil, environment_status: nil)
+        post("/machine/commands", JSON.generate({ "looked" => looked, "disk" => disk, "host" => (host unless host.nil? || host.empty?),
+                                                  "environment_status" => (environment_status unless environment_status.nil? || environment_status.empty?) }.reject { |_, value| value.nil? }), "application/json")
       end
 
       # Returns the event numbers the server now holds.
@@ -4696,6 +4697,9 @@ module Gembani
         # environments: commands that name an environment run in a box this provider makes (Environments); reported only when
         # this machine switched them on (GEMBANI_ENVIRONMENTS) and the provider answers now.
         found["environments"] = { "provider" => environments.name } if environments && environments.unavailable.nil?
+        # environment_status: the provider answers the status question (what it holds now), told with each call in as `environment_status`
+        # (Environments::Reading). Only beside `environments`; a provider that does not answer it reports nothing.
+        found["environment_status"] = true if found["environments"] && environments.status?
         # The machine's CPUs, load, memory and swap are told with each call in (Host.load_report).
         found["host_load"] = true
         found
@@ -5831,6 +5835,11 @@ module Gembani
           respond_to?(:keep)
         end
 
+        # Whether it answers the status question (status, above).
+        def status?
+          respond_to?(:status)
+        end
+
         # Whether a check's log says how long each part took (staging, packing, the command...): for a provider whose parts are slow.
         def timed?
           false
@@ -5860,6 +5869,14 @@ module Gembani
         # Called every turn of the agent: what a provider does now and then of its own (the Service's tidy).
         def tidy; end
 
+        # Optional: what the provider holds now, as plain data with every key optional (Environments::Status.clean says them):
+        # `provider`, `boxes` [{ id, state, since, cpus, memory, for: "checkpoint" }], `capacity` { cpus: { in_use, limit },
+        # boxes: { in_use, limit } }, `counts` { made, reused, failed, lost, swept, rate_refused }, `last_error` { message, at },
+        # `ready_seconds` [numbers]. It must answer from what it holds, without a call that costs rate; never a credential. A
+        # provider that does not define it reports nothing.
+        #
+        # def status
+
         # The machine stops: after its boxes were let go and the sweep ran, the provider ends what it runs (a plug-in program).
         def shutdown; end
 
@@ -5882,6 +5899,10 @@ module Gembani
 
         # Whether the environment's `prepare` is done in it (it started from a kept state, or ran it).
         attr_accessor :prepared
+
+        # What gembani knows of the box for the status report: the environment's name, the check's key while one runs in it, and
+        # since when it has been in its present state (a Time). Set by Boxes and Check, never by a provider.
+        attr_accessor :environment, :for_key, :since
 
         # Lines for the output of the check the box is made for (a cache that could not be used).
         def notes
@@ -5963,6 +5984,26 @@ module Gembani
           @making = 0
           @waiting = 0
           @closed = false
+          @counts = Hash.new(0) # since the agent started: made, reused (from a kept prepared state), failed
+          @stopping = []
+          @making_list = []
+        end
+
+        # What gembani holds, for the status report: [{ "environment", "state", "since", "id", "for" }]; a box being made has no id yet.
+        # `for` is the check's key, "idle" (kept for the next check) or nil.
+        def held
+          @lock.synchronize do
+            list = @making_list.map { |at| { "environment" => at[:environment], "state" => "making", "since" => at[:since] } }
+            list += @busy.map { |box| held_entry(box, box.for_key ? "running" : "ready", box.for_key) }
+            list += @free.map { |entry| held_entry(entry.box, "ready", "idle") }
+            list += @stopping.map { |box| held_entry(box, "stopping", box.for_key) }
+            list
+          end
+        end
+
+        # { "made", "reused", "failed" } so far.
+        def counts
+          @lock.synchronize { { "made" => @counts["made"], "reused" => @counts["reused"], "failed" => @counts["failed"] } }
         end
 
         # How many boxes wait for room now.
@@ -5992,6 +6033,7 @@ module Gembani
               if entry
                 @free.delete(entry)
                 @busy << entry.box
+                entry.box.since = Time.now.utc
                 entry.box
               elsif @free.size + @busy.size + @making < (room || @most)
                 if !counts || @provider.reserve(spec)
@@ -6028,6 +6070,8 @@ module Gembani
             next unless made
 
             began = @clock.call
+            marker = { environment: spec.name, since: Time.now.utc }
+            @lock.synchronize { @making_list << marker }
             begin
               box = if made.equal?(@provider) && counts
                       begin
@@ -6043,11 +6087,16 @@ module Gembani
                       @provider.make(spec)
                     end
             rescue StandardError
-              @lock.synchronize { @making -= 1; @wake.broadcast }
+              @lock.synchronize { @making -= 1; @making_list.delete(marker); @counts["failed"] += 1; @wake.broadcast }
               raise
             end
+            box.environment = spec.name
+            box.since = Time.now.utc
             @lock.synchronize do
               @making -= 1
+              @making_list.delete(marker)
+              @counts["made"] += 1
+              @counts["reused"] += 1 if box.prepared
               @busy << box
             end
             return [ box, @clock.call - began ]
@@ -6061,6 +6110,8 @@ module Gembani
           kept = keep && @idle.positive? && !@closed
           @lock.synchronize do
             @busy.delete(box)
+            box.for_key = nil
+            box.since = Time.now.utc
             @free << Entry.new(box, box.signature, @clock.call) if kept
             @wake.broadcast
           end
@@ -6121,10 +6172,139 @@ module Gembani
         end
 
         def let_go(box)
+          @lock.synchronize { @stopping << box }
           box.interrupt
           box.destroy
         rescue StandardError
           nil
+        ensure
+          @lock.synchronize { @stopping.delete(box) }
+        end
+
+        def held_entry(box, state, purpose)
+          { "id" => box.id, "environment" => box.environment, "state" => state, "since" => box.since, "for" => purpose }
+        end
+      end
+
+      # The status question's answer (Provider#status) made safe and plain: only the keys below, numbers as numbers, text cut. A
+      # credential is never asked for, and a long token-like word in a message is cut out of it.
+      module Status
+        STATES = %w[making ready running stopping].freeze
+        COUNTS = %w[made reused failed lost swept rate_refused].freeze
+
+        def self.number(value, whole: false)
+          return nil unless value.is_a?(Numeric) && value.finite? && !value.negative?
+
+          whole ? value.to_i : value.round(3)
+        end
+
+        def self.time(value)
+          value = value.utc.iso8601 if value.is_a?(Time)
+          Time.iso8601(value.to_s).utc.iso8601 if value.is_a?(String)
+        rescue ArgumentError
+          nil
+        end
+
+        def self.text(value, limit = 80)
+          MachineRole.presence(MachineRole.cut(value.to_s.gsub(/\s+/, " ").strip, limit)) if value.is_a?(String) || value.is_a?(Symbol)
+        end
+
+        # One line, with anything that looks like a token or key taken out.
+        def self.line(value)
+          text(value.to_s.gsub(/\b(?:[A-Za-z]{2,5}_)?[A-Za-z0-9_\-]{32,}\b/, "[removed]"), 200)
+        end
+
+        def self.clean(raw)
+          raw = {} unless raw.is_a?(Hash)
+          raw = raw.transform_keys(&:to_s)
+          boxes = Array(raw["boxes"]).first(200).filter_map do |each|
+            next unless each.is_a?(Hash)
+
+            each = each.transform_keys(&:to_s)
+            { "id" => text(each["id"]), "environment" => text(each["environment"]), "state" => (each["state"] if STATES.include?(each["state"])),
+              "since" => time(each["since"]), "cpus" => number(each["cpus"]), "memory" => number(each["memory"]),
+              "for" => ("checkpoint" if each["for"] == "checkpoint") }.compact
+          end.reject { |box| box.empty? }
+          capacity = %w[cpus boxes].to_h do |kind|
+            from = raw.dig("capacity", kind) if raw["capacity"].is_a?(Hash)
+            from = from.transform_keys(&:to_s) if from.is_a?(Hash)
+            [ kind, (from.is_a?(Hash) ? { "in_use" => number(from["in_use"], whole: true), "limit" => number(from["limit"], whole: true),
+                                        "source" => (from["source"] if %w[live remembered].include?(from["source"])), "at" => time(from["at"]) }.compact : {}) ]
+          end.reject { |_, value| value.empty? }
+          counts = (raw["counts"].is_a?(Hash) ? raw["counts"].transform_keys(&:to_s) : {}).slice(*COUNTS).transform_values { |value| number(value, whole: true) }.compact
+          error = raw["last_error"].is_a?(Hash) ? raw["last_error"].transform_keys(&:to_s) : {}
+          last_error = { "message" => line(error["message"]), "at" => time(error["at"]) }.compact
+          ready = Array(raw["ready_seconds"]).filter_map { |value| number(value) }.last(10)
+          # What the provider remembers rather than reads now (a refusal it saw, a sweep's finding), each with when it learned it.
+          remembered = (raw["remembered"].is_a?(Hash) ? raw["remembered"] : {}).first(8).to_h do |name, entry|
+            entry = entry.is_a?(Hash) ? entry.transform_keys(&:to_s) : {}
+            [ text(name.to_s, 40).to_s, { "said" => line(entry["said"]), "at" => time(entry["at"]), "until" => time(entry["until"]) }.compact ]
+          end.reject { |name, entry| name.empty? || entry.empty? }
+          { "provider" => text(raw["provider"], 60), "read_at" => time(raw["read_at"]), "remembered" => remembered, "boxes" => boxes, "capacity" => capacity, "counts" => counts,
+            "last_error" => last_error, "ready_seconds" => ready }.reject { |_, value| value.nil? || (value.respond_to?(:empty?) && value.empty?) }
+        end
+
+        # The report: what the provider said (cleaned), gembani's own boxes over it (matched by id), gembani's counts under the
+        # provider's own.
+        def self.report(name, raw, held, counts)
+          said = clean(raw)
+          told = said.fetch("boxes", [])
+          mine = held.map do |box|
+            extra = told.find { |each| box["id"] && each["id"] == box["id"] } || {}
+            extra.merge(box.merge("since" => time(box["since"])).compact)
+          end
+          others = told.reject { |each| held.any? { |box| box["id"] && box["id"] == each["id"] } }
+          said.merge("provider" => said["provider"] || name, "boxes" => mine + others, "counts" => counts.merge(said.fetch("counts", {})))
+        end
+      end
+
+      # The status question asked at its own cadence and never in the way: a thread asks the service at most every `every` seconds
+      # (and one at a time); `call` answers at once with the last good reading and its age in seconds, and with nil once that is older
+      # than `stale` (or none was got: a provider that is slow or errors gives nothing new, and the reading ages out).
+      class Reading
+        EVERY = 15
+        STALE = 120
+
+        def initialize(service, every: EVERY, stale: STALE, clock: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) })
+          @service = service
+          @every = every
+          @stale = stale
+          @clock = clock
+          @lock = Mutex.new
+        end
+
+        def call
+          return nil unless @service&.status?
+
+          ask
+          @lock.synchronize do
+            return nil unless @report && @clock.call - @at <= @stale
+
+            @report.merge("age" => (@clock.call - @at).round)
+          end
+        end
+
+        # Waits for the asking that is under way (tests).
+        def settled(seconds = nil)
+          @thread&.join(seconds)
+        end
+
+        private
+
+        def ask
+          return if @thread&.alive? || (@began && @clock.call - @began < @every)
+
+          @began = @clock.call
+          @thread = Thread.new do
+            Thread.current.report_on_exception = false
+            report = @service.status_now
+            @lock.synchronize do
+              @report = report
+              @at = @clock.call
+            end
+          rescue StandardError
+            nil
+          end
         end
       end
 
@@ -6139,6 +6319,7 @@ module Gembani
           @timeout = timeout
           @running = {}
           @lock = Mutex.new
+          @swept = 0
         end
 
         attr_reader :boxes
@@ -6152,7 +6333,22 @@ module Gembani
         end
 
         def sweep
-          provider.sweep + (@overflow ? @overflow.sweep : 0)
+          removed = provider.sweep + (@overflow ? @overflow.sweep : 0)
+          @lock.synchronize { @swept = @swept.to_i + removed }
+          removed
+        end
+
+        # Whether the provider answers the status question (so the capability `environment_status` is reported).
+        def status?
+          provider.status?
+        end
+
+        # What this machine holds of boxes now, the report the check-in carries as `environment_status`: the provider's answer
+        # (Status.clean says what is kept of it), with the boxes gembani itself holds laid over it (what each is for), and the
+        # counts gembani keeps (made, reused from a kept prepared state, failed, swept) under the provider's own. Raises what the
+        # provider's answer raises: Reading is what turns that into "nothing".
+        def status_now
+          Status.report(provider.name, provider.status? ? provider.status : {}, @boxes.held, @boxes.counts.merge("swept" => @lock.synchronize { @swept.to_i }))
         end
 
         # Why the environment asks for more shards than the provider allows at once, in plain words; nil when it does not.
@@ -6238,10 +6434,26 @@ module Gembani
           @building = Mutex.new
           @networks = Mutex.new
           @checked = nil
+          @status_lock = Mutex.new
+          @held = {}
+          @ready = []
         end
 
         def name
           "docker"
+        end
+
+        # What it holds now, from what it made itself (no call to docker): each box's cpus and memory (GB) as asked, the last
+        # error of a box that could not be made, and how long the last few took to be ready. Docker's own limits are the machine's.
+        def status
+          own = @status_lock.synchronize { [ @held.dup, @ready.last(10), @last_error ] }
+          { "provider" => name, "boxes" => own[0].map { |id, held| { "id" => id, "cpus" => held[:cpus], "memory" => held[:memory], "since" => held[:since] }.compact },
+            "ready_seconds" => own[1], "last_error" => own[2] }.compact
+        end
+
+        # The box is gone (DockerBox#destroy).
+        def forget(id)
+          @status_lock.synchronize { @held.delete(id) }
         end
 
         def unavailable
@@ -6267,9 +6479,13 @@ module Gembani
           box.signature = spec.signature
           box.prepared = true if kept
           box.notes.concat(take_notes)
+          @status_lock.synchronize { @held[name] = { cpus: spec.cpus, memory: spec.memory, since: Time.now.utc.iso8601 } }
+          began = Process.clock_gettime(Process::CLOCK_MONOTONIC)
           box.wait_ready
+          @status_lock.synchronize { @ready << (Process.clock_gettime(Process::CLOCK_MONOTONIC) - began).round(3) }
           box
-        rescue Failed
+        rescue Failed => error
+          @status_lock.synchronize { @held.delete(name); @last_error = { message: error.message, at: Time.now.utc.iso8601 } }
           call("rm", "-f", "-v", name) if name
           raise
         end
@@ -6487,6 +6703,7 @@ module Gembani
           docker("rm", "-f", "-v", *@withs) unless @withs.empty?
           docker("rm", "-f", "-v", @name)
           docker("network", "rm", @net) if @net
+          @provider.forget(@name)
         end
 
         private
@@ -6877,6 +7094,11 @@ module Gembani
           flag("timed")
         end
 
+        # The program says in hello's provider entry (`status`) that it answers the status question.
+        def status?
+          flag("status")
+        end
+
         def shallow_source?
           flag("shallow_source")
         end
@@ -6933,6 +7155,11 @@ module Gembani
           ask("tidy") if entry
         rescue Error
           nil
+        end
+
+        # What the program holds now (its answer to `status`). Raises when it cannot answer; Reading then gives nothing new.
+        def status
+          ask("status", timeout: QUICK)["status"]
         end
 
         def shutdown
@@ -7082,6 +7309,7 @@ module Gembani
           begin
             _, staged = timed { stage }
             @box, made = @service.boxes.acquire(@spec, cancelled: -> { @cancelled })
+            @box.for_key = key
             note(@box.notes.shift) until @box.notes.empty?
             report("staging", staged)
             began = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -7243,6 +7471,7 @@ module Gembani
           began = nil
           begin
             box, made = @service.boxes.acquire(@spec, cancelled: -> { @cancelled || @lost }, room: @service.room_for_shards)
+            box.for_key = key
             @marker_lock.synchronize { (@active ||= []) << box }
             File.open(shard.log, "a") { |out| out.puts(box.notes.shift) until box.notes.empty? }
             began = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -8746,8 +8975,9 @@ module Gembani
       # `movement`: when `work` runs this agent (Movement; nil: it does not move). Once it finds a
       # newer gembani it takes no more work, and `run` returns :move as soon as nothing it started runs.
       def initialize(server:, state:, worker: Worker.new, repositories: nil, checks: nil, capabilities: -> { Capabilities.discover },
-                     disk: -> { nil }, host: -> { {} }, log: ->(line) { puts line }, trials: nil, movement: nil, operator: nil)
+                     disk: -> { nil }, host: -> { {} }, environment_status: -> { nil }, log: ->(line) { puts line }, trials: nil, movement: nil, operator: nil)
         @operator = operator
+        @environment_status = environment_status
         @operator.emit = method(:emit) if @operator
         @movement = movement
         @disk = disk
@@ -8787,7 +9017,7 @@ module Gembani
         flush
         @operator&.collect # before the commands: an answer may be handed out for a request just made
         unless @moving # once it will move, it takes nothing new: what is queued waits for the new version
-          asked = @server.claim(looked: (@repositories && @repositories.looked) || {}, disk: disk, host: host)
+          asked = @server.claim(looked: (@repositories && @repositories.looked) || {}, disk: disk, host: host, environment_status: @environment_status.call)
           take_commands(asked.fetch("commands"))
           flush if started_check?(asked.fetch("commands"))
           report_budget(asked["budget_drivers"])
@@ -9128,7 +9358,8 @@ module Gembani
                           bundled: !bundled.nil?, before: before, trials: trials, server: server, operator: operator)
       Agent.new(server: server, state: state, worker: worker, repositories: repositories, checks: checks,
                 capabilities: -> { Capabilities.discover(paneyard: Paneyard.new(url: paneyard_url, timeout: 5), bundled: bundled, environments: environments) },
-                disk: -> { Disk.measure(state_file) }, host: -> { Host.load_report }, log: ->(line) { out.puts line }, trials: trials, movement: movement, operator: operator).run
+                disk: -> { Disk.measure(state_file) }, host: -> { Host.load_report },
+                environment_status: (environments ? Environments::Reading.new(environments) : -> { nil }), log: ->(line) { out.puts line }, trials: trials, movement: movement, operator: operator).run
     ensure
       environments&.shutdown # the machine stops (or moves): every box and network it made goes
     end

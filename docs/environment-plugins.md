@@ -120,6 +120,7 @@ interchangeable: gembani keeps a box idle after a check and gives it to the next
 | `destroy` | `box` | |
 | `sweep` | `provider` | `removed`: how many boxes it removed |
 | `tidy` | `provider` | |
+| `status` | `provider` | `status`: what the provider holds now (below); only asked of a provider whose `hello` entry says `"status": true` |
 | `shutdown` | | |
 
 Every answer to a request that names a box may carry `notes` and `timings`, lists of lines: `notes` go into the check's
@@ -133,7 +134,7 @@ output (a cache that could not be used, a name that could not be given), `timing
   gembani uses:
 
   ```json
-  {"name": "microvm", "counts": true, "keeps": false, "timed": true, "shallow_source": true, "local": false, "shards_most": 20}
+  {"name": "microvm", "counts": true, "keeps": false, "timed": true, "shallow_source": true, "local": false, "shards_most": 20, "status": true}
   ```
 
   `name` (letters, digits, `.`, `_`, `-`) is what the capability and the events say. `counts`: it keeps count of what its
@@ -142,7 +143,7 @@ output (a cache that could not be used, a name that could not be given), `timing
   `timings`. `shallow_source`: the check's source goes in as the commit's files and a `.git` of only that commit, not the
   whole clone (for a slow link). `local`: its boxes are this machine's own, so no more of a check's shards run at once
   than `GEMBANI_ENVIRONMENTS_MOST`. `shards_most`: the most shards one check may ask for (a check asking more is
-  refused). Missing flags are false; a missing `shards_most` is 10.
+  refused). `status`: it answers the `status` request. Missing flags are false; a missing `shards_most` is 10.
 
   `overflow` may name a second provider of the list: a box that finds `queue` boxes already waiting for the first
   provider's room (null: one wave, as many as `boxes_at_once` says), or that the first refuses as `full`, is made there
@@ -180,6 +181,24 @@ output (a cache that could not be used, a name that could not be given), `timing
   machine's turn.
 - **tidy** is asked every turn of the agent: what the provider does now and then of its own (a sweep every few minutes,
   pruning old images). Answer quickly when there is nothing to do.
+- **status** (optional; the entry's `status: true` in `hello` says the provider answers it) is what the provider holds now, asked at most every 15
+  seconds, never beside a check's way: answer from what you hold and have learned (the sweep, the last calls), with no call of your API that
+  costs rate, within 30 seconds. Plain data, every key optional:
+
+  ```json
+  {"status": {"provider": "microvm",
+              "boxes": [{"id": "6c1f", "state": "ready", "since": "2026-12-31T10:00:00Z", "cpus": 2, "memory": 4, "for": "checkpoint"}],
+              "capacity": {"cpus": {"in_use": 6, "limit": 8}, "boxes": {"in_use": 3, "limit": 10}},
+              "counts": {"lost": 1, "swept": 2, "rate_refused": 4},
+              "last_error": {"message": "one line", "at": "2026-12-31T10:05:00Z"},
+              "ready_seconds": [41.5, 38.25]}}
+  ```
+
+  `state` is making, ready, running or stopping; `since` and `at` are ISO 8601 times; `memory` is GB. Boxes gembani holds (`id` as `make`
+  gave it) are told by gembani what each is for (the check's key, or `idle`); `for` from the program may only be `checkpoint`, for a kept
+  prepared state. `counts` since the program started; gembani adds `made`, `reused` and `failed` of its own, and yours win for a key you give.
+  Never a token, a credential, an image's registry secret or a file's content: gembani keeps only the keys above and takes long token-like
+  words out of `last_error`. A provider that is slow or answers an error gives Lab the last reading with its age, then nothing.
 - **shutdown**: answer, then exit (above).
 
 A request the program does not know is answered `failed`.

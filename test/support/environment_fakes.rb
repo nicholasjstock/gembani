@@ -120,6 +120,17 @@ class DirectoryBox < Gembani::MachineRole::Environments::Box
   end
 end
 
+# A provider that answers the status question (Provider#status) with what the test gave it, or raises it when it is an exception.
+class StatusDirectoryProvider < DirectoryProvider
+  attr_accessor :answer
+
+  def status
+    raise @answer if @answer.is_a?(Exception)
+
+    @answer
+  end
+end
+
 # A provider that can keep a prepared state: a box made for a key it has kept starts as prepared (what prepare left in
 # the box's directory outside the check's own is copied back).
 class KeepingDirectoryProvider < DirectoryProvider

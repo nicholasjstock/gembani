@@ -475,15 +475,23 @@ class MachineChecksTest < ClientTest
     Role::Checks.const_set(name, before)
   end
 
+  # A zombie has ended: in a box whose first process reaps no orphans (a MicroVM's), a killed command's children stay as zombies
+  # and `kill 0` and pgrep still find them, so neither counts one (Linux's /proc says; where there is none, nothing is left out).
   def alive?(pid)
     Process.kill(0, pid)
-    true
+    !zombie?(pid)
   rescue Errno::ESRCH, Errno::EPERM
     false
   end
 
   def members(group)
-    `pgrep -g #{group}`.split
+    `pgrep -g #{group}`.split.reject { |pid| zombie?(pid) }
+  end
+
+  def zombie?(pid)
+    File.read("/proc/#{pid}/stat").rpartition(")").last.split.first == "Z" # after the command's name, which may hold ") "
+  rescue SystemCallError
+    false
   end
 
   # Puts factory.yml on origin's main, as a merged change would.
