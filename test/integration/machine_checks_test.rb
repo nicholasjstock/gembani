@@ -482,8 +482,10 @@ class MachineChecksTest < ClientTest
     false
   end
 
+  # The live processes of a process group. A zombie has ended: one whose parent ended first is init's to reap, and an
+  # init that never reaps (a box whose PID 1 is not one) keeps it in the list for good.
   def members(group)
-    `pgrep -g #{group}`.split
+    `ps -e -o pid=,pgid=,stat=`.lines.map(&:split).select { |_, pgid, stat| pgid == group.to_s && !stat.start_with?("Z") }.map(&:first)
   end
 
   # Puts factory.yml on origin's main, as a merged change would.
