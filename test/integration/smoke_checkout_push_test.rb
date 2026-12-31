@@ -25,7 +25,8 @@ class SmokeCheckoutPushTest < ClientTest
 
     target = how == "base" ? { project: "smoke", target: "main" } : { target: "result #{id}" }
     requests = [ { jsonrpc: "2.0", id: 1, method: "initialize", params: {} }, { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "checkout", arguments: target } } ]
-    out, = Open3.capture2(server["env"], server["command"], *server["args"], stdin_data: requests.map { |each| JSON.generate(each) }.join("\n") + "\n")
+    # B asks again every quarter of the wait (at most 3 s), not every 3 s: the push is seen as soon as machine A has made it.
+    out, = Open3.capture2(server["env"].merge("GEMBANI_PUSH_WAIT" => "5"), server["command"], *server["args"], stdin_data: requests.map { |each| JSON.generate(each) }.join("\n") + "\n")
     answer = JSON.parse(out.lines.last)
     say(type: "assistant", message: { content: [ { type: "tool_use", name: "mcp__gembani__checkout" } ] })
     path = answer.dig("result", "structuredContent", "path")
@@ -43,6 +44,20 @@ class SmokeCheckoutPushTest < ClientTest
     else finish("It printed:\n" + IO.popen([ "ruby", File.join(path, "gembani_smoke.rb") ], &:read))
     end
   RUBY
+
+  # Each test is a script of its own, with a directory, processes and a marker of its own, and most of what it takes is
+  # waiting for machine A's next look: the tests wait together. So none of them moves the one HOME the process has
+  # (ClientTest's does); the script is given a HOME of the test's own instead, as before.
+  parallelize_me!
+
+  def before_setup
+    @sandbox = Dir.mktmpdir("gembani-test")
+    FileUtils.mkdir_p(File.join(@sandbox, "home"))
+  end
+
+  def after_teardown
+    FileUtils.rm_rf(@sandbox)
+  end
 
   def setup
     @player = File.join(@sandbox, "claude")
@@ -86,7 +101,7 @@ class SmokeCheckoutPushTest < ClientTest
 
   def environment(how)
     # A person's own gembani settings must not reach either machine.
-    { "SMOKE_TEST_RUN" => @run, "PLAYER" => how, "SEEN" => @seen, "TMPDIR" => @tmp, "SMOKE_GITHUB_URL" => @github, "GEMBANI_SOURCE" => "/nowhere", "FACTORY_STATE" => "/nowhere" }
+    { "HOME" => File.join(@sandbox, "home"), "SMOKE_TEST_RUN" => @run, "PLAYER" => how, "SEEN" => @seen, "TMPDIR" => @tmp, "SMOKE_GITHUB_URL" => @github, "GEMBANI_SOURCE" => "/nowhere", "FACTORY_STATE" => "/nowhere" }
   end
 
   def smoke(how, *arguments)

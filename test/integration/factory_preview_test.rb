@@ -55,7 +55,8 @@ class FactoryPreviewTest < ClientTest
   end
 
   def teardown
-    Open3.capture2e(@client_env, "ruby", program, "preview", "stop", "all")
+    # Only where something was started (a test that started none has nothing to stop).
+    gembani("preview", "stop", "all") if Dir.exist?(@previews)
     @server.stop
   end
 
@@ -124,20 +125,20 @@ class FactoryPreviewTest < ClientTest
     assert_equal "on a branch", Net::HTTP.get(URI(factory("preview", "sim", "topic/x", "site").lines.last.strip.sub("localhost", "127.0.0.1")))
     assert_match "sim-topic-x-site: sim branch topic/x (site) at #{branch[0, 12]}", factory("preview", "list")
 
-    said, status = Open3.capture2e(@client_env, "ruby", program, "preview", "sim", "main", "silent", "--timeout", "1")
+    said, status = gembani("preview", "sim", "main", "silent", "--timeout", "1")
     assert_not status.success?
     assert_match "silent did not answer on port", said
     assert_match "starting", said, "the end of its log"
     assert_not File.exist?(File.join(@previews, "sim-main-silent", "copy"))
 
-    said, status = Open3.capture2e(@client_env, "ruby", program, "preview", "sim", "main", "ends")
+    said, status = gembani("preview", "sim", "main", "ends")
     assert_not status.success?
     assert_match "(it ended)", said
     assert_match "it-fell-over", said
 
-    said, = Open3.capture2e(@client_env, "ruby", program, "preview", "sim", "main")
+    said, = gembani("preview", "sim", "main")
     assert_match "names 3 services: say which (site, silent, ends)", said
-    said, = Open3.capture2e(@client_env, "ruby", program, "preview", "sim", "no-such-branch", "site")
+    said, = gembani("preview", "sim", "no-such-branch", "site")
     assert_match "no-such-branch is not on origin", said
   end
 
@@ -182,7 +183,7 @@ class FactoryPreviewTest < ClientTest
     said = factory("preview", "result", "511", "site")
     assert_equal "as made", Net::HTTP.get(URI(said.lines.last.strip.sub("localhost", "127.0.0.1")))
     assert_equal made, JSON.parse(File.read(File.join(@previews, "sim-result-511-site", "preview.json")))["commit"]
-    said, status = Open3.capture2e(@client_env, "ruby", program, "preview", "run", "310", "make")
+    said, status = gembani("preview", "run", "310", "make")
     assert_not status.success?
   end
 
@@ -212,6 +213,7 @@ class FactoryPreviewTest < ClientTest
       { result: 540, run: 330, state: count < 3 ? "asked" : "on_origin", why: "waiting for laptop",
         repositories: { "sim" => { "commit" => sha, "branch" => "lab/pr-x" } } }
     end
+    @client_env["GEMBANI_PUSH_WAIT"] = "3" # asks again every quarter of it, not every 3 s: the third look comes in 1.5 s
     said = factory("preview", "run", "330", "site")
     assert_match "Asked Factory to have result 540 pushed: waiting for laptop", said
     assert_equal 1, said.scan("Asked Factory").size
@@ -232,13 +234,13 @@ class FactoryPreviewTest < ClientTest
     run_has(340, result(550, "complete", sha))
     @pushes[550] = -> { { result: 550, run: 340, state: "unavailable", why: "the machine that has it is away", repositories: {} } }
 
-    said, status = Open3.capture2e(@client_env, "ruby", program, "preview", "run", "99", "site")
+    said, status = gembani("preview", "run", "99", "site")
     assert_not status.success?
     assert_match "Factory does not show you run 99: Couldn't find WorkflowRun", said
-    said, status = Open3.capture2e(@client_env, "ruby", program, "preview", "run", "340", "site")
+    said, status = gembani("preview", "run", "340", "site")
     assert_not status.success?
     assert_match "Factory cannot have it pushed: the machine that has it is away", said
-    said, status = Open3.capture2e(@client_env, "ruby", program, "preview", "run", "340", "site")
+    said, status = gembani("preview", "run", "340", "site")
     assert_match "could not be fetched from GitHub", said
     refused = mcp({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "preview", arguments: { target: "run 99", service: "site" } } }).first
     assert refused.dig("result", "isError")
@@ -303,14 +305,45 @@ class FactoryPreviewTest < ClientTest
     system("git", "-C", @origin, "update-ref", "refs/pull/#{number}/head", commit, exception: true)
   end
 
+  # The program's own entry point (Gembani::Cli.main, which `bin/gembani` calls), run here with the client's
+  # environment and its output, error and input as files, so what it says and what the git and other processes it
+  # starts say are caught as when it is started as a process: without a new Ruby loading all of it for each call.
+  def gembani(*arguments, input: nil, errors: true)
+    saved = ENV.to_h
+    @client_env.each { |name, value| value.nil? ? ENV.delete(name) : ENV[name] = value }
+    out, written = File.join(@sandbox, "said"), File.join(@sandbox, "told")
+    File.write(written, input.to_s)
+    streams = [ $stdin, $stdout, $stderr ].map(&:dup)
+    $stdout.flush
+    $stdin.reopen(written)
+    $stdout.reopen(out, "w")
+    $stderr.reopen($stdout) if errors
+    code = begin
+      Gembani::Cli.main(arguments)
+      0
+    rescue SystemExit => ended
+      ended.status
+    end
+    $stdout.flush
+    [ File.read(out), Ended.new(code) ]
+  ensure
+    [ $stdin, $stdout, $stderr ].zip(streams).each { |stream, original| stream.reopen(original) if original }
+    if saved
+      ENV.delete_if { |name, _| !saved.key?(name) }
+      saved.each { |name, value| ENV[name] = value }
+    end
+  end
+
+  Ended = Struct.new(:code) { def success? = code.zero? }
+
   def factory(*arguments)
-    said, status = Open3.capture2e(@client_env, "ruby", program, *arguments)
+    said, status = gembani(*arguments)
     assert status.success?, said
     said
   end
 
   def mcp(*messages)
-    out, status = Open3.capture2(@client_env, "ruby", program, "mcp", stdin_data: messages.map { |message| JSON.generate(message) }.join("\n") + "\n")
+    out, status = gembani("mcp", input: messages.map { |message| JSON.generate(message) }.join("\n") + "\n", errors: false)
     assert status.success?
     out.lines.map { |line| JSON.parse(line) }
   end

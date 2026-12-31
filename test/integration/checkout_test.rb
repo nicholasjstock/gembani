@@ -255,6 +255,7 @@ class CheckoutTest < ClientTest
       "on_origin"
     end
 
+    @client_env["GEMBANI_PUSH_WAIT"] = "3" # asks again every quarter of it, not every 3 s: the third look comes in 1.5 s
     said = run!("checkout", "run", "20")
     assert_match "Asked Factory to have result 80 pushed: waiting for laptop", said
     assert_equal 1, said.scan("Asked Factory").size, "said once, not at every look"
@@ -402,9 +403,36 @@ class CheckoutTest < ClientTest
     git(@origin, "update-ref", "refs/pull/#{number}/head", commit)
   end
 
-  def gembani(*arguments)
-    Open3.capture2e(@client_env, "ruby", PROGRAM, *arguments)
+  # The program's own entry point (Gembani::Cli.main, which `bin/gembani` calls), run here with the client's
+  # environment and its output, error and input as files, so what it says and what the git and other processes it
+  # starts say are caught as when it is started as a process: without a new Ruby loading all of it for each call.
+  def gembani(*arguments, input: nil, errors: true)
+    saved = ENV.to_h
+    @client_env.each { |name, value| value.nil? ? ENV.delete(name) : ENV[name] = value }
+    out, written = File.join(@sandbox, "said"), File.join(@sandbox, "told")
+    File.write(written, input.to_s)
+    streams = [ $stdin, $stdout, $stderr ].map(&:dup)
+    $stdout.flush
+    $stdin.reopen(written)
+    $stdout.reopen(out, "w")
+    $stderr.reopen($stdout) if errors
+    code = begin
+      Gembani::Cli.main(arguments)
+      0
+    rescue SystemExit => ended
+      ended.status
+    end
+    $stdout.flush
+    [ File.read(out), Ended.new(code) ]
+  ensure
+    [ $stdin, $stdout, $stderr ].zip(streams).each { |stream, original| stream.reopen(original) if original }
+    if saved
+      ENV.delete_if { |name, _| !saved.key?(name) }
+      saved.each { |name, value| ENV[name] = value }
+    end
   end
+
+  Ended = Struct.new(:code) { def success? = code.zero? }
 
   def run!(*arguments)
     said, status = gembani(*arguments)
@@ -421,7 +449,7 @@ class CheckoutTest < ClientTest
   end
 
   def mcp(*messages)
-    out, status = Open3.capture2(@client_env, "ruby", PROGRAM, "mcp", stdin_data: messages.map { |message| JSON.generate(message) }.join("\n") + "\n")
+    out, status = gembani("mcp", input: messages.map { |message| JSON.generate(message) }.join("\n") + "\n", errors: false)
     assert status.success?
     out.lines.map { |line| JSON.parse(line) }
   end
