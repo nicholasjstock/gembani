@@ -49,6 +49,21 @@ class SmokeCheckoutTest < ClientTest
     end
   RUBY
 
+  # Each test is a script of its own, with a directory and processes of its own, and part of what it takes is waiting: the
+  # tests wait together. So none of them moves the one HOME the process has (ClientTest's does); the script and its
+  # player are given a HOME of the test's own instead, as before.
+  parallelize_me!
+
+  def before_setup
+    @sandbox = Dir.mktmpdir("gembani-test")
+    @home = File.join(@sandbox, "home")
+    FileUtils.mkdir_p(@home)
+  end
+
+  def after_teardown
+    FileUtils.rm_rf(@sandbox)
+  end
+
   def setup
     @player = File.join(@sandbox, "claude")
     File.write(@player, "#!#{RbConfig.ruby}\n#{PLAYER}")
@@ -59,13 +74,13 @@ class SmokeCheckoutTest < ClientTest
   end
 
   def smoke(how, *arguments)
-    out, status = Open3.capture2e({ "PLAYER" => how, "SEEN" => @seen, "TMPDIR" => @tmp }, RbConfig.ruby, SMOKE, "--claude", @player, *arguments)
+    out, status = Open3.capture2e({ "HOME" => @home, "PLAYER" => how, "SEEN" => @seen, "TMPDIR" => @tmp }, RbConfig.ruby, SMOKE, "--claude", @player, *arguments)
     [ out, status.success? ]
   end
 
   def assert_nothing_left
     assert_equal [], Dir.children(@tmp)
-    assert_equal [], Dir.glob("**/*", File::FNM_DOTMATCH, base: ENV["HOME"]).select { |name| File.file?(File.join(ENV["HOME"], name)) }
+    assert_equal [], Dir.glob("**/*", File::FNM_DOTMATCH, base: @home).select { |name| File.file?(File.join(@home, name)) }
     left = IO.popen([ "ps", "axeww", "-o", "command=" ], &:read).lines.grep(/#{Regexp.escape(@seen)}/)
     assert_equal [], left
   end
@@ -92,7 +107,8 @@ class SmokeCheckoutTest < ClientTest
   end
 
   test "an agent that does not finish is stopped, with what it started" do
-    out, passed = smoke("hangs", "--timeout", "3")
+    out, passed = smoke("hangs", "--timeout", "2")
+    assert_equal "started", File.read(@seen), "the agent had started, and what it started was there to be stopped"
     assert_not passed, out
     assert_match "did not finish", out
     assert_match "Cost: unknown", out
@@ -100,7 +116,7 @@ class SmokeCheckoutTest < ClientTest
   end
 
   test "TERM still cleans up" do
-    Open3.popen2e({ "PLAYER" => "hangs", "SEEN" => @seen, "TMPDIR" => @tmp }, RbConfig.ruby, SMOKE, "--claude", @player) do |_, out, waiter|
+    Open3.popen2e({ "HOME" => @home, "PLAYER" => "hangs", "SEEN" => @seen, "TMPDIR" => @tmp }, RbConfig.ruby, SMOKE, "--claude", @player) do |_, out, waiter|
       wait_until("the agent to start", timeout: 20) { File.file?(@seen) && File.read(@seen) == "started" }
       Process.kill("TERM", waiter.pid)
       said = out.read
@@ -112,7 +128,7 @@ class SmokeCheckoutTest < ClientTest
   end
 
   test "an agent that cannot be started fails and leaves nothing" do
-    out, status = Open3.capture2e({ "TMPDIR" => @tmp }, RbConfig.ruby, SMOKE, "--claude", File.join(@sandbox, "no-such-program"))
+    out, status = Open3.capture2e({ "HOME" => @home, "TMPDIR" => @tmp }, RbConfig.ruby, SMOKE, "--claude", File.join(@sandbox, "no-such-program"))
     assert_not status.success?
     assert_match "FAILED", out
     assert_nothing_left

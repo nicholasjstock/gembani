@@ -1,16 +1,25 @@
 #!/usr/bin/env ruby
-# Runs each test/**/*_test.rb as its own ruby process, GEMBANI_TEST_WORKERS at a time (default: the number of
-# processors; 1 is one after another). Plain Ruby, standard library only.
+# Runs each test/**/*_test.rb as its own ruby process, GEMBANI_TEST_WORKERS at a time (default: the box's cpus, the cgroup's cpu.max
+# quota where there is one, else the processors; 1 is one after another), and leaves a test report (test-report.json and test-report.md)
+# in $FACTORY_OUT/test-report/ when FACTORY_OUT is set, else tmp/test-report/. Plain Ruby, standard library only.
 #   bin/test [--seed N] [file or directory ...]
+#   FACTORY_SHARD=k FACTORY_SHARDS=n bin/test      only shard k of n: the files balanced by test/shard-times.json (files named win)
+#   bin/test --list                                print the files this run would run
+#   bin/test --write-times REPORT...               rewrite test/shard-times.json from one run's reports (every shard's)
 require "etc"
+require "fileutils"
 require "json"
 require "open3"
 require "rbconfig"
+require "tmpdir"
+require_relative "../test/support/test_shard"
+require_relative "../test/support/test_report"
 
 ROOT = File.expand_path("..", __dir__)
 TIMES = File.join(ROOT, "test", ".last-times.json") # gitignored: the last run's seconds per file
 
 seed = nil
+list = false
 paths = []
 args = ARGV.dup
 until args.empty?
@@ -18,15 +27,33 @@ until args.empty?
   case arg
   when "--seed" then seed = args.shift
   when /\A--seed=(.*)/ then seed = Regexp.last_match(1)
+  when "--list" then list = true
+  when "--write-times"
+    abort "usage: bin/test --write-times REPORT..." if args.empty?
+    File.write(File.join(ROOT, TestShard::TIMES), TestShard.times_from_reports(*args.map { |report| File.read(report) }))
+    puts "wrote #{TestShard::TIMES}"
+    exit 0
   when "-h", "--help"
-    puts "usage: bin/test [--seed N] [file or directory ...]   (GEMBANI_TEST_WORKERS=N files at a time)"
+    puts "usage: bin/test [--seed N] [--list] [file or directory ...]   (GEMBANI_TEST_WORKERS=N files at a time;\n" \
+         "       FACTORY_SHARD=k FACTORY_SHARDS=n: only shard k of n)\n       bin/test --write-times REPORT..."
     exit 0
   else paths << arg
   end
 end
 
+shard = nil
+if paths.empty? && ENV["FACTORY_SHARD"] && ENV["FACTORY_SHARDS"]
+  count = Integer(ENV["FACTORY_SHARDS"], exception: false)
+  number = Integer(ENV["FACTORY_SHARD"], exception: false)
+  abort "bin/test: FACTORY_SHARD and FACTORY_SHARDS must be whole numbers (shard 1..N of N)" unless count&.positive? && number
+  abort "bin/test: FACTORY_SHARD must be from 1 to FACTORY_SHARDS (#{count}), not #{number}" unless (1..count).cover?(number)
+  shard = [ number, count ]
+end
+
 files =
-  if paths.empty?
+  if shard
+    TestShard.files_for(*shard, ROOT).map { |file| File.join(ROOT, file) }
+  elsif paths.empty?
     Dir[File.join(ROOT, "test/**/*_test.rb")]
   else
     paths.flat_map do |path|
@@ -38,14 +65,18 @@ files =
     end
   end
 files = files.uniq.sort
-abort "bin/test: no test files" if files.empty?
+name = ->(file) { file.delete_prefix("#{ROOT}/") }
+if list
+  puts files.map(&name)
+  exit 0
+end
+abort "bin/test: no test files" if files.empty? && !shard
 
-workers = Integer(ENV["GEMBANI_TEST_WORKERS"] || Etc.nprocessors, exception: false)
+workers = Integer(ENV["GEMBANI_TEST_WORKERS"] || TestShard.cpus, exception: false)
 abort "bin/test: GEMBANI_TEST_WORKERS must be a whole number of 1 or more" unless workers && workers >= 1
 
 before = begin JSON.parse(File.read(TIMES)) rescue {} end
 before = {} unless before.is_a?(Hash)
-name = ->(file) { file.delete_prefix("#{ROOT}/") }
 # Slowest first, so the whole ends near the slowest file's time.
 order = files.sort_by { |file| [ -(before[name.(file)] || 0), -File.size(file), file ] }
 
@@ -55,44 +86,68 @@ order.each { |file| queue << file }
 queue.close
 lock = Mutex.new
 started = Time.now
+scratch = Dir.mktmpdir("gembani-test-report")
+at_exit { FileUtils.rm_rf(scratch) }
 
 threads = Array.new([ workers, files.size ].min) do
   Thread.new do
     while (file = queue.pop)
+      reported = File.join(scratch, "#{name.(file).tr('/', '_')}.json")
       command = [ RbConfig.ruby, file ]
       command += [ "--seed", seed ] if seed
       t = Time.now
-      out, status = Open3.capture2e(*command, chdir: ROOT)
-      lock.synchronize { results[file] = { out: out, status: status, time: Time.now - t } }
+      out, status = Open3.capture2e({ "GEMBANI_TEST_REPORT_FILE" => reported }, *command, chdir: ROOT)
+      lock.synchronize { results[file] = { out: out, status: status, time: Time.now - t, reported: reported } }
     end
   end
 end
 threads.each(&:join)
 
-totals = Hash.new(0)
+tests = []
 failed = []
 files.each do |file|
   r = results.fetch(file)
   puts "=== #{name.(file)} (#{format('%.1f', r[:time])} s)"
   puts r[:out]
-  if (m = r[:out].match(/(\d+) runs, (\d+) assertions, (\d+) failures, (\d+) errors, (\d+) skips/))
-    %i[runs assertions failures errors skips].each_with_index { |key, i| totals[key] += m[i + 1].to_i }
+  mine = begin JSON.parse(File.read(r[:reported])) rescue nil end
+  if mine.is_a?(Array)
+    tests.concat(mine)
   else
-    totals[:errors] += 1 # it never got to say how it ended
+    tests << TestReport.died(name.(file), r[:status], r[:out]) # it never got to say how it ended
     puts "bin/test: #{name.(file)} did not report a result"
   end
-  failed << name.(file) unless r[:status].success? && m
+  failed << name.(file) unless r[:status].success? && mine.is_a?(Array)
 end
 
+elapsed = Time.now - started
+commit = begin
+  out, status = Open3.capture2e("git", "rev-parse", "HEAD", chdir: ROOT)
+  status.success? ? out.strip : nil
+rescue SystemCallError
+  nil
+end
+command = [ "bin/test", *ARGV ].join(" ")
+command += " (shard #{shard[0]} of #{shard[1]})" if shard
+document = TestReport.document(
+  commit: commit, at: started.utc.iso8601, command: command, seed: seed, workers: [ workers, [ files.size, 1 ].max ].min, seconds: elapsed,
+  files: files.to_h { |file| [ name.(file), results[file][:time] ] }, tests: tests
+)
+begin
+  TestReport.write(TestReport.directory(ROOT), document)
+rescue SystemCallError => e
+  warn "bin/test: test report not written: #{e.message}"
+end
+
+t = document["totals"]
 puts
-puts "#{totals[:runs]} runs, #{totals[:assertions]} assertions, #{totals[:failures]} failures, #{totals[:errors]} errors, " \
-     "#{totals[:skips]} skips in #{format('%.1f', Time.now - started)} s (#{files.size} files, #{[ workers, files.size ].min} at a time)"
+puts "#{t['runs']} runs, #{t['assertions']} assertions, #{t['failures']} failures, #{t['errors']} errors, " \
+     "#{t['skips']} skips in #{format('%.1f', elapsed)} s (#{files.size} files, #{[ workers, files.size ].min} at a time)"
 puts "Slowest:"
 files.sort_by { |file| -results[file][:time] }.first(5).each { |file| puts format("  %6.1f s  %s", results[file][:time], name.(file)) }
 puts "Failed: #{failed.join(', ')}" unless failed.empty?
 
 # Times are kept only from a run of every file, so a run of one file does not forget the others.
-if paths.empty?
+if paths.empty? && !shard
   File.write(TIMES, JSON.generate(files.to_h { |file| [ name.(file), results[file][:time].round(2) ] })) rescue nil
 end
 exit(failed.empty? ? 0 : 1)

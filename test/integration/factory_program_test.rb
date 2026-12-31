@@ -18,7 +18,7 @@ class FactoryProgramTest < ClientTest
     @source = File.join(@sandbox, "source")
     @home = File.join(@sandbox, "home") # never the real one: the program moves what an older version kept there
     FileUtils.mkdir_p(@home)
-    @client_env = { "HOME" => @home, "GEMBANI_ENV" => @file, "GEMBANI_SOURCE" => @source, "CLAUDE_CONFIG_DIR" => nil, "CODEX_HOME" => nil, "PATH" => ENV["PATH"] }
+    @client_env = { "HOME" => @home, "GEMBANI_ENV" => @file, "GEMBANI_SOURCE" => @source, "CLAUDE_CONFIG_DIR" => nil, "CODEX_HOME" => nil, "PATH" => tools_without_gh }
     %w[URL TOKEN ENV SOURCE PREVIEWS FOLLOW_SECONDS].each { |name| @client_env["GEMBANI_#{name}"] ||= nil; @client_env["FACTORY_#{name}"] = nil }
     File.write(@file, "GEMBANI_URL=#{@server.url}\nGEMBANI_TOKEN=fm_good\n")
   end
@@ -68,7 +68,7 @@ class FactoryProgramTest < ClientTest
     FileUtils.mkdir_p(fake)
     File.write(File.join(fake, "git"), "#!/bin/sh\necho \"$*\" >> #{@sandbox}/git.log\necho 'fatal: no' >&2\nexit 128\n")
     File.chmod(0o755, File.join(fake, "git"))
-    said, = Open3.capture2e(@client_env.merge("PATH" => "#{fake}:#{ENV['PATH']}"), "ruby", program, "sync")
+    said, = Open3.capture2e(@client_env.merge("PATH" => "#{fake}:#{@client_env['PATH']}"), "ruby", program, "sync")
     assert_match "sim: #{File.join(@source, 'sim')} (not cloned: this machine's git cannot read it)", said
     assert_match "gh auth setup-git", said
     tried = File.readlines(File.join(@sandbox, "git.log")).grep(/clone/).map { |line| line.split[-2] }
@@ -206,7 +206,7 @@ class FactoryProgramTest < ClientTest
                         "other" => { "type" => "stdio", "command" => "other-mcp", "args" => [] } },
       "projects" => { "/somewhere" => { "mcpServers" => { "factory" => { "command" => "ruby", "args" => [ "/opt/lab/bin/factory", "mcp" ] } } } } }))
 
-    said, status = Open3.capture2e(@client_env.merge("GEMBANI_TOKEN" => "fm_good", "PATH" => "#{fake}:#{ENV['PATH']}"), "ruby", program, "setup",
+    said, status = Open3.capture2e(@client_env.merge("GEMBANI_TOKEN" => "fm_good", "PATH" => "#{fake}:#{@client_env['PATH']}"), "ruby", program, "setup",
       "--url", "#{@server.url}")
     assert status.success?, said
     assert_match "Claude Code's \"factory\" MCP server runs #{File.join(@home, 'bin/factory-mcp')}, which no longer exists: it is replaced by \"gembani\".", said
@@ -222,7 +222,7 @@ class FactoryProgramTest < ClientTest
     assert_equal 3, settings["numStartups"]
 
     File.write(File.join(@home, "calls.log"), "")
-    said, status = Open3.capture2e(@client_env.merge("PATH" => "#{fake}:#{ENV['PATH']}"), "ruby", program, "setup", "--url", "#{@server.url}")
+    said, status = Open3.capture2e(@client_env.merge("PATH" => "#{fake}:#{@client_env['PATH']}"), "ruby", program, "setup", "--url", "#{@server.url}")
     assert status.success?, said
     assert_equal [ "mcp remove --scope user gembani", "mcp add --scope user gembani -- #{RbConfig.ruby} #{program} mcp" ],
       File.readlines(File.join(@home, "calls.log"), chomp: true).grep(/\Amcp/), "again: gembani's entry is written afresh, and nothing old is left to remove"
@@ -230,7 +230,7 @@ class FactoryProgramTest < ClientTest
 
     File.write(File.join(fake, "claude"), "#!/bin/sh\necho \"$*\" >> \"$HOME/calls.log\"\necho 'it broke' >&2\nexit 1\n")
     File.write(File.join(@home, ".claude.json"), JSON.generate({ "mcpServers" => { "factory" => { "command" => RbConfig.ruby, "args" => [ "/gone/factory", "mcp" ] } } }))
-    said, = Open3.capture2e(@client_env.merge("PATH" => "#{fake}:#{ENV['PATH']}"), "ruby", program, "setup", "--url", "#{@server.url}")
+    said, = Open3.capture2e(@client_env.merge("PATH" => "#{fake}:#{@client_env['PATH']}"), "ruby", program, "setup", "--url", "#{@server.url}")
     assert_match "Claude Code could not be connected: it broke", said
     assert_match "Its old \"factory\" entry was left as it is.", said
     assert_no_match "remove --scope user factory", File.read(File.join(@home, "calls.log")), "never removed before the new one is written"
@@ -240,9 +240,12 @@ class FactoryProgramTest < ClientTest
 
   def program = PROGRAM
 
-  # A PATH with git and ruby and no gh, whatever this machine has.
+  # A PATH with git and ruby and no gh, claude or codex (nor a version manager's shim for them), whatever this
+  # machine has: each one `setup` and `status` ask is a process, and a shim for node starts dozens more.
   def tools_without_gh
     tools = File.join(@sandbox, "tools")
+    return tools if File.directory?(tools)
+
     FileUtils.mkdir_p(tools)
     git = ENV["PATH"].split(":").map { |directory| File.join(directory, "git") }.find { |file| File.executable?(file) }
     File.symlink(git, File.join(tools, "git"))

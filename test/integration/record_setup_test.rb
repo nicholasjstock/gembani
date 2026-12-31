@@ -211,7 +211,9 @@ class RecordSetupTest < Minitest::Test
     assert_includes out, "ABCD-1234"
   end
 
-  # A fake docker: the machine's session log is a file, the recorder runs until killed.
+  # A fake docker: the machine's session log is a file, the recorder runs until killed, or (with `recorder_exit`)
+  # until the script has read the session once, so nothing waits for time to pass. The script's own wait between
+  # two looks at the session (2 s) is a `sleep` of the fake machine's PATH, which waits a tenth of that.
   def run_with_fake_machine(session, recorder_exit: nil)
     Dir.mktmpdir do |dir|
       File.write(File.join(dir, "session.log"), session)
@@ -221,11 +223,12 @@ class RecordSetupTest < Minitest::Test
         case $1 in
           info|build|create|cp|rm|run) exit 0 ;;
           kill) touch "$FAKE/killed"; exit 0 ;;
-          start) #{recorder_exit ? "sleep 1; exit #{recorder_exit}" : 'while [ ! -f "$FAKE/killed" ]; do sleep 0.1; done; exit 137'} ;;
-          exec) case $* in *"cat /tmp/session.log"*) cat "$FAKE/session.log"; exit 0 ;; esac; exit 1 ;;
+          start) #{recorder_exit ? "while [ ! -f \"$FAKE/read\" ]; do sleep 0.02; done; exit #{recorder_exit}" : 'while [ ! -f "$FAKE/killed" ]; do sleep 0.1; done; exit 137'} ;;
+          exec) case $* in *"cat /tmp/session.log"*) touch "$FAKE/read"; cat "$FAKE/session.log"; exit 0 ;; esac; exit 1 ;;
         esac
       SH
       File.chmod(0o755, docker)
+      File.write(File.join(dir, "sleep"), "#!/bin/sh\nexec '#{ENV['PATH'].split(File::PATH_SEPARATOR).map { |directory| File.join(directory, 'sleep') }.find { |file| File.executable?(file) }}' 0.1\n", perm: 0o755)
       env = { "FAKE" => dir, "PATH" => "#{dir}:#{ENV['PATH']}", "WITH_CLAUDE" => "0" }
       Open3.capture3(env, File.join(ROOT, "script/record-setup"), "--dry-run", "--out", File.join(dir, "out"), chdir: dir)
     end
@@ -260,7 +263,7 @@ class RecordSetupTest < Minitest::Test
       ok = system("ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=1200x720:rate=25:duration=3",
                   "-f", "lavfi", "-i", "color=c=black:size=1200x720:rate=25:duration=10",
                   "-f", "lavfi", "-i", "testsrc2=size=1200x720:rate=25:duration=2",
-                  "-filter_complex", "[0][1][2]concat=n=3:v=1:a=0,format=yuv420p", "-c:v", "libx264", mp4)
+                  "-filter_complex", "[0][1][2]concat=n=3:v=1:a=0,format=yuv420p", "-c:v", "libx264", "-preset", "ultrafast", mp4) # the same pictures, made fast
       assert ok
       gif = File.join(dir, "out.gif")
       assert system("sh", File.join(ROOT, "sandbox/make-gif"), mp4, gif)
