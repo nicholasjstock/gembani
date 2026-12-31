@@ -403,13 +403,18 @@ class WireCasesTest < ClientTest
     # git says it is 2.0.0 only where the case holds that it says so; elsewhere the machine's own git is the one the agent runs.
     File.write(File.join(tools, "git"), "#!/bin/sh\n[ \"$1\" = \"--version\" ] && { echo 'git version 2.0.0'; exit 0; }\nexec #{@git} \"$@\"\n") if @says_git_2
     %w[claude codex].each { |name| File.write(File.join(tools, name), "#!/bin/sh\nexit 1\n") }
-    # A check's command that waits whole seconds (`sleep 2`: it is still running when the next command comes) waits a tenth of that here: the same order, in less time.
+    # A check's command that waits whole seconds (`sleep 2`: it is still running while the agent does the rest) waits here until the agent has
+    # nothing else to do (`quiet` opens the gate), and then a tenth of that: the same order, in the time the work takes, not the time it was
+    # guessed to take. Not opened, it waits the whole of it as it was.
     real_sleep = ENV["PATH"].split(File::PATH_SEPARATOR).map { |directory| File.join(directory, "sleep") }.find { |file| File.executable?(file) }
+    @gate = File.join(@sandbox, "gate")
     File.write(File.join(tools, "sleep"), <<~SH)
       #!/bin/sh
       case "$1" in
         ''|*[!0-9]*) exec #{real_sleep} "$@" ;;
       esac
+      polls=$(( $1 * 100 ))
+      while [ ! -e #{@gate.shellescape} ] && [ "$polls" -gt 0 ]; do #{real_sleep} 0.01; polls=$(( polls - 1 )); done
       ms=$(( $1 * 100 ))
       exec #{real_sleep} "$((ms / 1000)).$(printf %03d $((ms % 1000)))"
     SH
@@ -479,8 +484,10 @@ class WireCasesTest < ClientTest
       before = [ @server.events.size, @server.uploads.size ]
       agent.turn
       running = (JSON.parse(File.read(@state_file))["checks"] || {}).keys
-      return if before == [ @server.events.size, @server.uploads.size ] && running.empty?
+      idle = before == [ @server.events.size, @server.uploads.size ]
+      return if idle && running.empty?
 
+      FileUtils.touch(@gate) if idle # nothing but the checks is left to wait for: let them go on
       wait_for_check(running)
     end
     flunk "the agent never went quiet"
