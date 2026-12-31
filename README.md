@@ -861,6 +861,12 @@ The tests run the real program against a fake server and local git repositories:
 gems. They need Ruby 3.0 or newer with minitest, and git; the preview tests need Linux. The command is
 `tests` in `factory.yml` (its syntax checks, then `bin/test`).
 
+`tests` runs in boxes (an environment of `factory.yml`, image `factory/environments/tests.Dockerfile`: Ruby 4.0.1 and git; 2 vCPU,
+4 GB, 3 shards), where a machine provides them; each shard's report is in `shard-<i>/test-report/`. A box has no Docker daemon, so
+`test/integration/docker_environment_test.rb` skips there, and the command `docker_tests`
+(`GEMBANI_TEST_DOCKER=1 bin/test test/integration/docker_environment_test.rb`, no environment, so on the machine) runs it after `test` in the
+workflows that check a change.
+
 ```sh
 bin/test                                          # every test file, one ruby process each, as many at a time as there are processors
 bin/test test/integration/factory_preview_test.rb # only these files (or directories); --seed N is passed to each
