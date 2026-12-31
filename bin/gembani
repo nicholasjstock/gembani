@@ -6646,10 +6646,12 @@ module Gembani
             Process.clock_gettime(Process::CLOCK_MONOTONIC)
           end
 
+          # A program asked to stop is not running, whether or not it has ended yet: nothing is written to it after.
           def running?
             @starting.synchronize do
+              return false if @stopped
               return true if @stdin && @hello
-              return false if @stopped || (@ended_at && now - @ended_at < @restart_after)
+              return false if @ended_at && now - @ended_at < @restart_after
 
               start
             end
