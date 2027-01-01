@@ -43,6 +43,7 @@ then:
         edit_pr: true
         close_pr: true
         host_load: true
+        session_view: true
         environments:
           provider: test
 - claim:

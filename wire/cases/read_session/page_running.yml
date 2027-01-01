@@ -1,0 +1,57 @@
+says: the server reads a running job's session from the start; the page goes up as a file checked by its SHA-256, and the answer says where to go on
+since: "2.36"
+needs: [session_view]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  running: { run-1: job-1 }
+  paneyard:
+    runs:
+      run-1:
+        status: running
+        session: { live: true, agentStatus: working }
+        session_events:
+          agent_status: working
+          list:
+          - { kind: input, text: "Fix the greeting." }
+          - { kind: message, text: "I will read README.md first." }
+          - { kind: tool_call, id: t1, name: Read, input: { file_path: README.md } }
+command:
+  op: read_session
+  arguments: { launch: job-1, from: 0 }
+then:
+- upload:
+    session: cmd-1
+    page:
+      schema: 1
+      from: 0
+      next: 3
+      events:
+      - { seq: 0, at: null, kind: input, text: "Fix the greeting." }
+      - { seq: 1, at: null, kind: message, text: "I will read README.md first." }
+      - { seq: 2, at: null, kind: tool_call, id: t1, name: Read, input: { file_path: README.md } }
+      more: false
+      exited: false
+      agent_status: working
+      source: process_stream
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        from: 0
+        next: 3
+        events: 3
+        more: false
+        exited: false
+        agent_status: working
+        bytes: $bytes
+        sha256: $sha
+        redacted: 0
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

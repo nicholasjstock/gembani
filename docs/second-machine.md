@@ -5,7 +5,7 @@ computer), and a second **instance** beside it whose jobs' agents each run in a 
 The second shares nothing with the first but the program file (README, "Two instances on one computer"), and is taken
 away again without touching the first. The instance is called `box` here; any name of letters, digits, `-` and `_` will do.
 
-Needs gembani 2.35 or later (`gembani version`), a provider of agent boxes (`docker`, built in, or a plug-in program: README,
+Needs gembani 2.36 or later (`gembani version`), a provider of agent boxes (`docker`, built in, or a plug-in program: README,
 "Agents in boxes"; `docs/environment-plugins.md`, "Agent boxes"), and a Claude subscription you are signed in to on this computer.
 
 Nothing below changes the first machine: every command names the instance, and a command without `--instance` is the first's.

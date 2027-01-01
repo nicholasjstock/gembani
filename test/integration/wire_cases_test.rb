@@ -469,7 +469,9 @@ class WireCasesTest < ClientTest
       end
     end
     @host = world["host"]
-    @running = world.dig("operator", "running") # { run id => the job's key }
+    @running = world["running"] || world.dig("operator", "running") # { run id => the job's key }
+    @launched = world["launched"] || {} # { the job's key => run id }: jobs this machine started, and no longer follows (ended)
+    @session_view = world["session_view"] != "off" # the person on this machine's switch (`gembani session-view`)
     server.fetch("result_files", {}).each { |result, files| files.each { |path, text| @server.result_files[[ result.to_i, path ]] = text } }
     paneyard.fetch("runs", {}).each do |id, own|
       @paneyard.runs[id] = { "runId" => id, "status" => "queued", "backend" => "process", "arguments" => { "workspace" => "sim" } }.merge(own)
@@ -499,9 +501,10 @@ class WireCasesTest < ClientTest
     operator = Role::OperatorRequests.new(state: state, directory: @operator_directory, log: ->(line) { @said << line },
                                           secrets: Role::OperatorSecrets.new(paneyard: paneyard, docker: @docker))
     (@running || {}).each { |run, launch| state.watching[run] = { "workspace" => "sim", "launch" => launch } } # runs the agent follows, as queue_job made it
+    state["launches"] = @launched.to_h { |launch, run| [ launch, { "run_id" => run, "workspace" => "sim" } ] } if @launched.any?
     own = @bundled ? { workspaces: Role::Workspaces.new(root: File.join(@sandbox, "workspaces"), repositories: kept) } : {}
-    Role::Agent.new(server: server, state: state, worker: Role::Worker.new(paneyard: paneyard, repositories: kept, checks: checks, server: server, trials: Gembani::Trials.new(root: File.join(@sandbox, "trials")), operator: operator, **own),
-                    repositories: kept, checks: checks, operator: operator, capabilities: -> { Role::Capabilities.discover(paneyard: paneyard, environments: @service, agent_boxes: @agent_boxes, jobs_unavailable: @jobs_unavailable, bundled: (@bundled ? "paneyard-commit" : nil)) }, disk: -> { @disk }, host: -> { @host || {} }, movement: (WaitingMovement.new(@moving_to) if @moving_to), environment_status: -> { @service&.status? ? @service.status_now : nil }, agent_boxes: (Struct.new(:tidy).new if @agent_boxes), log: ->(line) { @said << line })
+    Role::Agent.new(server: server, state: state, worker: Role::Worker.new(paneyard: paneyard, repositories: kept, checks: checks, server: server, trials: Gembani::Trials.new(root: File.join(@sandbox, "trials")), operator: operator, session_view: -> { @session_view }, **own),
+                    repositories: kept, checks: checks, operator: operator, capabilities: -> { Role::Capabilities.discover(paneyard: paneyard, environments: @service, agent_boxes: @agent_boxes, jobs_unavailable: @jobs_unavailable, bundled: (@bundled ? "paneyard-commit" : nil), session_view: @session_view) }, disk: -> { @disk }, host: -> { @host || {} }, movement: (WaitingMovement.new(@moving_to) if @moving_to), environment_status: -> { @service&.status? ? @service.status_now : nil }, agent_boxes: (Struct.new(:tidy).new if @agent_boxes), session_view: -> { @session_view }, log: ->(line) { @said << line })
   end
 
   # Turns until one says nothing new and no check is running.
@@ -543,6 +546,9 @@ class WireCasesTest < ClientTest
         upload = uploads.shift
         own = route == "/machine/artifacts" ? { "launch" => upload["launch"] } : { "check" => upload["key"] }
         [ { "upload" => own.merge("path" => upload["path"], "content" => upload["bytes"].dup.force_encoding("UTF-8").scrub) } ]
+      elsif route == "/machine/session_pages"
+        upload = uploads.shift
+        [ { "upload" => { "session" => upload["key"], "page" => JSON.parse(upload["bytes"]) } } ]
       elsif request["method"] == "GET" && route.start_with?("/machine/results/")
         [ { "fetch" => request["path"] } ]
       elsif route == "/machine/commands" && (told = JSON.parse(request["body"]).slice("disk", "host", "environment_status", "waits")).any?
@@ -738,6 +744,7 @@ class WireCasesTest < ClientTest
     @uploads_before = @server.uploads.size
     before = snapshot
     commands = WireCases.commands(data)
+    @grows = data["grows"]
     @bound = WireCases.bound_names(commands.map { |command| command["arguments"] }).to_h { |name| [ name, "example-#{name.delete_prefix('$')}" ] }
     commands.each do |command|
       @server.add_command(command["key"], command["op"], sha_of(deep(command["arguments"]) { |text| @bound.fetch(text, text) }))
@@ -769,6 +776,7 @@ class WireCasesTest < ClientTest
     mark = @server.requests.size
     kept = @server.events.size
     @uploads_before = @server.uploads.size
+    @grows.to_h.each { |run, more| own = @paneyard.runs[run]["session_events"]; own["list"] += more } # the session went on meanwhile
     @server.hand_again = true
     agent.turn
     @server.hand_again = false

@@ -1,0 +1,29 @@
+says: a Paneyard that gives no events (its get_run has no eventsFrom answer) is said so
+since: "2.36"
+needs: [session_view]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  running: { run-1: job-1 }
+  paneyard:
+    runs:
+      run-1:
+        status: running
+        session: { live: true, agentStatus: working }
+command:
+  op: read_session
+  arguments: { launch: job-1, from: 0 }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: "this machine's Paneyard is too old to give a session's events (get_run has no eventsFrom answer): update gembani on this machine"
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

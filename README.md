@@ -90,9 +90,18 @@ Where the server asks for it (`work_ref` on a push), a run's work is kept on Git
 by that name. The rules are the same there (the run's own name only, never forced). A branch of that name is on GitHub
 only once the work is proposed, since a PR needs one, and from then on both are moved together.
 
-The agent's transcript, screen and prompt never leave the machine. The server gets the job's state, its report and
-handoff, and the files a job or check saved. To see what jobs are doing, use `gembani status` or `gembani dashboard`
-on the machine. `gembani preview` runs a repository's `services:` from `factory.yml` on your own machine at a PR's
+**What leaves the machine of what a session did (changed in 2.36; the same words are in `wire/README.md`).**
+
+- **OLD:** the agent's transcript, screen and prompt never leave the machine. The server gets the job's state, its report and handoff, and the files a job or check
+  saved. A session is watched on its machine (`gembani status`, `gembani dashboard`).
+- **NEW:** the structured events of **one job the server itself started** (a job with the server's key: never any other session, pane or run of the person's own
+  Paneyard) leave the machine **only when the server asks for that job by a command** (`read_session`), **page by page**; the server may ask **only on behalf of the
+  machine's own person** (the server's side enforces who; `wire/README.md` says that this is the contract). The person can turn it off on the machine.
+- **Unchanged:** nothing of it rides on the `job` event or any other event the machine sends unasked (`Worker::PRIVATE`, `transcriptTail lastScreen promptPath transcripts`,
+  stays stripped and does not shrink); the raw rendered transcript, the screen and the prompt's path are never sent: raw stays on the machine (`gembani dashboard`, its
+  raw route); credentials, tokens and auth state never leave under any reading; the machine always calls out and nothing calls it; no message goes to a session from the server.
+
+To see what jobs are doing, use `gembani status` or `gembani dashboard` on the machine (or the server's own page, when the person has left session view on). `gembani preview` runs a repository's `services:` from `factory.yml` on your own machine at a PR's
 head, a branch's or a run's work (`gembani preview run 310`); it is not part of a workflow, and the server runs nothing for it.
 
 One piece of work, end to end:
@@ -623,6 +632,39 @@ A machine that switched environments on also tells Lab what its provider holds, 
 `status` prints it once (`--lines N` of each job's latest steps, 3 by default). `dashboard` serves the same as a page that
 updates itself, until ctrl-c. It listens on 127.0.0.1 only, and its address carries a key made for that run: use
 the address the command prints.
+
+### Session view: the server reads one job's events (2.36)
+
+**On by default.** A machine that runs jobs announces the optional capability `session_view`; the server may then send it the command `read_session` for a job it
+started here, and the machine answers with one page of that job's structured events (Paneyard's `eventsFrom`), with secrets removed. The person on the machine turns
+it off with one command and one setting, and `gembani status` shows which it is:
+
+```
+gembani session-view          # says: "Session view: on (the default). ..."
+gembani session-view off      # GEMBANI_SESSION_VIEW=off in machine.env; `on` turns it back on
+```
+
+Off, the capability is not announced (within a turn of the change, no restart), and a `read_session` that arrives anyway is refused with the reason. The operator who
+installs this is asked to confirm the default.
+
+What is read: only a job this machine started for the server (its key, the `launch` of the `queue_job`, is remembered here, so a job that has ended and is no longer
+followed can still be read while Paneyard keeps its session record); a run id, a session or a pane of the person's own Paneyard is not a key and is refused.
+One page is at most **256 KB** (`262144` bytes of JSON); a bigger one is cut **at an event boundary** and `next` says where to go on (one event alone over the bound has its
+long texts cut, with the size said). It is uploaded as a file checked by SHA-256 (the way job artifacts are), and the answer names it. Asking again changes nothing
+and answers the same page (the agent says its first answer again and reads nothing). Fields and the reasons for a refusal are in `wire/README.md`.
+
+**Redaction.** Before anything is sent, one function (`SessionView::Redaction`) replaces with `[redacted]`, wherever it is in an event (its text, a tool call's input, a
+result): every value the machine knows to be secret (its own token for the server; the values of settings and environment variables whose names say secret, such as
+`GEMBANI_CLAUDE_TOKEN`; the token `gh` holds; an operator's secret it delivered to a job's file, for as long as the process runs) and the well-known credential shapes
+(private key blocks, `Authorization:` headers and `Bearer` tokens, common token prefixes such as `ghp_`, `github_pat_`, `sk-ant-`, `AKIA`, `xox`, JWTs, and `NAME=value` where
+the name says token or secret). **What it cannot catch:** a secret the machine never knew that matches no shape (a password a person typed into a prompt, a key
+printed in some private format), a known secret that Paneyard cut in the middle (a clip that leaves half of it), and one that was transformed (encoded, split over two
+events). A job's agent can still print what it can read: the person should not leave session view on for work whose agent handles secrets the machine does not hold. A secret an
+operator delivered is forgotten when the process restarts, so a restart forgets to redact it (the shapes still apply).
+
+While a person is watching (a `read_session` was answered in the last 30 seconds) the agent calls in every 0.5 s instead of every 2 s, so the next page is held
+by the server in about half a second; idle, a first page takes up to the 2 s pause. A turn answers at most 6 reads, at the same time (a turn waits for the slowest, not for
+each: Paneyard is asked with a 5 s wait), at most one per job; the rest are handed out again and answered the next turn.
 
 ### The agent viewer (2.35)
 

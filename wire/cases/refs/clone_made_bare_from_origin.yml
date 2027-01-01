@@ -41,6 +41,7 @@ then:
         edit_pr: true
         close_pr: true
         host_load: true
+        session_view: true
 - event:
     kind: refs
     payload:

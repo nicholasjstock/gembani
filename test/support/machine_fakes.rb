@@ -14,20 +14,24 @@ require "uri"
 class TinyHttp
   attr_reader :url
 
-  def initialize(&answer)
+  # `threaded`: each request is served in a thread of its own (one that takes its time does not hold up the others).
+  def initialize(threaded: false, &answer)
     @answer = answer
     @server = TCPServer.new("127.0.0.1", 0)
     @url = "http://127.0.0.1:#{@server.addr[1]}"
     @thread = Thread.new do
       loop do
         client = @server.accept
-        begin
-          serve(client)
-        rescue StandardError => error
-          warn "#{self.class}: #{error.class}: #{error.message}"
-        ensure
-          client.close unless client.closed?
+        handle = lambda do
+          begin
+            serve(client)
+          rescue StandardError => error
+            warn "#{self.class}: #{error.class}: #{error.message}"
+          ensure
+            client.close unless client.closed?
+          end
         end
+        threaded ? Thread.new(&handle) : handle.call
       end
     rescue IOError, Errno::EBADF
       nil
@@ -74,6 +78,8 @@ class FakeFactory
   attr_accessor :down, :deaf
   # A path whose upload it refuses (422).
   attr_accessor :refuse_path
+  # Refuses every session page (422).
+  attr_accessor :refuse_pages
   # `hand_again`: commands are handed out even once answered (as to a machine whose answer the server never got).
   attr_accessor :hand_again
   # `hands_new_work_to_waiting`: it ignores `waits` in a call in, as a server older than 2.31 does; otherwise a machine that says it
@@ -162,8 +168,9 @@ class FakeFactory
       return nil if deaf && list.any? { |event| event["kind"] == deaf }
 
       json(200, "held" => held)
-    when [ "POST", "/machine/artifacts" ], [ "POST", "/machine/check_artifacts" ]
+    when [ "POST", "/machine/artifacts" ], [ "POST", "/machine/check_artifacts" ], [ "POST", "/machine/session_pages" ]
       return json(422, "error" => "the file is not what its SHA-256 says") unless Digest::SHA256.hexdigest(body) == headers["x-sha256"]
+      return json(422, "error" => "the server does not take pages") if route == "/machine/session_pages" && refuse_pages
       return json(422, "error" => "#{query['path']} is not a path inside the job's output") if query["path"].to_s.split("/").include?("..")
 
       return json(422, "error" => "#{query['path']} is refused") if refuse_path && query["path"] == refuse_path
@@ -218,7 +225,7 @@ class FakeMachinePaneyard
   # :json, :sse (one event), or :drop (reads the request and hangs up).
   attr_accessor :style, :takes_files, :subscription_usage, :refuse_herdr
 
-  def initialize(root)
+  def initialize(root, threaded: false)
     @root = root
     @calls = []
     @runs = {}
@@ -226,7 +233,7 @@ class FakeMachinePaneyard
     @style = :json
     @takes_files = true
     Gembani::MachineRole::Paneyard.forget_schemas
-    @http = TinyHttp.new { |*request| answer(*request) }
+    @http = TinyHttp.new(threaded: threaded) { |*request| answer(*request) }
   end
 
   def url
@@ -297,6 +304,22 @@ class FakeMachinePaneyard
     { "tools" => [ { "name" => "queue_run", "inputSchema" => { "type" => "object", "properties" => properties } } ] }
   end
 
+  # As Paneyard answers `eventsFrom` (docs/session-events.md): from the position, at most 500 events each with its seq, `next`, `exited`, `agentStatus`
+  # and `source`; a run whose record is gone has `source` nil and a `reason`. A run has its events as `session_events`: a list, or
+  # { list:, exited:, agent_status:, source:, reason: }.
+  def session_events_of(run, from)
+    own = run["session_events"]
+    own = { "list" => own } if own.is_a?(Array)
+    list = Array(own["list"]).each_with_index.map { |event, at| { "seq" => at, "at" => nil }.merge(event) }
+    from = [ from.to_i, 0 ].max
+    from = [ list.size + from, 0 ].max if from.negative?
+    page = list.drop(from).first(500)
+    return { "schema" => 1, "from" => 0, "next" => 0, "events" => [], "agentStatus" => own["agent_status"], "exited" => true, "source" => nil, "reason" => own["reason"] } if own["gone"]
+
+    { "schema" => 1, "from" => from, "next" => from + page.size, "events" => page, "agentStatus" => own["agent_status"] || "working", "exited" => own["exited"] == true,
+      "source" => own["source"] || "process_stream" }.compact
+  end
+
   def live?(run)
     run["session"].is_a?(Hash) && run["session"]["live"]
   end
@@ -329,7 +352,9 @@ class FakeMachinePaneyard
       return [ { "message" => "run not found" }, true ] unless run
 
       said = run["transcript"] if arguments["transcriptFrom"] && run["backend"] == "process" && live?(run)
-      [ run.reject { |key, _| %w[arguments transcript].include?(key) }.merge(said ? { "transcript" => { "from" => 0, "lines" => said } } : {}), false ]
+      shown = run.reject { |key, _| %w[arguments transcript session_events].include?(key) }.merge(said ? { "transcript" => { "from" => 0, "lines" => said } } : {})
+      shown = shown.merge("events" => session_events_of(run, arguments["eventsFrom"])) if arguments.key?("eventsFrom") && run.key?("session_events")
+      [ shown, false ]
     when "list_runs"
       mine = runs.values.select { |run| run["arguments"]["workspace"] == arguments["workspace"] }
       [ { "workspace" => arguments["workspace"], "runs" => mine.map { |run| run.reject { |key, _| key == "arguments" } } }, false ]

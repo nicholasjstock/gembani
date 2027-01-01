@@ -48,7 +48,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.35"
+  VERSION = "2.36"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -77,6 +77,9 @@ module Gembani
                                    --bind ADDRESS serves on another address (guarded only by its key),
                                    --allow-host HOST (repeatable) accepts another Host, a name alone on
                                    any port; set as GEMBANI_DASHBOARD_BIND, _HOSTS (comma-separated), _PORT
+      #{PROGRAM} session-view [on|off]  whether the server may read, on request, one job's agent events (what the agent said and
+                                   did, with secrets removed) for a job the server started on this machine; on by
+                                   default (GEMBANI_SESSION_VIEW in machine.env); `status` shows it
       #{PROGRAM} update               replace this program with the server's current version, and refresh
                                    the #{PROGRAM} skill
       #{PROGRAM} skill                install or refresh the #{PROGRAM} skill (how an agent works with Factory)
@@ -4779,6 +4782,9 @@ AGENT_VIEW_STYLE
       # The server answered, refusing.
       class Refused < StandardError; end
 
+      # The machine's own credential for the server: one of the values Redaction always removes.
+      attr_reader :token
+
       def initialize(url:, token:, timeout: 30)
         @url = url.to_s.chomp("/")
         @token = token
@@ -4805,6 +4811,11 @@ AGENT_VIEW_STYLE
       # One file of a finished job's artifacts.
       def upload(launch, path, bytes, sha256)
         post("/machine/artifacts?#{URI.encode_www_form(launch: launch, path: path)}", bytes, "application/octet-stream", "X-Sha256" => sha256)
+      end
+
+      # One page of a job's session events (read_session), kept with the command that asked for it.
+      def upload_session_page(key, bytes, sha256)
+        post("/machine/session_pages?#{URI.encode_www_form(key: key)}", bytes, "application/octet-stream", "X-Sha256" => sha256)
       end
 
       # One file a check's command left behind, kept with its step.
@@ -5026,6 +5037,11 @@ AGENT_VIEW_STYLE
         call("get_run", runId: run_id, workspace: workspace)
       end
 
+      # The same Paneyard, asked with a shorter wait (a read a person is waiting for).
+      def with_timeout(seconds)
+        seconds < @timeout ? self.class.new(url: @url, timeout: seconds) : self
+      end
+
       # The model `run` (get_run's answer) says it started on, or nil. Paneyard says it only
       # in the transcript of a live claude job on its process backend; the transcript itself
       # is not kept.
@@ -5175,7 +5191,7 @@ AGENT_VIEW_STYLE
       # `bundled`: the commit of gembani's own Paneyard when that is the one `paneyard`
       # reaches (`gembani work`, GEMBANI_PANEYARD_BUNDLED), else nil: the server then knows
       # its jobs go to that Paneyard, process backend only.
-      def discover(paneyard: Paneyard.new(timeout: 5), bundled: MachineRole.presence(ENV["GEMBANI_PANEYARD_BUNDLED"]), environments: nil, agent_boxes: nil, jobs_unavailable: nil)
+      def discover(paneyard: Paneyard.new(timeout: 5), bundled: MachineRole.presence(ENV["GEMBANI_PANEYARD_BUNDLED"]), environments: nil, agent_boxes: nil, jobs_unavailable: nil, session_view: true)
         found = TOOLS.map { |name, command| [ name, { "version" => first_line(*command) } ] }.to_h
         found["gh"]["signed_in"] = succeeds?("gh", "auth", "status") if found["gh"]["version"]
         # The GitHub login `gh` is signed in as here (nil: none). The server sends a person's PR operations only to a machine whose login is theirs.
@@ -5225,6 +5241,9 @@ AGENT_VIEW_STYLE
         # lab_tools: queue_job's `lab_tools` (a job's session also has this machine's `gembani mcp`, told the job's key): only
         # with gembani's own Paneyard, whose pinned commit takes queue_run's extraMcpServers and gives each the job's key.
         found["lab_tools"] = true if bundled
+        # session_view (2.36, optional): the server may ask for the structured events of one job it started, page by page (read_session),
+        # redacted here; reported while the person on this machine leaves it on (the default: `gembani session-view off`).
+        found["session_view"] = true if session_view
         found
       end
 
@@ -9868,6 +9887,7 @@ AGENT_VIEW_STYLE
 
       # Writes the secret once. Raises Failed, saying why, without the secret.
       def deliver(destination, secret, run_id:, run:, workspace:)
+        SessionView::Redaction.learn(secret) # what a session shows afterwards is never sent with it in (2.36)
         return deliver_in_box(destination, secret, run_id: run_id, workspace: workspace) if @boxes
 
         if destination["kind"] == "container_file"
@@ -10151,8 +10171,184 @@ AGENT_VIEW_STYLE
       end
     end
 
+    # What the server may read of one job's session (2.36): the structured events of a job the server itself started, page by page, when
+    # it asks (the op `read_session`), with every secret this machine knows removed before anything is sent. Switched on by default;
+    # `GEMBANI_SESSION_VIEW=off` in machine.env (`gembani session-view off`) turns it off, and then the capability is not announced.
+    module SessionView
+      SETTING = "SESSION_VIEW"
+      OFF = %w[off no false 0 none].freeze
+      # A page is at most this many bytes of JSON (events, redacted); a bigger one is cut at an event boundary and `next` says where to go on.
+      PAGE_BYTES = 262_144
+      # One call to Paneyard for a page waits at most this long (seconds), and a turn answers at most PER_TURN of them, at the same time,
+      # so twelve commands in one turn cost one timeout, not twelve.
+      READ_TIMEOUT = 5
+      PER_TURN = 6
+      # While someone is watching (a read_session was answered in the last WATCHED seconds) the loop calls in every HURRY seconds, not every 2.
+      HURRY = 0.5
+      WATCHED = 30
+      OFF_WORDS = "the person on this machine switched session view off (`gembani session-view on` turns it on): no session is read from here"
+
+      def self.on?(settings)
+        !OFF.include?(settings.value(SETTING).to_s.strip.downcase)
+      end
+
+      # The token `gh` holds for this machine's person, or nil; asked at most every ten minutes, and never for longer than three seconds.
+      def self.gh_token
+        @gh_lock ||= Mutex.new
+        @gh_lock.synchronize do
+          return @gh_token if @gh_at && Process.clock_gettime(Process::CLOCK_MONOTONIC) - @gh_at < 600
+
+          @gh_at = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          @gh_token = begin
+            out, status = Timeout.timeout(3) { Open3.capture2("gh", "auth", "token", err: File::NULL) }
+            MachineRole.presence(out.strip) if status.success?
+          rescue SystemCallError, Timeout::Error
+            nil
+          end
+        end
+      end
+
+      # Removes, from any text the machine is about to send, each value it knows to be secret and each well-known credential shape.
+      class Redaction
+        MARK = "[redacted]"
+        MIN = 6 # a value shorter than this is not taken for a secret (it would blot out ordinary words)
+        # An environment variable or setting whose name says it holds a secret: its value is one.
+        SECRET_NAME = /(TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|PRIVATE_?KEY|CREDENTIAL|ACCESS_?KEY|AUTH_?KEY)/i.freeze
+        SHAPES = [
+          /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\z)/m, # a key block, to its end or to where it was cut
+          /(?<=authorization)(["']?\s*[:=]\s*["']?)(?:(?:bearer|basic|token|digest)\s+)?[^\s"',;]+/i,                       # Authorization: <scheme> <credential> (the header's name stays)
+          /\bBearer\s+[A-Za-z0-9._~+\/=-]{12,}/,
+          /\bgh[pousr]_[A-Za-z0-9]{20,}/, /\bgithub_pat_[A-Za-z0-9_]{20,}/, /\bglpat-[A-Za-z0-9_-]{16,}/,
+          /\bsk-ant-[A-Za-z0-9_-]{12,}/, /\bsk-[A-Za-z0-9_-]{20,}/, /\bAKIA[0-9A-Z]{16}\b/, /\bxox[abprs]-[A-Za-z0-9-]{10,}/,
+          /\bAIza[0-9A-Za-z_-]{30,}/, /\bnpm_[A-Za-z0-9]{30,}/, /\bf[ml]_[A-Za-z0-9]{16,}/,
+          /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/                                           # a JWT
+        ].freeze
+        # NAME=value where the name says it is a secret: the value goes, the name stays.
+        ASSIGNED = /(\b[A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_?KEY|CREDENTIAL)[A-Za-z0-9_]*\s*=\s*)(["']?)[^\s"']{4,}\2/i.freeze
+
+        @learned = []
+        @mutex = Mutex.new
+
+        class << self
+          # A secret this machine was handed (an operator's, delivered to a job's file): kept in memory only, for as long as it runs.
+          def learn(value)
+            value = value.to_s
+            return if value.length < MIN
+
+            @mutex.synchronize { @learned << value unless @learned.include?(value) }
+          end
+
+          def learned = @mutex.synchronize { @learned.dup }
+
+          def forget_learned = @mutex.synchronize { @learned.clear }
+
+          # The values this machine knows to be secret: its own token, what its settings and its environment hold under a secret's
+          # name (the Claude token of agent boxes among them), the GitHub token `gh` holds (`gh_token`), and what it was handed.
+          def known(settings: nil, token: nil, env: ENV, gh_token: nil)
+            found = [ token, settings&.token, gh_token ]
+            found.concat(settings.read.select { |name, _| name.match?(SECRET_NAME) }.values) if settings
+            found.concat(env.to_h.select { |name, _| name.match?(SECRET_NAME) }.values)
+            found.concat(learned)
+            found.map { |each| each.to_s.strip }.reject { |each| each.length < MIN }.uniq
+          end
+        end
+
+        def initialize(known = [])
+          # A multi-line secret is taken out whole and by each of its lines.
+          parts = known.flat_map { |value| value.to_s.include?("\n") ? [ value.to_s, *value.to_s.lines.map(&:strip) ] : [ value.to_s ] }
+          @known = parts.reject { |value| value.length < MIN }.uniq.sort_by { |value| -value.length }
+          @found = 0
+        end
+
+        attr_reader :found
+
+        # `value` with every known secret and every shape replaced by [redacted], wherever it is: a string, or in a hash (its values) or
+        # an array. Returns a copy; how many were replaced is `found`.
+        def scrub(value)
+          case value
+          when String then scrub_text(value)
+          when Hash then value.transform_values { |inner| scrub(inner) }
+          when Array then value.map { |inner| scrub(inner) }
+          else value
+          end
+        end
+
+        private
+
+        def scrub_text(text)
+          out = text
+          @known.each { |secret| out = out.gsub(secret) { @found += 1; MARK } if out.include?(secret) }
+          SHAPES.each do |shape|
+            out = out.gsub(shape) do
+              @found += 1
+              head = Regexp.last_match.names.empty? && Regexp.last_match.size > 1 ? Regexp.last_match[1] : nil
+              head ? "#{head}#{MARK}" : MARK
+            end
+          end
+          out.gsub(ASSIGNED) { @found += 1; "#{Regexp.last_match(1)}#{MARK}" }
+        end
+      end
+
+      # One page: what `read_session` sends and what it says of it.
+      class Page
+        def initialize(events:, from:, redaction:, bytes: PAGE_BYTES)
+          @answer = events
+          @from = from
+          @redaction = redaction
+          @limit = bytes
+        end
+
+        # { body: the JSON to upload, result: what the command answers }
+        def build
+          list = Array(@answer["events"]).grep(Hash)
+          kept = []
+          used = 0
+          list.each do |event|
+            clean = @redaction.scrub(event)
+            size = JSON.generate(clean).bytesize + 1
+            clean, size = shrink(clean) if size > @limit
+            break if kept.any? && used + size > @limit
+
+            kept << clean
+            used += size
+          end
+          cut = kept.size < list.size
+          after = cut ? (list[kept.size]["seq"] || @answer["from"].to_i + kept.size) : @answer["next"].to_i
+          body = { "schema" => 1, "from" => @answer["from"].to_i, "next" => after, "events" => kept, "more" => cut, "exited" => @answer["exited"] == true,
+                   "agent_status" => @answer["agentStatus"], "source" => @answer["source"] }.compact
+          bytes = JSON.generate(body)
+          sha = Digest::SHA256.hexdigest(bytes)
+          { body: bytes, result: { "from" => body["from"], "next" => after, "events" => kept.size, "more" => cut, "exited" => body["exited"], "agent_status" => body["agent_status"],
+                                   "bytes" => bytes.bytesize, "sha256" => sha, "redacted" => @redaction.found }.compact }
+        end
+
+        private
+
+        # An event that alone is over the bound: its longest texts are cut until it is not.
+        def shrink(event)
+          cap = @limit / 4
+          loop do
+            short = cut_strings(event, cap)
+            size = JSON.generate(short).bytesize + 1
+            return [ short, size ] if size <= @limit || cap < 64
+
+            cap /= 2
+          end
+        end
+
+        def cut_strings(value, cap)
+          case value
+          when String then value.bytesize > cap ? "#{value.byteslice(0, cap).scrub('')}… [cut: #{value.bytesize} bytes]" : value
+          when Hash then value.transform_values { |inner| cut_strings(inner, cap) }
+          when Array then value.map { |inner| cut_strings(inner, cap) }
+          else value
+          end
+        end
+      end
+    end
+
     class Worker
-      OPS = %w[queue_job cancel_job run_check stop_check push_branch add_to_branch open_pr ready_pr retarget_pr merge_pr edit_pr close_pr answer_operator_request deliver_operator_secret].freeze
+      OPS = %w[queue_job cancel_job run_check stop_check push_branch add_to_branch open_pr ready_pr retarget_pr merge_pr edit_pr close_pr answer_operator_request deliver_operator_secret read_session].freeze
 
       # Nothing happened here.
       class Refused < StandardError; end
@@ -10178,8 +10374,12 @@ AGENT_VIEW_STYLE
       # from (Trials), which a check with `trial` reads its command from. `server`: where the
       # files of the results a job or a check takes are fetched from (ServerClient).
       # `pull_requests`: how it writes a person's PRs with this machine's `gh` (PullRequests).
+      # `session_view`: whether the person on this machine lets the server read a job's session events (SessionView), asked at each
+      # read. `known_secrets`: the values to remove from them, asked at each read too (SessionView::Redaction.known).
       def initialize(paneyard: Paneyard.new(timeout: 30), repositories: nil, checks: nil, workspaces: nil, bundled: !workspaces.nil?, before: nil, trials: nil,
-                     server: nil, pull_requests: PullRequests.new, operator: nil)
+                     server: nil, pull_requests: PullRequests.new, operator: nil, session_view: -> { true }, known_secrets: -> { SessionView::Redaction.known(token: server&.token) })
+        @session_view = session_view
+        @known_secrets = known_secrets
         @operator = operator
         @pull_requests = pull_requests
         @paneyard = paneyard
@@ -10196,8 +10396,13 @@ AGENT_VIEW_STYLE
         @bundled
       end
 
-      def execute(op, arguments)
+      # Where the agent keeps what it knows of each job the server started (Agent#job_of): launch key => { run_id, workspace, via }.
+      attr_writer :jobs
+
+      def execute(op, arguments, key: nil)
         raise Refused, "this machine does not know how to #{op.to_s.inspect}; it knows #{OPS.join(', ')}" unless OPS.include?(op)
+
+        return read_session(arguments.to_h, key) if op == "read_session"
 
         send(op, arguments.to_h)
       rescue Paneyard::Unreachable, Paneyard::ToolError, Repositories::Error, Checks::Error, InputFiles::Error, PullRequests::Refused, OperatorRequests::Error => error
@@ -10222,6 +10427,52 @@ AGENT_VIEW_STYLE
 
       def subscription_usage(driver)
         @paneyard.subscription_usage(driver)
+      end
+
+      # One page of the structured events of a job the server itself started (its `launch` key: no other run, session or pane of this
+      # machine's Paneyard is read), from `from`, the events as Paneyard gives them, redacted (SessionView::Redaction) and at most
+      # SessionView::PAGE_BYTES. The page goes up as a file, checked by its SHA-256 (ServerClient#upload_session_page), before the
+      # answer that names it. Nothing is changed anywhere: asked again, it reads again (the agent says its first answer again instead).
+      # Refused, in words: session view off, an unknown key, a run Paneyard no longer knows, a session record that is gone, a Paneyard
+      # that gives no events.
+      def read_session(arguments, key)
+        raise Refused, SessionView::OFF_WORDS unless @session_view.call
+
+        launch = arguments["launch"].to_s
+        from = arguments["from"]
+        raise Refused, "from is a position: a whole number from 0 (the `next` of the page before)" unless from.is_a?(Integer) && from >= 0 && from < 10**12
+
+        job = launch.empty? ? nil : @jobs&.call(launch)
+        raise Refused, "this machine did not start a job with the key #{MachineRole.cut(launch, 80).inspect}: it reads the sessions of the jobs the server started here, and no other" unless job
+
+        answer = begin
+          reader = paneyard_of(job["via"])
+          (reader.respond_to?(:with_timeout) ? reader.with_timeout(SessionView::READ_TIMEOUT) : reader).call("get_run", "runId" => job["run_id"], "workspace" => job["workspace"], "eventsFrom" => from)
+        rescue Paneyard::ToolError => error
+          raise Refused, "unknown job: Paneyard here has no run #{job['run_id']} any more (#{MachineRole.cut(error.message, 160)})" if error.message.match?(/not found/i)
+
+          raise
+        rescue Paneyard::NoAnswer => error
+          raise Refused, "Paneyard did not answer in time (#{MachineRole.cut(error.message, 160)}); ask again"
+        end
+        events = answer["events"]
+        raise Refused, "this machine's Paneyard is too old to give a session's events (get_run has no eventsFrom answer): update gembani on this machine" unless events.is_a?(Hash)
+
+        if events["source"].nil?
+          over = Agent::TERMINAL.include?(answer["status"])
+          raise Refused, "session record gone: #{events['reason'] || 'Paneyard has no events for this run'}" if over
+
+          events = events.merge("from" => from, "next" => from) # not started, or nothing written yet: an empty page, asked again
+        end
+        page = SessionView::Page.new(events: events, from: from, redaction: SessionView::Redaction.new(@known_secrets.call)).build
+        raise Refused, "the key of this command is missing: a page has nowhere to be kept" if key.to_s.empty?
+
+        begin
+          @server.upload_session_page(key, page[:body], page[:result]["sha256"])
+        rescue ServerClient::Refused => error
+          raise Refused, "the server did not take the page: #{MachineRole.cut(error.message, 160)}"
+        end
+        page[:result]
       end
 
       private
@@ -10597,7 +10848,10 @@ AGENT_VIEW_STYLE
       # `movement`: when `work` runs this agent (Movement; nil: it does not move). Once it finds a
       # newer gembani it takes no more work, and `run` returns :move as soon as nothing it started runs.
       def initialize(server:, state:, worker: Worker.new, repositories: nil, checks: nil, capabilities: -> { Capabilities.discover },
-                     disk: -> { nil }, host: -> { {} }, environment_status: -> { nil }, log: ->(line) { puts line }, trials: nil, movement: nil, operator: nil, agent_boxes: nil)
+                     disk: -> { nil }, host: -> { {} }, environment_status: -> { nil }, log: ->(line) { puts line }, trials: nil, movement: nil, operator: nil, agent_boxes: nil,
+                     session_view: -> { true })
+        @session_view = session_view
+        worker.jobs = method(:job_of) if worker.respond_to?(:jobs=)
         @agent_boxes = agent_boxes
         @operator = operator
         @environment_status = environment_status
@@ -10628,12 +10882,20 @@ AGENT_VIEW_STYLE
             say("this turn failed (#{said}); trying again") unless said == @failed
             @failed = said
           end
-          sleep interval
+          sleep pause(interval)
         end
+      end
+
+      # How long to wait before the next turn: `interval`, and shorter (SessionView::HURRY) while a person is watching a session.
+      def pause(interval)
+        @watched_until && Process.clock_gettime(Process::CLOCK_MONOTONIC) < @watched_until ? [ interval, SessionView::HURRY ].min : interval
       end
 
       def turn
         @state.save if @state.unsaved? # a write that failed is tried again every turn
+        switched = @session_view.call
+        @capabilities_at = nil unless switched == @session_view_seen || @session_view_seen.nil? # told at once
+        @session_view_seen = switched
         look_for_newer
         report_capabilities
         @checks&.tidy
@@ -10793,6 +11055,7 @@ AGENT_VIEW_STYLE
       end
 
       def take_commands(commands)
+        ready = read_sessions(commands)
         commands.each do |command|
           key = command.fetch("key")
           # An older server hands out new work to a machine that waits: it stays queued there (no answer, so it is handed out
@@ -10802,10 +11065,75 @@ AGENT_VIEW_STYLE
             @kept_back[key] = true
             next
           end
+          # A read_session not taken this turn (one per job per turn, SessionView::PER_TURN at most, or its read did not get through)
+          # is not answered: the server hands it out again.
+          next if command["op"] == "read_session" && !@state.done[key] && !ready.key?(key)
+
           # Handed out again: the server never got the answer. Say it again; do not do it again.
-          payload = @state.done[key] || perform(command)
+          payload = @state.done[key] || (ready.key?(key) ? keep(command, ready[key]) : perform(command))
           emit("command_result", payload)
         end
+      end
+
+      # The read_session commands not answered yet, read at the same time (a turn waits for the slowest, not for each): at most one
+      # per job, at most SessionView::PER_TURN. Returns { key => payload }, the ones whose read got through.
+      def read_sessions(commands)
+        due = commands.select { |command| command["op"] == "read_session" && !@state.done[command["key"]] }
+        chosen = due.uniq { |command| command["arguments"].to_h["launch"].to_s }.first(SessionView::PER_TURN)
+        return {} if chosen.empty?
+
+        @watched_until = Process.clock_gettime(Process::CLOCK_MONOTONIC) + SessionView::WATCHED
+        chosen.map do |command|
+          Thread.new do
+            [ command["key"], attempt(command) ]
+          rescue StandardError => error # the server or the network: not answered, handed out again
+            [ command["key"], error ]
+          end
+        end.each_with_object({}) do |thread, found|
+          key, payload = thread.value
+          if payload.is_a?(StandardError)
+            say("read_session #{key}: not answered this turn (#{MachineRole.cut(payload.message, 160)})")
+          else
+            found[key] = payload
+          end
+        end
+      end
+
+      def attempt(command)
+        key, arguments = command.values_at("key", "arguments")
+        begin
+          { "key" => key, "ok" => true, "result" => @worker.execute("read_session", arguments.to_h, key: key) }
+        rescue Worker::Refused => error
+          { "key" => key, "ok" => false, "class" => "refused", "error" => error.message }
+        end
+      end
+
+      def keep(command, payload)
+        say("read_session #{command['key']}: #{payload['ok'] ? "#{payload['result']['events']} events, next #{payload['result']['next']}" : "refused: #{MachineRole.cut(payload['error'], 160)}"}")
+        @state.done[command["key"]] = payload
+        @state.save
+        payload
+      end
+
+      # What the agent knows of the job the server started with this key, or nil: { "run_id", "workspace", "via" }.
+      def job_of(launch)
+        known = (@state["launches"] || {})[launch]
+        return known if known
+
+        found = @state.watching.find { |_, entry| entry["launch"] == launch }
+        found && { "run_id" => found.first, "workspace" => found.last["workspace"], "via" => found.last["via"] }
+      end
+
+      # Each job this machine starts is remembered by the server's key for it, so that its session can be read once it has ended.
+      LAUNCHES_KEPT = 1000
+
+      def remember_launch(launch, result)
+        return if MachineRole.blank?(launch) || MachineRole.blank?(result["run_id"])
+
+        kept = (@state["launches"] ||= {})
+        kept.delete(launch)
+        kept[launch] = { "run_id" => result["run_id"], "workspace" => result["workspace"], "via" => result["via"] }.reject { |_, value| value.nil? }
+        kept.shift while kept.size > LAUNCHES_KEPT
       end
 
       def perform(command)
@@ -10823,6 +11151,7 @@ AGENT_VIEW_STYLE
         run_id = payload["ok"] && payload["result"].is_a?(Hash) ? payload["result"]["run_id"] : nil
         if op == "queue_job" && !MachineRole.blank?(run_id)
           @state.watching[run_id] = { "workspace" => payload["result"]["workspace"], "launch" => arguments["launch"], "via" => payload["result"]["via"] }.reject { |_, value| value.nil? }
+          remember_launch(arguments["launch"], payload["result"])
         end
         if op == "run_check" && payload["ok"]
           # A trial's check keeps the SHA-256 of the copy its command came from, for watch_checks.
@@ -11010,15 +11339,18 @@ AGENT_VIEW_STYLE
       server = ServerClient.new(url: settings.url, token: settings.token)
       movement.paneyard = Paneyard.new(url: paneyard_url, timeout: 10) if movement && bundled && paneyard_url
       operator = OperatorRequests.new(state: state, log: say, secrets: OperatorSecrets.new(paneyard: Paneyard.new(url: paneyard_url, timeout: 10), boxes: agent_look.active?))
+      # Read again at each use, so that `gembani session-view off` takes effect at once.
+      session_view = -> { SessionView.on?(Settings.new) }
       worker = Worker.new(paneyard: Paneyard.new(url: paneyard_url, timeout: 30), repositories: repositories, checks: checks, workspaces: workspaces,
-                          bundled: !bundled.nil?, before: before, trials: trials, server: server, operator: operator)
+                          bundled: !bundled.nil?, before: before, trials: trials, server: server, operator: operator, session_view: session_view,
+                          known_secrets: -> { SessionView::Redaction.known(settings: Settings.new, token: server.token, gh_token: SessionView.gh_token) })
       Agent.new(server: server, state: state, worker: worker, repositories: repositories, checks: checks,
                 capabilities: -> { Capabilities.discover(paneyard: Paneyard.new(url: paneyard_url, timeout: 5), bundled: bundled, environments: environments, agent_boxes: (AgentBoxes.working(agent_look) if bundled),
-                                                              jobs_unavailable: (boxes_need_own || AgentBoxes.jobs_unavailable(agent_look))) },
+                                                              jobs_unavailable: (boxes_need_own || AgentBoxes.jobs_unavailable(agent_look)), session_view: session_view.call) },
                 disk: -> { Disk.measure(state_file) }, host: -> { Host.load_report },
                 environment_status: AgentBoxes::StatusReading.new((Environments::Reading.new(environments) if environments),
                                                                                   (Environments::Reading.new(AgentBoxes::StatusSource.new(agent_look)) if agent_look.active? && agent_look.provider)),
-                log: ->(line) { out.puts line }, trials: trials, movement: movement, operator: operator, agent_boxes: agent_boxes).run
+                log: ->(line) { out.puts line }, trials: trials, movement: movement, operator: operator, agent_boxes: agent_boxes, session_view: session_view).run
     ensure
       environments&.shutdown # the machine stops (or moves): every box and network it made goes
       agent_look&.provider&.shutdown # a plug-in program of the agent boxes' tidy ends; the boxes of jobs running are theirs, not its to let go
@@ -11386,6 +11718,7 @@ AGENT_VIEW_STYLE
       when "check" then check
       when "status", "doctor" then status
       when "dashboard" then dashboard
+      when "session-view" then session_view
       when "work" then work
       when "preview" then preview
       when "checkout" then checkout
@@ -11748,6 +12081,25 @@ AGENT_VIEW_STYLE
     end
 
     # `status`: the role this machine has, and for one that does not run jobs where its runs go.
+    def session_view_line
+      on = MachineRole::SessionView.on?(@settings)
+      "Session view: #{on ? 'on' : 'off'}#{' (the default)' if on && @settings.value(MachineRole::SessionView::SETTING).nil?}. " +
+        (on ? "The server may ask, on request and only for a job it started here, for that job's agent events, with secrets removed (`#{PROGRAM} session-view off` stops it)."
+            : "The server cannot read any job's events from here (`#{PROGRAM} session-view on` allows it).")
+    end
+
+    # `session-view [on|off]`: says, or sets, whether the server may read a job's session events (GEMBANI_SESSION_VIEW in machine.env). The
+    # running `work` notices within a turn: it stops announcing the capability and refuses a read that arrives anyway.
+    def session_view
+      choice = @arguments[1]
+      if choice
+        raise Problem, "session-view takes `on` or `off`, not #{choice.inspect}." unless %w[on off].include?(choice)
+
+        @settings.set("GEMBANI_#{MachineRole::SessionView::SETTING}", choice)
+      end
+      @out.puts session_view_line
+    end
+
     def role_lines
       sessions = @settings.connected?
       jobs = runs_jobs?
@@ -12035,6 +12387,7 @@ AGENT_VIEW_STYLE
       @out.puts "This machine can: #{@settings.connected? ? 'use Factory from Claude' : 'nothing yet (not signed in)'}" \
         "#{missing.empty? ? ', and run jobs (`' + PROGRAM + ' work`)' : '. It cannot run jobs: ' + missing.map { |need| need.split(':').first }.join(', ') + ' missing (optional)'}."
       role_lines.each { |line| @out.puts line }
+      @out.puts session_view_line
       instance_lines.each { |line| @out.puts line }
       agent_look = MachineRole::AgentBoxes.look(@settings)
       MachineRole::AgentBoxes.lines(agent_look).each { |line| @out.puts line }

@@ -1,0 +1,24 @@
+says: a job this machine started, which Paneyard no longer knows, is refused as unknown
+since: "2.36"
+needs: [session_view]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  launched: { job-9: run-9 }
+command:
+  op: read_session
+  arguments: { launch: job-9, from: 0 }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: "unknown job: Paneyard here has no run run-9 any more (get_run: run not found)"
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

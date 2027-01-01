@@ -41,6 +41,7 @@ then:
         edit_pr: true
         close_pr: true
         host_load: true
+        session_view: true
         jobs_unavailable: "this machine runs its jobs in boxes (GEMBANI_AGENT_BOXES=docker) and never on the computer itself, and now: the docker provider does not answer: Docker does not answer"
 - event:
     kind: refs

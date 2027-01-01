@@ -1,0 +1,58 @@
+says: a job that has ended, and is no longer followed, is read from Paneyard's record of its session; the page says the session is over
+since: "2.36"
+needs: [session_view]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  launched: { job-2: run-2 }
+  paneyard:
+    runs:
+      run-2:
+        status: completed
+        session: { live: false, outcome: done }
+        session_events:
+          agent_status: idle
+          exited: true
+          list:
+          - { kind: input, text: "Fix the greeting." }
+          - { kind: message, text: "Done." }
+          - { kind: status, state: exit, code: 0 }
+command:
+  op: read_session
+  arguments: { launch: job-2, from: 0 }
+then:
+- upload:
+    session: cmd-1
+    page:
+      schema: 1
+      from: 0
+      next: 3
+      events:
+      - { seq: 0, at: null, kind: input, text: "Fix the greeting." }
+      - { seq: 1, at: null, kind: message, text: "Done." }
+      - { seq: 2, at: null, kind: status, state: exit, code: 0 }
+      more: false
+      exited: true
+      agent_status: idle
+      source: process_stream
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        from: 0
+        next: 3
+        events: 3
+        more: false
+        exited: true
+        agent_status: idle
+        bytes: $bytes
+        sha256: $sha
+        redacted: 0
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

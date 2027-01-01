@@ -42,6 +42,7 @@ then:
         close_pr: true
         environment_status: true
         host_load: true
+        session_view: true
         agent_boxes:
           provider: test
 - event:

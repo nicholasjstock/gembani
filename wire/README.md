@@ -13,7 +13,7 @@ repository `sim`, branches `main` and `lab/pr-greet`, a GitHub repository `acme/
   first gembani version that reports it.
 * `cases/<operation>/<behaviour>.yml`: one case per behaviour: a success and the main refusals of
   each operation the agent takes (`queue_job`, `cancel_job`, `push_branch`, `add_to_branch`,
-  `run_check`, `stop_check`, `open_pr`, `ready_pr`, `retarget_pr`, `merge_pr`, `edit_pr`, `close_pr`, `answer_operator_request`, `deliver_operator_secret`), and of each kind of
+  `run_check`, `stop_check`, `open_pr`, `ready_pr`, `retarget_pr`, `merge_pr`, `edit_pr`, `close_pr`, `answer_operator_request`, `deliver_operator_secret`, `read_session`), and of each kind of
   event it sends (`machine`, `command_result`, `job`, `check`, `refs`, `subscription_usage`, `operator_request`, `operator_request_ended`).
 * `cases/calls/<name>.yml`: the calls the client makes to the server that are neither commands
   nor events (the repositories list, previews, signing in and out).
@@ -162,6 +162,53 @@ In a case: `world.operator.docker` is `{ name: { label, running, gone_after } }`
 stands for the case's directory); `asks[].secret_destination` is the destination of the call; `never: [text]` says that
 text is in no event, upload, state, spool file, log or `docker` argument; `leaves.containers` and `leaves.worktrees` are the
 files that were written (`mode`, `text`). Cases: `cases/deliver_operator_secret/*`, `cases/operator_request/secret_destination_refused.yml`.
+
+### Reading a job's session (2.36, capability `session_view`, optional)
+
+**The rule, OLD and NEW** (also in README.md):
+
+* **OLD:** the agent's transcript, screen and prompt never leave the machine; a session is watched on its machine.
+* **NEW:** the structured events of **one job the server itself started** (a job with the server's key: never any other session, pane or run of the person's own Paneyard)
+  leave the machine **only when the server asks for that job by a command**, **page by page**; the server may ask **only on behalf of the machine's own person**.
+  **That is the contract, and the server's side enforces it**: the machine cannot tell who is asking, so a server must send `read_session` only for the person whose machine it is
+  and whose job it is, and must show the events to nobody else. The machine checks what it can: the key is one of the jobs the server started here.
+* **Unchanged:** nothing of it rides on the `job` event or any other event sent unasked (`Worker::PRIVATE`, `transcriptTail lastScreen promptPath transcripts`, is still stripped
+  in `observe`, and its list does not shrink; `cases/read_session/job_event_carries_none_of_it.yml`); the raw rendered transcript, the screen and the prompt's path are never sent
+  (raw stays on the machine: `gembani dashboard`); credentials, tokens and auth state never leave under any reading; the machine always calls out and nothing calls it; no message
+  goes to a session from the server.
+
+**The capability** `session_view` (since 2.36; `optional`): reported as `true` while the person on the machine leaves session view on (**the default**). It is optional in the strict
+sense: it adds nothing the server must have, and it does not raise the oldest version a server accepts. The person turns it off with `gembani session-view off`
+(`GEMBANI_SESSION_VIEW=off` in machine.env; `gembani status` shows it). Off, it is not reported, and a `read_session` that arrives anyway is refused with
+`the person on this machine switched session view off (`gembani session-view on` turns it on): no session is read from here`.
+
+**The command** `read_session`, arguments `launch` (the job's key: the `launch` the server gave its `queue_job`) and `from` (a whole number, 0 or the `next` of the page before).
+A machine answers it in the turn that brings it. **One per job per turn, at most six a turn**, each read with a 5 s wait on Paneyard and all at the same time, so twelve commands cost one
+wait, not twelve; the ones not taken are not answered, and handed out again. While a read was answered in the last 30 s the agent calls in every 0.5 s (else every 2 s), so a watching person gets the next page in about half a second (measured: README.md).
+
+**The carrier: an upload, not `command_result`.** The page goes up first as `POST /machine/session_pages?key=<the command's key>`, body the page's JSON bytes (`application/octet-stream`),
+header `X-Sha256` the bytes' SHA-256 (422 when it is not); 2xx says the server holds it. Then the event `command_result` names it. Why: a page is up to 256 KB, and a `command_result` is kept in the
+agent's state file (every result, rewritten at every save, five hundred of them), sent in a batch of events and said again whenever the command is handed out again; a page there would make
+every save and every replay carry it. An upload is the way this wire already carries bulk (`/machine/artifacts`), checked by SHA-256, and the answer stays a few hundred bytes. The server holds the page
+under the command's key (and must accept it only for a `read_session` it handed out and not yet had answered).
+
+**The page** (the uploaded JSON): `schema` 1, `from`, `next` (pass it as the next `from`), `events` (Paneyard's events as `docs/session-events.md` of Paneyard says them, redacted),
+`more` (true when the page was cut and `next` is not the end of what Paneyard has), `exited` (the session's process is over), `agent_status` (the job's agent: `working`, `idle`, ...),
+`source` (`process_stream`, `cli_log`, `saved_transcript`). A job that has not started writing yet answers an empty page (`next` = `from`). The page is at most **262144 bytes**: cut at an event boundary; `next` is the
+`seq` of the first event left out.
+
+**The answer** (`command_result` `result`): `from`, `next`, `events` (how many), `more`, `exited`, `agent_status`, `bytes`, `sha256` (of the page), `redacted` (how many values were replaced). A reader is at
+the end when `more` is false; the session is over when `exited` is true and `more` is false.
+
+**Refusals** (`ok: false`, `class: refused`, words the server can show): `this machine did not start a job with the key ...` (not this machine's: the key is not one of the jobs the server started here; a run
+id is not a key), `unknown job: Paneyard here has no run ... any more`, `session record gone: <Paneyard's reason>` (a finished job whose session Paneyard no longer has), `the person on this machine
+switched session view off ...`, `this machine's Paneyard is too old to give a session's events ...`, `from is a position: ...`, `Paneyard did not answer in time ...; ask again`, and `the server did not take the page` (its upload was refused).
+A `no_answer` is never the answer to this command. Replaying the command changes nothing, reads nothing, sends nothing and answers the same page (the wire's own rule; `cases/read_session/replay_after_growth.yml`).
+
+**Redaction** is done on the machine before anything is sent (README.md says what it replaces and what it cannot catch). The cases: `cases/read_session/`.
+In a case: `world.running: { run: job key }` is a job the agent follows, `world.launched: { job key: run }` one it started and no longer follows, `world.session_view: "off"` the switch,
+`world.paneyard.runs.<run>.session_events` the run's events (`{ list, agent_status, exited }`, or `{ gone: true, reason }` when its record is gone; a run without it is a Paneyard that gives none),
+`grows: { run: [events] }` what the session does between the command and its replay; the upload is `{ upload: { session: <command key>, page } }` in `then`.
 
 ### The world
 

@@ -1,5 +1,6 @@
 require_relative "../test_helper"
 require_relative "../support/environment_fakes"
+require_relative "../support/machine_fakes"
 require "yaml"
 require "timeout"
 require "shellwords"
@@ -141,6 +142,43 @@ class AgentBoxesTest < ClientTest
     assert_equal %w[message tool_call tool_result message], direct.map { |event| event["kind"] }
     assert_equal direct, through, "Paneyard reads the same events from the box's stream as from claude's own"
     assert_equal [ "toolu_1", "toolu_1" ], through.select { |event| event["kind"].start_with?("tool_") }.map { |event| event["id"] }, "a result pairs with its call by id"
+  end
+
+  test "a job whose agent ran in a box is read with read_session the same as one that ran on the machine, and the box's token is not in the page" do
+    leak = { "type" => "user", "message" => { "role" => "user", "content" => [ { "type" => "tool_result", "tool_use_id" => "toolu_1", "is_error" => false, "content" => "env shows CLAUDE_CODE_OAUTH_TOKEN=#{TOKEN}\n" } ] } }
+    stream = STREAM.first(2) + [ leak ] + STREAM.last(1)
+    plan(*stream.map { |event| { "say" => event } })
+    status = run_wrapper("hello claude")
+    assert_equal 0, status.exitstatus, @stderr
+    normalizer = File.expand_path("../paneyard/app/services/orchestrator/runner/session_events.rb", ROOT)
+    skip "no Paneyard checkout beside this one (#{normalizer}): the events the wrapper's stream gives were not normalized" unless File.file?(normalizer)
+    load normalizer
+    normalize = ->(lines) { lines.flat_map { |line| Orchestrator::Runner::SessionEvents.normalize(line) } }
+    direct = normalize.call(stream.map { |event| JSON.generate(event) })
+    through = normalize.call(@stdout.lines.select { |line| %w[assistant user].include?(JSON.parse(line)["type"]) })
+    assert_equal direct, through
+    ENV["GEMBANI_ENV"] = @settings_file # the box's token is in machine.env, as GEMBANI_CLAUDE_TOKEN
+    factory = FakeFactory.new
+    pages = { "direct" => direct, "box" => through }.to_h do |name, events|
+      standing = FakeMachinePaneyard.new(File.join(@sandbox, "standing-#{name}"))
+      standing.runs["run-1"] = { "runId" => "run-1", "status" => "running", "arguments" => { "workspace" => "sim" }, "session" => { "live" => true }, "session_events" => { "list" => events } }
+      server = Role::ServerClient.new(url: factory.url, token: FakeFactory::TOKEN, timeout: 5)
+      worker = Role::Worker.new(paneyard: Role::Paneyard.new(url: standing.url, timeout: 5), server: server,
+                                known_secrets: -> { Role::SessionView::Redaction.known(settings: Gembani::Settings.new, token: server.token) })
+      worker.jobs = ->(launch) { { "run_id" => "run-1", "workspace" => "sim" } if launch == "job-1" }
+      answer = worker.execute("read_session", { "launch" => "job-1", "from" => 0 }, key: "read-#{name}")
+      standing.stop
+      [ name, [ answer, factory.uploads.find { |upload| upload["key"] == "read-#{name}" }["bytes"] ] ]
+    end
+    assert_equal pages["direct"].last, pages["box"].last, "the same page, byte for byte"
+    assert_equal pages["direct"].first.reject { |key, _| key == "sha256" }, pages["box"].first.reject { |key, _| key == "sha256" }
+    assert_operator pages["box"].first["redacted"], :>=, 1
+    assert_not pages["box"].last.include?(TOKEN), "the token of the box is not in what is sent"
+    assert_includes pages["box"].last, "[redacted]"
+    assert_equal %w[message tool_call tool_result message], JSON.parse(pages["box"].last)["events"].map { |event| event["kind"] }
+  ensure
+    factory&.stop
+    ENV.delete("GEMBANI_ENV")
   end
 
   test "request_operator is a command of the machine: it runs here, and its stdio is carried to a stdio server of the same name in the box" do

@@ -1,0 +1,29 @@
+says: "a key this machine never started a job with is refused, though Paneyard has a session of the person's own under that name: only the jobs the server started are read"
+since: "2.36"
+needs: [session_view]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  paneyard:
+    runs:
+      run-5:
+        status: running
+        session: { live: true, agentStatus: working }
+        session_events: { list: [ { kind: message, text: "a session of the person's own" } ] }
+command:
+  op: read_session
+  arguments: { launch: run-5, from: 0 }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: "this machine did not start a job with the key \"run-5\": it reads the sessions of the jobs the server started here, and no other"
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

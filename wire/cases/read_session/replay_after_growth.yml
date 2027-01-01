@@ -1,0 +1,54 @@
+says: "handed out again after the session went on, the command is answered with the page it was first answered with: nothing is read or sent again, and the new events wait for a new command"
+since: "2.36"
+needs: [session_view]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  running: { run-1: job-1 }
+  paneyard:
+    runs:
+      run-1:
+        status: running
+        session: { live: true, agentStatus: working }
+        session_events:
+          agent_status: working
+          list:
+          - { kind: message, text: "First." }
+grows: { run-1: [ { kind: message, text: "Second." } ] }
+command:
+  op: read_session
+  arguments: { launch: job-1, from: 0 }
+then:
+- upload:
+    session: cmd-1
+    page:
+      schema: 1
+      from: 0
+      next: 1
+      events:
+      - { seq: 0, at: null, kind: message, text: "First." }
+      more: false
+      exited: false
+      agent_status: working
+      source: process_stream
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        from: 0
+        next: 1
+        events: 1
+        more: false
+        exited: false
+        agent_status: working
+        bytes: $bytes
+        sha256: $sha
+        redacted: 0
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

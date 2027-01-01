@@ -1,0 +1,31 @@
+says: with session view switched off on the machine, a read_session that arrives anyway is refused, with the reason and how to change it
+since: "2.36"
+needs: [session_view]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  session_view: "off"
+  running: { run-1: job-1 }
+  paneyard:
+    runs:
+      run-1:
+        status: running
+        session: { live: true, agentStatus: working }
+        session_events: { list: [ { kind: message, text: "hello" } ] }
+command:
+  op: read_session
+  arguments: { launch: job-1, from: 0 }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: "the person on this machine switched session view off (`gembani session-view on` turns it on): no session is read from here"
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

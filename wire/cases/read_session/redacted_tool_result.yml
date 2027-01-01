@@ -1,0 +1,58 @@
+says: "a secret in a tool's result, or in what the agent ran, never leaves: this machine's own token, a GitHub token, an Authorization header and a private key block are each replaced by [redacted] before the page is made"
+since: "2.36"
+needs: [session_view]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  running: { run-1: job-1 }
+  paneyard:
+    runs:
+      run-1:
+        status: running
+        session: { live: true, agentStatus: working }
+        session_events:
+          agent_status: working
+          list:
+          - { kind: tool_call, id: t1, name: Bash, input: { command: "curl -H 'Authorization: Bearer abcdef0123456789abcdef' https://example.com" } }
+          - { kind: tool_result, id: t1, ok: true, text: "token fm_test_machine and ghp_abcdefghijklmnopqrstuvwxyz0123456789 were printed\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\n-----END OPENSSH PRIVATE KEY-----\ndone" }
+          - { kind: message, text: "Nothing secret here." }
+command:
+  op: read_session
+  arguments: { launch: job-1, from: 0 }
+never: [fm_test_machine, ghp_abcdefghijklmnopqrstuvwxyz0123456789, abcdef0123456789abcdef, b3BlbnNzaC1rZXktdjEAAAAA]
+then:
+- upload:
+    session: cmd-1
+    page:
+      schema: 1
+      from: 0
+      next: 3
+      events:
+      - { seq: 0, at: null, kind: tool_call, id: t1, name: Bash, input: { command: "curl -H 'Authorization: [redacted]' https://example.com" } }
+      - { seq: 1, at: null, kind: tool_result, id: t1, ok: true, text: "token [redacted] and [redacted] were printed\n[redacted]\ndone" }
+      - { seq: 2, at: null, kind: message, text: "Nothing secret here." }
+      more: false
+      exited: false
+      agent_status: working
+      source: process_stream
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        from: 0
+        next: 3
+        events: 3
+        more: false
+        exited: false
+        agent_status: working
+        bytes: $bytes
+        sha256: $sha
+        redacted: 4
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

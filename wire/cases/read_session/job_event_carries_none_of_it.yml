@@ -1,0 +1,113 @@
+says: the `job` event the machine sends unasked still carries none of what is private to it (the transcript tail, the screen, the prompt's path, the transcripts) and none of the session's events, beside a read_session answered in the same turn
+since: "2.36"
+needs: [session_view]
+world:
+  agent: fresh
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  running: { run-1: job-1 }
+  paneyard:
+    runs:
+      run-1:
+        status: running
+        session: { live: true, agentStatus: working }
+        transcriptTail: [ "private line" ]
+        lastScreen: "private screen"
+        promptPath: /private/prompt.md
+        transcripts: [ "private transcript" ]
+        session_events:
+          agent_status: working
+          list:
+          - { kind: message, text: "Hello." }
+command:
+  op: read_session
+  arguments: { launch: job-1, from: 0 }
+never: [private line, private screen, /private/prompt.md, private transcript]
+then:
+- event:
+    kind: machine
+    payload:
+      capabilities:
+        git:
+          version: git version 2.0.0
+        gh:
+          version: gh version 2.0.0 (example)
+          signed_in: true
+          login: octo
+        claude:
+          version:
+        codex:
+          version:
+        paneyard:
+          answers: true
+          default_backend: process
+          herdr: false
+        trials: true
+        gembani:
+          version: $client_version
+        work_refs: true
+        input_files: true
+        check_output: true
+        pull_requests: true
+        files_commit: true
+        repository_sets: true
+        operator_requests: true
+        operator_secrets: true
+        edit_pr: true
+        close_pr: true
+        host_load: true
+        session_view: true
+- upload:
+    session: cmd-1
+    page:
+      schema: 1
+      from: 0
+      next: 1
+      events:
+      - { seq: 0, at: null, kind: message, text: "Hello." }
+      more: false
+      exited: false
+      agent_status: working
+      source: process_stream
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        from: 0
+        next: 1
+        events: 1
+        more: false
+        exited: false
+        agent_status: working
+        bytes: $bytes
+        sha256: $sha
+        redacted: 0
+- event:
+    kind: refs
+    payload:
+      repository: sim
+      origin: "<sandbox>/github/sim.git"
+      path: "<sandbox>/repos/sim.git"
+      refs:
+        main: base
+      commands: {}
+      services: {}
+- event:
+    kind: job
+    payload:
+      run:
+        runId: run-1
+        status: running
+        backend: process
+        session:
+          live: true
+          agentStatus: working
+        checkpoints: []
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

@@ -1,0 +1,58 @@
+says: "a job whose agent runs in a box is read the same as any other: the wrapper passes the agent's stream through, so the standing machine's Paneyard has the events"
+since: "2.36"
+needs: [session_view, agent_boxes]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  agent_boxes:
+    provider: test
+    runs: { run-1: { name: test, provider: test, box: box-1, ready_seconds: 3 } }
+  running: { run-1: job-1 }
+  paneyard:
+    runs:
+      run-1:
+        status: running
+        session: { live: true, agentStatus: working }
+        session_events:
+          agent_status: working
+          list:
+          - { kind: input, text: "Fix the greeting." }
+          - { kind: message, text: "Working in the box." }
+command:
+  op: read_session
+  arguments: { launch: job-1, from: 0 }
+then:
+- upload:
+    session: cmd-1
+    page:
+      schema: 1
+      from: 0
+      next: 2
+      events:
+      - { seq: 0, at: null, kind: input, text: "Fix the greeting." }
+      - { seq: 1, at: null, kind: message, text: "Working in the box." }
+      more: false
+      exited: false
+      agent_status: working
+      source: process_stream
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        from: 0
+        next: 2
+        events: 2
+        more: false
+        exited: false
+        agent_status: working
+        bytes: $bytes
+        sha256: $sha
+        redacted: 0
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

@@ -1,0 +1,58 @@
+says: the next page is asked for from the `next` of the one before, and holds only what came after it (a tool result paired with its call by id)
+since: "2.36"
+needs: [session_view]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  running: { run-1: job-1 }
+  paneyard:
+    runs:
+      run-1:
+        status: running
+        session: { live: true, agentStatus: idle }
+        session_events:
+          agent_status: idle
+          list:
+          - { kind: input, text: "Fix the greeting." }
+          - { kind: message, text: "I will read README.md first." }
+          - { kind: tool_call, id: t1, name: Read, input: { file_path: README.md } }
+          - { kind: tool_result, id: t1, ok: true, text: "hello\n" }
+          - { kind: status, state: turn_end, result: success }
+command:
+  op: read_session
+  arguments: { launch: job-1, from: 3 }
+then:
+- upload:
+    session: cmd-1
+    page:
+      schema: 1
+      from: 3
+      next: 5
+      events:
+      - { seq: 3, at: null, kind: tool_result, id: t1, ok: true, text: "hello\n" }
+      - { seq: 4, at: null, kind: status, state: turn_end, result: success }
+      more: false
+      exited: false
+      agent_status: idle
+      source: process_stream
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        from: 3
+        next: 5
+        events: 2
+        more: false
+        exited: false
+        agent_status: idle
+        bytes: $bytes
+        sha256: $sha
+        redacted: 0
+leaves:
+  origin: {}
+  github: []
+  paneyard: []

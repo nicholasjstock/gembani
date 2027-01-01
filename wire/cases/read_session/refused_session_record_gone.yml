@@ -1,0 +1,30 @@
+says: a finished job whose session record Paneyard no longer has is refused, with Paneyard's reason
+since: "2.36"
+needs: [session_view]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+  origin:
+    sim: { main: base }
+  launched: { job-2: run-2 }
+  paneyard:
+    runs:
+      run-2:
+        status: completed
+        session: { live: false, outcome: done }
+        session_events: { gone: true, reason: "the session directory was removed" }
+command:
+  op: read_session
+  arguments: { launch: job-2, from: 0 }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: "session record gone: the session directory was removed"
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
