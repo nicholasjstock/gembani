@@ -493,6 +493,10 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
   `add_to_branch` take any repository of the job's workspace as `repository` (the commit is brought from that repository's checkout; every branch rule holds per repository),
   and `run_check` may name `beside: [{repository, commit}]`: a scratch clone of each at exactly that commit at `../<name>` from the code, gone when the check ends (2.27: they, and the code, keep origin's branches as `refs/remotes/origin/*`, so a check can tell whether a commit is on its base).
   A repository or commit the machine lacks is a refusal naming it. Capabilities say `repository_sets: true`; see `wire/README.md`.
+- **A question about two commits** (2.35, capability `compare_commits`). The machine has the clones, so it answers what GitHub's API cannot: `compare_commits`
+  `{repository, workspace, base_branch, ours, theirs}` is read-only (it fetches origin and the job's workspace as `add_to_branch` does, makes no ref, pushes nothing) and
+  says whether either commit is in the other, their merge base, whether every patch of `ours` is already in `theirs` under other commits (`git cherry`), and whether
+  merging them is clean, changes nothing or conflicts, with the merged tree's id. See `wire/README.md`; cases in `wire/cases/compare_commits/`.
 - **Pins held to what is beside** (2.23). gembani's `factory.yml` says `cross_checks: [ tests ]`, so `tests` also runs in a set's check with the other
   repositories at `../<name>`. There `test/integration/paneyard_pin_test.rb` holds `PANEYARD_COMMIT` to `../paneyard`'s HEAD when that is the set's own commit, on no base branch of its origin (failing with both commits and what to set)
   and to a branch of Paneyard where a clone with branches can be seen; with nothing beside, or a Paneyard that is on its base (the set did not change paneyard), it passes saying it was not checked. `wire/cases/queue_job/repositories_three_job_carries_candidates.yml` is a job of three repositories.

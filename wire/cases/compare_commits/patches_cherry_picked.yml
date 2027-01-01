@@ -1,4 +1,4 @@
-says: every patch of ours is already in theirs under another commit (picked in by hand): all_there, and the merge changes nothing
+says: "every patch of ours is already in theirs under another commit (picked in by hand): all_there, and the merge changes nothing"
 since: "2.35"
 world:
   commits:
@@ -11,7 +11,7 @@ world:
     squash: { parent: base, files: { "ok.txt": "yes\n", "more.txt": "again\n" } }
     lost: { parent: base, files: { "lost.txt": "nowhere\n" } }
   origin:
-    sim: { main: base, lab/pr-side: copy }
+    sim: { main: base, lab/pr-greet: change, lab/pr-side: copy }
   workspace: {}
 command:
   op: compare_commits
@@ -28,7 +28,7 @@ then:
         ancestor: { ours_in_theirs: false, theirs_in_ours: false }
         merge_base: base
         cherry: { all_there: true, missing: 0, patches: 1 }
-        merge: { state: nothing_new, tree: TREE_copy }
+        merge: { state: nothing_new, tree: 14d039f913a4a43286eda15c1ce51fd8609cd6e5 }
 leaves:
   origin: {}
   github: []

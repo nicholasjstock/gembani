@@ -28,7 +28,7 @@ then:
         ancestor: { ours_in_theirs: false, theirs_in_ours: false }
         merge_base: libbase
         cherry: { all_there: false, missing: 1, patches: 1 }
-        merge: { state: clean, tree: TREE_lib }
+        merge: { state: clean, tree: d7ea1f30e3880b7e454e82eefd65ca08dceebb64 }
 leaves:
   origin: {}
   github: []

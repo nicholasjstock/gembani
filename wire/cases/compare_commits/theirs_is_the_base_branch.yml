@@ -1,4 +1,4 @@
-says: theirs may be the base branch by name: origin has it now, and the answer says the commit it is at
+says: "theirs may be the base branch by name: origin has it now, and the answer says the commit it is at"
 since: "2.35"
 world:
   commits:
@@ -28,7 +28,7 @@ then:
         ancestor: { ours_in_theirs: false, theirs_in_ours: false }
         merge_base: base
         cherry: { all_there: false, missing: 1, patches: 1 }
-        merge: { state: clean, tree: TREE_both }
+        merge: { state: clean, tree: 14d039f913a4a43286eda15c1ce51fd8609cd6e5 }
 leaves:
   origin: {}
   github: []

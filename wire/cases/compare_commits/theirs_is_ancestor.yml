@@ -1,4 +1,4 @@
-says: the other way: theirs is in ours, ours has a patch theirs lacks, and the merge is clean with ours own tree
+says: "the other way: theirs is in ours, ours has a patch theirs lacks, and the merge is clean with ours own tree"
 since: "2.35"
 world:
   commits:
@@ -28,7 +28,7 @@ then:
         ancestor: { ours_in_theirs: false, theirs_in_ours: true }
         merge_base: base
         cherry: { all_there: false, missing: 1, patches: 1 }
-        merge: { state: clean, tree: TREE_change }
+        merge: { state: clean, tree: 0ce5a66e2464324faf6887e614d2170b715cb1b7 }
 leaves:
   origin: {}
   github: []

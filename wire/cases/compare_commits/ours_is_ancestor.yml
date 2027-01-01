@@ -1,4 +1,4 @@
-says: a commit that is an ancestor of the other: ours is in theirs, and merging it adds nothing
+says: "a commit that is an ancestor of the other: ours is in theirs, and merging it adds nothing"
 since: "2.35"
 world:
   commits:
@@ -28,7 +28,7 @@ then:
         ancestor: { ours_in_theirs: true, theirs_in_ours: false }
         merge_base: base
         cherry: { all_there: false, missing: 0, patches: 0 }
-        merge: { state: nothing_new, tree: TREE_change }
+        merge: { state: nothing_new, tree: 0ce5a66e2464324faf6887e614d2170b715cb1b7 }
 leaves:
   origin: {}
   github: []

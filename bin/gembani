@@ -48,7 +48,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.34"
+  VERSION = "2.35"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -4801,6 +4801,8 @@ module Gembani
         found["gembani"] = { "version" => VERSION }
         # push_branch and add_to_branch take `work_ref`: a run's work kept on origin beside its branches (Repositories::WORK).
         found["work_refs"] = true
+        # compare_commits: a read-only question about two commits, answered from the clone (Repositories#compare).
+        found["compare_commits"] = true
         # queue_job's and run_check's `inputs` take `files`: the files of the results taken, fetched here (InputFiles).
         found["input_files"] = true
         # A check's whole output goes up as a file (Checks::OUTPUT) before its `check` event, which names it as `output_file`.
@@ -5129,6 +5131,43 @@ module Gembani
           git(directory, "commit-tree", tree, "-p", head, "-p", commit, "-m", "Merge #{MachineRole.cut(label.to_s.gsub(/\s+/, ' ').strip, 200)}").strip
         end
         { "head" => push!(name, branch: branch, commit: made, base_branch: base_branch, workspace_path: workspace_path, work_ref: work_ref) }
+      end
+
+      # Compares two commits without changing anything: no ref is made or moved, nothing is pushed
+      # (the fetch of origin and of the job's workspace is `add!`'s own, and git's merge writes objects
+      # only). `ours` is a full commit id; `theirs` is a full commit id, or the name of the base branch
+      # as origin has it now. Answers plain data:
+      # { "ours", "theirs" (the full ids), "ancestor" => { "ours_in_theirs", "theirs_in_ours" },
+      #   "merge_base" (id or nil), "cherry" => { "all_there", "missing", "patches" } (`git cherry theirs ours`:
+      #   the patches of ours, those theirs lacks; all_there is no `+` line and at least one line),
+      #   "merge" => { "state" => "clean" | "nothing_new" | "conflict", "tree" (when it merged), "conflict" (when not) } }.
+      def compare(name, ours:, theirs:, base_branch:, workspace_path: nil)
+        raise Error, "no clone of #{name} on this machine yet" unless name.to_s.match?(NAME) && File.directory?(path(name))
+
+        directory = path(name)
+        refresh(directory, workspace_path)
+        theirs = commit_of(directory, "refs/remotes/origin/#{theirs}") || raise(Error, "#{theirs} is not a branch of origin") if theirs.to_s == base_branch.to_s && !theirs.to_s.match?(COMMIT)
+        [ ours, theirs ].each { |commit| raise Error, "#{commit.to_s[0, 12]} is not on origin, nor on a branch of #{name}'s repository on this machine" unless has?(name, commit) }
+
+        ours = commit_of(directory, ours)
+        theirs = commit_of(directory, theirs)
+        base = Open3.capture3(ENVIRONMENT, "git", "-C", directory, "merge-base", ours, theirs)
+        cherry = git(directory, "cherry", theirs, ours).lines.map(&:strip).reject(&:empty?)
+        missing = cherry.count { |line| line.start_with?("+") }
+        output, error, status = Open3.capture3(ENVIRONMENT, "git", "-C", directory, "merge-tree", "--write-tree", "--name-only", theirs, ours)
+        raise Error, "git merge-tree failed: #{MachineRole.git_reason(error)}" unless [ 0, 1 ].include?(status.exitstatus)
+
+        tree, account = MachineRole.utf8(output).split("\n", 2)
+        merge = if status.success?
+          { "state" => tree.strip == git(directory, "rev-parse", "#{theirs}^{tree}").strip ? "nothing_new" : "clean", "tree" => tree.strip }
+        else
+          { "state" => "conflict", "conflict" => account.to_s.strip }
+        end
+        { "ours" => ours, "theirs" => theirs,
+          "ancestor" => { "ours_in_theirs" => ancestor?(directory, ours, theirs), "theirs_in_ours" => ancestor?(directory, theirs, ours) },
+          "merge_base" => (MachineRole.utf8(base[0]).strip if base[2].success?),
+          "cherry" => { "all_there" => !cherry.empty? && missing.zero?, "missing" => missing, "patches" => cherry.size },
+          "merge" => merge }
       end
 
       # When each clone was last brought into step with origin without trouble:
@@ -9765,7 +9804,7 @@ module Gembani
     end
 
     class Worker
-      OPS = %w[queue_job cancel_job run_check stop_check push_branch add_to_branch open_pr ready_pr retarget_pr merge_pr edit_pr close_pr answer_operator_request deliver_operator_secret].freeze
+      OPS = %w[queue_job cancel_job run_check stop_check push_branch compare_commits add_to_branch open_pr ready_pr retarget_pr merge_pr edit_pr close_pr answer_operator_request deliver_operator_secret].freeze
 
       # Nothing happened here.
       class Refused < StandardError; end
@@ -10130,6 +10169,14 @@ module Gembani
         repository, base, branch, commit = arguments.values_at("repository", "base_branch", "branch", "commit").map(&:to_s)
         { "pushed" => @repositories.push!(repository, branch: branch, commit: commit, base_branch: base, workspace_path: workspace_path(arguments["workspace"], repository),
                                                       work_ref: arguments["work_ref"] == true) }
+      end
+
+      # Answers a question about two commits from this machine's clone, changing nothing (Repositories#compare).
+      def compare_commits(arguments)
+        raise Refused, "this machine keeps no clones, so it compares no commits" unless @repositories
+
+        repository, base, ours, theirs = arguments.values_at("repository", "base_branch", "ours", "theirs").map(&:to_s)
+        @repositories.compare(repository, ours: ours, theirs: theirs, base_branch: base, workspace_path: workspace_path(arguments["workspace"], repository))
       end
 
       # Brings a change into a run's own PR branch, in this machine's clone, and pushes it. A

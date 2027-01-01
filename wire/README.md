@@ -12,7 +12,7 @@ repository `sim`, branches `main` and `lab/pr-greet`, a GitHub repository `acme/
 * `capabilities.yml`: every capability the agent reports in its `machine` event, each with the
   first gembani version that reports it.
 * `cases/<operation>/<behaviour>.yml`: one case per behaviour: a success and the main refusals of
-  each operation the agent takes (`queue_job`, `cancel_job`, `push_branch`, `add_to_branch`,
+  each operation the agent takes (`queue_job`, `cancel_job`, `push_branch`, `compare_commits`, `add_to_branch`,
   `run_check`, `stop_check`, `open_pr`, `ready_pr`, `retarget_pr`, `merge_pr`, `edit_pr`, `close_pr`, `answer_operator_request`, `deliver_operator_secret`), and of each kind of
   event it sends (`machine`, `command_result`, `job`, `check`, `refs`, `subscription_usage`, `operator_request`, `operator_request_ended`).
 * `cases/calls/<name>.yml`: the calls the client makes to the server that are neither commands
@@ -118,6 +118,30 @@ A machine whose person switched on `GEMBANI_AGENT_BOXES` (`docker`, or `plugin` 
 A machine so switched on that cannot work (the provider does not offer agent boxes or does not answer, the token is missing) reports no `agent_boxes` and `jobs_unavailable: <why, in words>`: Lab places it no job, and a job that reaches it anyway fails its session in those words.
 The `job` event of such a job carries `environment: { name, provider, box, ready_seconds }`, where its agent ran, as a check's event does (with an overflow, the provider that really made the box); `environment_status` lists the agents' boxes with `for: "agent"`. In a case, `world.agent_boxes: test` gives the machine the capability,
 `{ unavailable: <words> }` gives it `jobs_unavailable`, and `{ provider: test, runs: { <run id>: { name, provider, box, ready_seconds } } }` says where a run's agent ran. Cases: `cases/machine/reports_agent_boxes.yml`, `cases/machine/cannot_run_jobs_in_boxes.yml`, `cases/queue_job/bundled_in_a_box_says_where_it_ran.yml`.
+
+### A question about two commits (2.35, capability `compare_commits`)
+
+`compare_commits` `{repository, workspace, base_branch, ours, theirs}` asks the machine's clone of `repository` (any member of the job's workspace, as `add_to_branch`) about
+two commits and changes nothing: it fetches origin's branches and work refs and the job's workspace as `add_to_branch` does, then only reads (git's merge writes objects to the
+object store, never a ref); nothing is pushed. `ours` is a full commit id. `theirs` is a full commit id, or the name of `base_branch` (the branch as origin has it now; the
+answer says which commit that is). A commit that is on neither origin nor the machine is a refusal in `add_to_branch`'s words (`<12 digits> is not on origin, nor on a branch of
+<repository>'s repository on this machine`); a machine that keeps no clones refuses (`this machine keeps no clones, so it compares no commits`). Any other branch name is refused as a commit that is not there.
+
+The answer:
+
+```yaml
+ours: <full id>
+theirs: <full id>                                   # the ids it compared
+ancestor: { ours_in_theirs: bool, theirs_in_ours: bool }
+merge_base: <id or null>                            # null: no history in common
+cherry: { all_there: bool, missing: n, patches: n } # `git cherry theirs ours`: `patches` lines, `missing` of them `+`; all_there is patches > 0 and missing = 0
+merge: { state: clean | nothing_new | conflict, tree: <id>, conflict: <account> }
+```
+
+`merge` is `git merge-tree --write-tree --name-only theirs ours`: `tree` (the merged tree) when it merged, `nothing_new` when that tree is `theirs`' own tree (so an `ours` that is
+an ancestor of `theirs` is `nothing_new`), `conflict` (git's account, the files first, as `add_to_branch` says it) when it did not. The server's three questions come from one answer: a commit has
+landed when `ancestor.ours_in_theirs`, else `cherry.all_there`, else `merge.state == nothing_new`; the files two commits conflict over are `merge.conflict`; a merge commit is what git
+would have made when its tree is `merge.tree`. Histories with nothing in common are a refusal (`git merge-tree failed: ...`). Cases: `cases/compare_commits/`.
 
 ### Operator requests (2.20, capability `operator_requests`; docs/request-operator.md)
 

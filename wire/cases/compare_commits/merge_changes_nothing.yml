@@ -1,4 +1,4 @@
-says: ours was squashed into theirs: its patches are not there one by one, yet the merge is clean and leaves theirs own tree
+says: "ours was squashed into theirs: its patches are not there one by one, yet the merge is clean and leaves theirs own tree"
 since: "2.35"
 world:
   commits:
@@ -28,7 +28,7 @@ then:
         ancestor: { ours_in_theirs: false, theirs_in_ours: false }
         merge_base: base
         cherry: { all_there: false, missing: 2, patches: 2 }
-        merge: { state: nothing_new, tree: TREE_squash }
+        merge: { state: nothing_new, tree: 2178e04d2c1e0abbb7a59c8260371589dd315af2 }
 leaves:
   origin: {}
   github: []
