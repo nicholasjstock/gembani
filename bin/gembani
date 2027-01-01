@@ -8154,12 +8154,14 @@ module Gembani
         return [] unless look.choice.on?
 
         said = problem(look)
-        if said
-          [ "Agent boxes: #{said}. This machine reports that it cannot run jobs now, and a job's session that reaches it fails with those words; it never runs on this computer instead." ]
+        first = if said
+          "Agent boxes: #{said}. This machine reports that it cannot run jobs now, and a job's session that reaches it fails with those words; it never runs on this computer instead."
         else
-          [ "Agent boxes: each job's agent runs in a #{look.provider.name} box made for it (the environment `#{look.choice.environment}` of its repository, else gembani's own image); " \
-            "this machine does every fetch, push and PR write as before." ]
+          "Agent boxes: each job's agent runs in a #{look.provider.name} box made for it (the environment `#{look.choice.environment}` of its repository, else gembani's own image); " \
+            "this machine does every fetch, push and PR write as before."
         end
+        # The mark to look for at the provider when this machine is taken away: nothing of it sweeps once its `work` is stopped.
+        [ first, "Agent boxes: the boxes this machine makes carry the owner `#{owner}` (their records: #{records_directory})." ]
       end
 
       # One record per box, a file of the state directory: { "kind", "id", "parts", "network", "pid", "made_at" }. Written before

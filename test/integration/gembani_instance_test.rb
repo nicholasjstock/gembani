@@ -58,6 +58,36 @@ class GembaniInstanceTest < ClientTest
     ENV.delete("GEMBANI_INSTANCE")
   end
 
+  test "docs/second-machine.md names the places, units and sentences the program has for an instance, every directory it removes is the instance's own, and it has no private name" do
+    text = File.read(File.expand_path("../../docs/second-machine.md", __dir__))
+    home = @home
+    named = places("box")
+    in_doc = ->(path) { path.sub(home, "~") }
+    %i[settings unit launchd log repos workspaces].each { |place| assert_includes text, in_doc.call(named.fetch(place)), "the doc does not name the instance's #{place} as the program has it" }
+    assert_includes text, "#{in_doc.call(named.fetch(:state))}/agent-boxes/"
+    assert_includes text, "#{in_doc.call(named.fetch(:paneyard_state))}/"
+    removed = text[/^rm -rf (.*?)^```/m, 1].scan(%r{~/[\w./-]+})
+    assert_equal %w[~/.config/gembani-box ~/.local/share/factory-box ~/.local/share/gembani-box ~/.local/state/factory-box ~/.local/state/gembani-box], removed.sort
+    plain = places(nil)
+    removed.each do |directory|
+      assert(named.values.any? { |path| in_doc.call(path).start_with?("#{directory}/") }, "#{directory} holds nothing of the instance")
+      assert(plain.values.none? { |path| in_doc.call(path) == directory || in_doc.call(path).start_with?("#{directory}/") }, "#{directory} is the unnamed instance's too")
+    end
+    program = File.read(File.expand_path("../../bin/gembani", __dir__))
+    [ "this machine does every fetch, push and PR write as before.", "This machine reports that it cannot run jobs now", "the boxes this machine makes carry the owner",
+      "Other instances on this computer", "holds its lock (it runs)", "GEMBANI_AGENT_BOXES", "GEMBANI_CLAUDE_TOKEN", "GEMBANI_ENVIRONMENTS_PLUGIN", "GEMBANI_AGENT_BOXES_MAX_AGE",
+      "PANEYARD_SLOTS", "DASHBOARD_PORT", "io.gembani.machine" ].each do |said|
+      assert_includes text, said
+      assert_includes program, said, "the doc quotes #{said.inspect}, which the program does not say"
+    end
+    %w[--install --uninstall logout login status update].each { |command| assert_match(/gembani --instance box (work )?#{command}|gembani #{command}/, text) }
+    assert_includes text, "gembani #{Gembani::VERSION} or later"
+    assert_no_match(/\bLab\b|gembani-cloud|DigitalOcean|droplet|MicroVM/i, text, "a public doc: no private name, and no one provider's")
+    assert_includes File.read(File.expand_path("../../README.md", __dir__)), "(docs/second-machine.md)"
+  ensure
+    ENV.delete("GEMBANI_INSTANCE")
+  end
+
   test "an explicit place still wins over the instance's" do
     ENV["GEMBANI_INSTANCE"] = "box"
     ENV["GEMBANI_STATE"] = File.join(@sandbox, "mine/machine.json")

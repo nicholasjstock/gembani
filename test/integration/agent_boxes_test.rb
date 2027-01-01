@@ -374,6 +374,8 @@ class AgentBoxesTest < ClientTest
     look = Boxes.look(Gembani::Settings.new)
     assert look.active?
     assert_match(/Agent boxes: a MicroVM has no streaming exec and its exec is cut at 40 seconds\. This machine reports that it cannot run jobs now/, Boxes.lines(look).first, "in the program's own words")
+    assert_equal "Agent boxes: the boxes this machine makes carry the owner `#{Boxes.owner}` (their records: #{Boxes.records_directory}).", Boxes.lines(look).last, "what to look for at the provider once this machine is taken away"
+    assert_match(/\Aagent-\h{12}\z/, Boxes.owner)
     look.provider.shutdown
   ensure
     %w[GEMBANI_ENV FAKE_PROVIDER_ROOT FAKE_PROVIDER_AGENT].each { |name| ENV.delete(name) }

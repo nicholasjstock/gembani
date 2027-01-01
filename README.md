@@ -153,8 +153,9 @@ run setup again with another answer to change it.
   ready setup offers `gembani work --install` (a service; `gembani work` by hand), with its own Paneyard.
 - **Both** (the default): one computer doing everything; a second machine is optional.
 
-Factory sends a run to the asking machine if it runs jobs, else your default machine that runs jobs, else
-your first active one; with none, a run is refused. The client cannot see which machine that is, so
+Factory sends a run to the machine it is told at the start (the Start form's Machine, `start_run`'s `machine`), else to
+your machine that runs jobs with the fewest unfinished jobs (a tie: the asking machine, then your default, then the oldest);
+with none, a run is refused. The client cannot see which machine that is, so
 `gembani status` says only that your runs go to a machine of yours that runs jobs. `gembani setup` ends with what this machine does now and the steps for the other one (with this server's address), and `gembani status` says which role this machine has: sessions only,
 runs jobs, or both. Neither registers a machine or makes it the default.
 
@@ -231,6 +232,9 @@ The video shows your project names and, in `status`, the load, memory and disk o
 watch it before you publish it. `--dry-run` stops at the first code, GitHub's (after `gh` is installed on camera), with nothing to approve.
 
 ## Two instances on one computer (2.32)
+
+The steps for a second machine on the same computer whose jobs run in boxes, from its login to taking it away again, are in
+[docs/second-machine.md](docs/second-machine.md).
 
 Everything gembani keeps is keyed by the home directory, so a second `gembani work` on the same computer and
 user would share (and corrupt) the first's. A **named instance** has its own of everything:
@@ -843,14 +847,14 @@ standing machine: it keeps the clones, the `gh` login and the machine token, and
 agents' boxes with `for: "agent"`).
 
 **Never on the machine.** A machine whose `machine.env` says `GEMBANI_AGENT_BOXES` never runs an agent on the computer. If its provider does not offer agent boxes, does not answer, the token is missing or
-the setting is wrong, the machine reports `jobs_unavailable` with the reason in words (so Lab places it no job, and its Machines page says the words), `gembani work` and `gembani status` say it, and a job that
+the setting is wrong, the machine reports `jobs_unavailable` with the reason in words (so Lab places it no job and hands it none, a job for it waiting there until it can, and its Machines page says the words), `gembani work` and `gembani status` say it, and a job that
 reaches it anyway fails its session in those words. Only a machine whose `machine.env` does not say `GEMBANI_AGENT_BOXES` runs agents as before.
 
 **Settings.** Read from `machine.env` alone, never from the environment of a process:
 
 | Setting | |
 | --- | --- |
-| `GEMBANI_AGENT_BOXES` | **The switch.** `docker` (a container on this machine, built in) or `plugin` (the program `GEMBANI_ENVIRONMENTS_PLUGIN` names, which makes the boxes: gembani-cloud's droplets, say). Unset, empty or `off`: agents run on the machine as before. Anything else is said in words. |
+| `GEMBANI_AGENT_BOXES` | **The switch.** `docker` (a container on this machine, built in) or `plugin` (the program `GEMBANI_ENVIRONMENTS_PLUGIN` names, which makes the boxes: gembani-cloud's MicroVMs or droplets, say). Unset, empty or `off`: agents run on the machine as before. Anything else is said in words. |
 | `GEMBANI_CLAUDE_TOKEN` | **Required with it:** the one credential the box gets, a token from `claude setup-token`. It is never given to a plug-in program. |
 | `GEMBANI_ENVIRONMENTS_PLUGIN` | With `plugin`: the program's path (the same setting as for checks; `GEMBANI_ENVIRONMENTS` need not be `plugin`: boxes for agents and boxes for checks are independent). |
 | `GEMBANI_AGENT_ENVIRONMENT` | The name of an environment of the job's **primary** repository's `factory.yml` (`environments:`, read from origin's base in the machine's clone, as a check's is). Default `agent`; none declared, gembani's own image. |
@@ -905,7 +909,8 @@ and past the age limit whatever holds it. If the computer never comes back: the 
 goes with it; a droplet powers off at its age and is deleted by the next sweep from any machine of that account, or by hand: it carries the owner `agent-...` and `gembani-maxage-N` tags). Billing stops at the power-off only for
 what the provider stops billing for when off; a droplet is billed until deleted, so look at the account after a machine is lost.
 
-**Problems.** With boxes switched on and no token, a provider that does not answer, or a name this version does not have, `gembani work` and `gembani status` say so in words.
+**Problems.** With boxes switched on and no token, a provider that does not answer, or a name this version does not have, `gembani work` and `gembani status` say so in words. Both also say the owner
+the machine's agent boxes carry (`agent-...`) and where their records are: what to look for at the provider once the machine is taken away (docs/second-machine.md has the steps for a second machine of boxes on one computer).
 
 ## Settings
 
