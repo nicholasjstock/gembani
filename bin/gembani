@@ -3499,9 +3499,11 @@ module Gembani
       dollars && format("$%.2f", dollars)
     end
 
+    # Paneyard lists a workspace's newest runs first, those in flight among them: asked for the most it gives (100, as the in-flight
+    # list is), so a dozen or more running jobs do not push the lately finished ones off the list.
     def finished(workspaces, local)
       found = workspaces.flat_map do |workspace|
-        Array(@paneyard.call("list_runs", "workspace" => workspace["name"], "includeFinished" => true, "limit" => 20)["runs"])
+        Array(@paneyard.call("list_runs", "workspace" => workspace["name"], "includeFinished" => true, "limit" => 100)["runs"])
           .select { |run| ENDED.include?(run["status"]) && run["stoppedAt"] && (run["runner"].nil? || run["runner"] == local["name"]) }
           .map { |run| [ workspace["name"], run ] }
       end

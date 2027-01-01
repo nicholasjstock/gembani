@@ -103,7 +103,8 @@ class FactoryNowTest < ClientTest
     def list_runs(arguments)
       runs = idle ? [] : [ *all_running, queued, waiting, elsewhere ]
       runs += all_done if arguments["includeFinished"]
-      { "runs" => runs, "capacity" => { "limit" => limit, "inFlight" => 2 } }
+      # As Paneyard: the newest first (those in flight are newer than the finished), at most `limit` of them (20 when none is given).
+      { "runs" => runs.first((arguments["limit"] || 20).to_i.clamp(1, 100)), "capacity" => { "limit" => limit, "inFlight" => 2 } }
     end
 
     # As Paneyard answers it: from the position asked (clamped; negative counts from the end), at most 500 lines.
