@@ -1,5 +1,5 @@
-says: an input file the server answers 409 for (its run has not finished) is not placed and queues nothing, and the refusal names the file and says what the server said
-since: "2.17"
+says: an input file the server answers 409 for (its run has not finished) is not placed and queues nothing, and the machine says it needs that file, with what the server said
+since: "2.35"
 needs: [paneyard, input_files]
 world:
   commits:
@@ -26,7 +26,12 @@ then:
     payload:
       key: cmd-1
       ok: false
-      class: refused
+      class: needs
+      needs:
+      - result: 512
+        path: a.txt
+        bytes: 4
+        sha256: 2c8b08da5ce60398e1f19af0e5dccc744df274b826abe585eaba68c525434806
       error: 'result 512''s file a.txt could not be fetched: result 512''s file a.txt is not ready: the run has not finished'
 leaves:
   origin: {}

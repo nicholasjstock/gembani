@@ -259,3 +259,14 @@ the machine gives `output_lines` instead: the lines it names, which must be amon
 Each call case is run twice: against a scripted stand-in that gives the case's answers, and (those
 that describe the server's own behaviour) against `FakeFactory`, which answers as the server does,
 so a server that holds its half against these files answers what `FakeFactory` answers.
+
+## What a machine needs
+
+A command that cannot be done for want of something the machine does not have is not refused: its `command_result` is
+`ok: false`, class `needs`, with `needs`, a list of `{ repository, commit }` (a commit that is not on origin, nor in a
+repository a job of this machine worked in) or `{ result, path, bytes, sha256 }` (a file of a result the server does not
+hold), and `error`, the same thing in words. The machine does not keep that answer as done: when the server hands the
+command out again, it is tried again. So the server, on `needs`, asks whoever has it to put exactly that on origin (a
+`push_branch` of that commit to a `lab/pr-*` name of the server's choosing) or on the server, and then hands the command
+out again; nothing is pushed that nobody asked for. A machine says it answers so with the capability `needs` (2.35); an
+older one refuses in the same words. Cases: `*/*_needs.yml`, `sequence/needs_then_done_once_it_is_on_origin.yml`.

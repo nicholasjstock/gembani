@@ -1,5 +1,5 @@
-says: a beside repository at a commit the machine does not have is a refusal naming it, before the command runs
-since: "2.19"
+says: a beside repository at a commit the machine does not have is said as what the machine needs, before the command runs
+since: "2.35"
 needs: [check_output, repository_sets]
 world:
   commits:
@@ -19,9 +19,11 @@ then:
     payload:
       key: cmd-1
       ok: false
-      class: refused
-      error: 'beside: dddddddddddd is not on origin, nor on a branch of lib''s repository
-        on this machine'
+      class: needs
+      needs:
+      - repository: lib
+        commit: dddddddddddddddddddddddddddddddddddddddd
+      error: 'beside: dddddddddddd is not on origin, nor on a branch of lib''s repository on this machine'
 leaves:
   origin: {}
   github: []

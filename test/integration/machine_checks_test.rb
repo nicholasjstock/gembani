@@ -233,7 +233,7 @@ class MachineChecksTest < ClientTest
       [ { "repository" => "out", "commit" => @start } ] => /beside: out is not a name/,
       [ { "repository" => "sim", "commit" => @start }, { "repository" => "sim", "commit" => @start } ] => /beside: sim is named twice/
     }.each do |beside, message|
-      error = assert_raises(Role::Worker::Refused) { machine.execute("run_check", check_arguments(@start, key: "check-step-9").merge("beside" => beside)) }
+      error = assert_raises(Role::Worker::Refused, Role::Needs) { machine.execute("run_check", check_arguments(@start, key: "check-step-9").merge("beside" => beside)) }
       assert_match message, error.message
       assert_not File.exist?(File.join(@checks_root, "check-step-9")), "nothing was started"
     end

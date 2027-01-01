@@ -1,0 +1,48 @@
+says: a command that lacks a commit says what it needs and is not kept as done; once somebody has put that commit on origin and the command is handed out again, it is done
+since: "2.35"
+needs: [needs]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+  origin:
+    sim: { main: base }
+  server: { branches: [lab/pr-greet] }
+command:
+  op: push_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: lab/pr-greet, commit: change }
+arrives:
+  sim: { lab/pr-change-1: change }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: needs
+      needs:
+      - repository: sim
+        commit: change
+      error: change is not on origin, nor on a branch of sim's repository on this machine
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        pushed: change
+- event:
+    kind: refs
+    payload:
+      repository: sim
+      origin: "<sandbox>/github/sim.git"
+      path: "<sandbox>/repos/sim.git"
+      refs:
+        main: base
+        lab/pr-greet: change
+      commands: {}
+      services: {}
+leaves:
+  origin:
+    lab/pr-change-1: change
+    lab/pr-greet: change

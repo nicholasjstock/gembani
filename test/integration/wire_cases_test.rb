@@ -745,6 +745,7 @@ class WireCasesTest < ClientTest
     ask_operator(data["asks"])
     Array(data["ends"]).each { |run| @paneyard.update(run, "status" => "completed", "session" => { "status" => "done", "live" => false, "outcome" => "done", "result" => "exit status: 0" }) } # jobs that end meanwhile
     quiet(agent)
+    arrive(agent, data["arrives"]) if data["arrives"]
     first = sent(mark, kept)
     assert_equal (1..@server.events.size).to_a, @server.events.map { |event| event["seq"] }, "numbered one after another"
     after = snapshot
@@ -764,6 +765,19 @@ class WireCasesTest < ClientTest
     [ actual, { "then" => data["then"] || [], "leaves" => expected_leaves } ]
   end
 
+  # `arrives`: what somebody else puts on origin after the machine said what it needs ({ repository => { ref => commit } }); the server then
+  # hands the same commands out again, as it does once what was needed is there.
+  def arrive(agent, arrives)
+    arrives.each do |name, refs|
+      path = name == "sim" ? @origin : @others.fetch(name)
+      refs.each { |ref, label| git(@forge, "push", "--quiet", path, "#{@labels.fetch(label)}:#{ref.start_with?('refs/') ? ref : "refs/heads/#{ref}"}") }
+    end
+    @server.hand_again = true
+    agent.turn
+    @server.hand_again = false
+    quiet(agent)
+  end
+
   # The same commands handed out a second time: said again as they were, and nothing done again.
   def again(agent, first, after)
     mark = @server.requests.size
@@ -774,9 +788,13 @@ class WireCasesTest < ClientTest
     @server.hand_again = false
     quiet(agent)
     second = sent(mark, kept)
-    assert_empty second.select { |item| item.key?("fetch") }, "nothing is fetched again"
-    second = second.select { |item| item.key?("event") || item.key?("upload") }
     results = first.select { |item| item.dig("event", "kind") == "command_result" }
+    # A command that said what it needed and was then done: its last answer stands. One that still needs it asks again: that is the point.
+    needs = ->(item) { item.dig("event", "payload", "class") == "needs" }
+    done = results.reject(&needs).map { |item| item.dig("event", "payload", "key") }
+    results = results.reject { |item| needs.call(item) && done.include?(item.dig("event", "payload", "key")) }
+    assert_empty second.select { |item| item.key?("fetch") }, "nothing is fetched again" unless results.any?(&needs)
+    second = second.select { |item| item.key?("event") || item.key?("upload") }
     assert_equal [], second - results, "handed out again, it says nothing it had not said"
     assert_equal results.size, second.size, "and says each answer again"
     assert_equal after, snapshot, "origin, the PRs, Paneyard and the agent's own disk are as they were"

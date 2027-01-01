@@ -352,7 +352,7 @@ class MachineAgentTest < ClientTest
 
   test "capabilities say each tool, whether gh is signed in, whether Paneyard answers, and gembani's own Paneyard" do
     found = Role::Capabilities.discover(paneyard: paneyard_client, bundled: "c7c99b9af6a5844f2a7f13f971d3ce835cbca39b")
-    assert_equal %w[git gh claude codex paneyard trials gembani work_refs input_files check_output pull_requests files_commit repository_sets operator_requests operator_secrets edit_pr close_pr host_load lab_tools], found.keys
+    assert_equal %w[git gh claude codex paneyard trials gembani work_refs needs input_files check_output pull_requests files_commit repository_sets operator_requests operator_secrets edit_pr close_pr host_load lab_tools], found.keys
     assert_equal true, found["operator_requests"], "a job's agent can ask the operator and wait: operator_request events up, answer_operator_request down"
     assert_equal true, found["input_files"], "queue_job's and run_check's inputs take files: the files of the results taken are fetched here"
     assert_equal true, found["check_output"], "a check's whole output goes up as a file"
