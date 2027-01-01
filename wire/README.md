@@ -83,7 +83,7 @@ that commit at `../<name>` from the checkout the command runs in; a repository o
 
 `add_to_branch` may carry `resolution: { ours, theirs }` (2.35, capability `merge_resolution`): `commit` is then a merge job's commit (found in the job's workspace as
 every commit is), and what goes into the branch is not it but a merge the machine makes from its tree, with parents `ours` and `theirs` and the message
-`Merge <label>`, so the job's own commit is never in the branch's history. It is refused, with nothing made, when `ours` or `theirs` is on neither origin nor the machine,
+`Merge <label>`, so the job's own commit is never in the branch's history. It answers `needs` (nothing made) when `ours` or `theirs` is on neither origin nor the machine,
 or when any file of `commit`'s tree still holds that merge's conflict markers (a line `<<<<<<< <ours>` or `>>>>>>> <theirs>` with the two full ids, as `git merge-tree`
 writes them when given the ids); the refusal names the files. The merge is then added as any commit is (a fast-forward, or a merge; a conflict there, the branch having moved
 since the job started, is answered `{ conflict }` and nothing is pushed) and pushed. The answer is `{ head, merged_as }`. The merge is dated as `theirs` was committed, so
@@ -133,7 +133,7 @@ The `job` event of such a job carries `environment: { name, provider, box, ready
 `compare_commits` `{repository, workspace, base_branch, ours, theirs}` asks the machine's clone of `repository` (any member of the job's workspace, as `add_to_branch`) about
 two commits and changes nothing: it fetches origin's branches and work refs and the job's workspace as `add_to_branch` does, then only reads (git's merge writes objects to the
 object store, never a ref); nothing is pushed. `ours` is a full commit id. `theirs` is a full commit id, or the name of `base_branch` (the branch as origin has it now; the
-answer says which commit that is). A commit that is on neither origin nor the machine is a refusal in `add_to_branch`'s words (`<12 digits> is not on origin, nor on a branch of
+answer says which commit that is). A commit that is on neither origin nor the machine is what `add_to_branch` says it needs (class `needs`, 'What a machine needs'; `<12 digits> is not on origin, nor on a branch of
 <repository>'s repository on this machine`); a machine that keeps no clones refuses (`this machine keeps no clones, so it compares no commits`). Any other branch name is refused as a commit that is not there.
 
 The answer:
@@ -292,3 +292,14 @@ the machine gives `output_lines` instead: the lines it names, which must be amon
 Each call case is run twice: against a scripted stand-in that gives the case's answers, and (those
 that describe the server's own behaviour) against `FakeFactory`, which answers as the server does,
 so a server that holds its half against these files answers what `FakeFactory` answers.
+
+## What a machine needs
+
+A command that cannot be done for want of something the machine does not have is not refused: its `command_result` is
+`ok: false`, class `needs`, with `needs`, a list of `{ repository, commit }` (a commit that is not on origin, nor in a
+repository a job of this machine worked in) or `{ result, path, bytes, sha256 }` (a file of a result the server does not
+hold), and `error`, the same thing in words. The machine does not keep that answer as done: when the server hands the
+command out again, it is tried again. So the server, on `needs`, asks whoever has it to put exactly that on origin (a
+`push_branch` of that commit to a `lab/pr-*` name of the server's choosing) or on the server, and then hands the command
+out again; nothing is pushed that nobody asked for. A machine says it answers so with the capability `needs` (2.35); an
+older one refuses in the same words. Cases: `*/*_needs.yml`, `sequence/needs_then_done_once_it_is_on_origin.yml`.

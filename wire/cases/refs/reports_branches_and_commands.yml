@@ -34,6 +34,7 @@ then:
           version: $client_version
         work_refs: true
         compare_commits: true
+        needs: true
         input_files: true
         check_output: true
         pull_requests: true

@@ -295,7 +295,7 @@ class MachineClonesTest < ClientTest
     @paneyard.workspaces.clear
     machine = bundled_worker
     nowhere = "d" * 40
-    error = assert_raises(Role::Worker::Refused) { machine.execute("queue_job", set_job("lab-1", { "sim" => @start, "lib" => nowhere })) }
+    error = assert_raises(Role::Needs) { machine.execute("queue_job", set_job("lab-1", { "sim" => @start, "lib" => nowhere })) }
     assert_match(/lib: #{nowhere[0, 12]} is not on origin/, error.message)
     assert_not File.exist?(File.join(@sandbox, "workspaces", "sim")), "the checkout made for the repository before it is removed"
     assert_not File.exist?(File.join(@sandbox, "workspaces", ".sets", "proj", "lib"))
@@ -306,7 +306,7 @@ class MachineClonesTest < ClientTest
     moved = commit(@checkout, "more.txt" => "x")
     git(@checkout, "push", "--quiet", "origin", "main")
     repositories.sync([ wanted, lib[:wanted] ])
-    error = assert_raises(Role::Worker::Refused) { machine.execute("queue_job", set_job("lab-3", { "sim" => moved, "lib" => nowhere })) }
+    error = assert_raises(Role::Needs) { machine.execute("queue_job", set_job("lab-3", { "sim" => moved, "lib" => nowhere })) }
     assert_match(/lib: /, error.message)
     assert_equal @start, git(File.join(@sandbox, "workspaces", "sim"), "rev-parse", "refs/heads/main"), "sim's base branch is not moved when lib cannot be prepared"
     assert_equal 1, @paneyard.queued.size
@@ -360,7 +360,7 @@ class MachineClonesTest < ClientTest
     short = taken(512, "make-512", "c.txt" => "three\n").tap { |entry| entry["files"][0]["bytes"] = 2 }
     missing = taken(512, "make-512", "d.txt" => "four\n").tap { @server.result_files.delete([ 512, "d.txt" ]) }
     refuse = lambda do |files, words|
-      error = assert_raises(Role::Worker::Refused) { worker.execute("queue_job", job("lab-1", nil).merge("inputs" => { "key" => "run-7", "files" => files })) }
+      error = assert_raises(Role::Worker::Refused, Role::Needs) { worker.execute("queue_job", job("lab-1", nil).merge("inputs" => { "key" => "run-7", "files" => files })) }
       assert_match words, error.message
     end
 

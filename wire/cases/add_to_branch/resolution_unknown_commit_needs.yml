@@ -1,6 +1,6 @@
-says: "a resolution whose `ours` or `theirs` is on neither origin nor this machine is refused in words, and nothing is made"
+says: "a resolution whose `ours` or `theirs` is on neither origin nor this machine is not made: the machine says it needs that commit, and nothing is made"
 since: "2.35"
-needs: [merge_resolution]
+needs: [merge_resolution, needs]
 world:
   commits:
     base: { date: "2026-01-01T00:00:00Z", author: { name: Case, email: case@example.com }, files: { "README.md": "x\n" } }
@@ -19,7 +19,10 @@ then:
     payload:
       key: cmd-1
       ok: false
-      class: refused
+      class: needs
+      needs:
+      - repository: sim
+        commit: "0123456789abcdef0123456789abcdef01234567"
       error: "the resolution's theirs (0123456789ab) is on neither origin nor this machine"
 leaves:
   origin: {}

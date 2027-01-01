@@ -1,0 +1,115 @@
+says: a job starts at the commit an earlier job on this machine left, which origin does not have, and nothing is pushed for it
+since: "2.17"
+needs: [paneyard, paneyard.bundled]
+world:
+  bundled: true
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "no\n" } }
+  origin:
+    sim: { main: base }
+  paneyard:
+    queued_run:
+      commit: change
+      branches: { sim: { paneyard/run-new-1: change } }
+commands:
+- op: queue_job
+  arguments:
+    launch: lab-1
+    repository: sim
+    base_commit: base
+    queue_arguments: { workspace: sim, task: "Build: lab-1", instructions: Write one line., driver: claude, backend: process, baseBranch: main }
+- op: queue_job
+  arguments:
+    launch: lab-2
+    repository: sim
+    base_commit: change
+    queue_arguments: { workspace: sim, task: "Fix: lab-2", instructions: Make it pass., driver: claude, backend: process, baseBranch: lab/pr-change-1 }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        run_id: run-new-1
+        status: queued
+        workspace: sim
+        via: bundled
+- event:
+    kind: command_result
+    payload:
+      key: cmd-2
+      ok: true
+      result:
+        run_id: run-new-2
+        status: queued
+        workspace: sim
+        via: bundled
+- event:
+    kind: job
+    payload:
+      run:
+        runId: run-new-1
+        status: queued
+        driver: claude
+        backend: process
+        checkpoints: []
+- event:
+    kind: job
+    payload:
+      run:
+        runId: run-new-2
+        status: queued
+        driver: claude
+        backend: process
+        checkpoints: []
+leaves:
+  origin: {}
+  github: []
+  paneyard:
+  - call: register_workspace
+    arguments:
+      path: "<sandbox>/workspaces/sim"
+      name: sim
+      defaultBaseBranch: main
+  - call: queue_run
+    arguments:
+      workspace: sim
+      task: 'Build: lab-1'
+      instructions: Write one line.
+      driver: claude
+      backend: process
+      baseBranch: main
+      clientKey: lab-1
+      sessionTools: report
+      extraMcpServers:
+      - request_operator
+  - call: queue_run
+    arguments:
+      workspace: sim
+      task: 'Fix: lab-2'
+      instructions: Make it pass.
+      driver: claude
+      backend: process
+      baseBranch: lab/pr-change-1
+      clientKey: lab-2
+      sessionTools: report
+      extraMcpServers:
+      - request_operator
+  machine:
+    files:
+      workspaces/sim/README.md:
+        content: 'x
+  
+          '
+    refs:
+      workspaces/sim:
+        HEAD: detached
+        refs/factory/machine/remotes/origin/main: base
+        refs/heads/lab/pr-change-1: change
+        refs/heads/main: base
+        refs/heads/paneyard/run-new-1: change
+    remotes:
+      workspaces/sim:
+        origin: "<sandbox>/github/sim.git"

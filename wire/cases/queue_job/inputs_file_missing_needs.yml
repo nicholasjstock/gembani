@@ -1,5 +1,5 @@
-says: an input file the server does not have queues nothing, and the refusal names the file and says why
-since: "2.17"
+says: an input file the server does not have queues nothing, and the machine says it needs that file, and why
+since: "2.35"
 needs: [paneyard, input_files]
 world:
   commits:
@@ -23,7 +23,12 @@ then:
     payload:
       key: cmd-1
       ok: false
-      class: refused
+      class: needs
+      needs:
+      - result: 512
+        path: gone.txt
+        bytes: 5
+        sha256: '0000000000000000000000000000000000000000000000000000000000000000'
       error: 'result 512''s file gone.txt could not be fetched: result 512 has no file gone.txt'
 leaves:
   origin: {}

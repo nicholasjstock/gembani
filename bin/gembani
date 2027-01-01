@@ -4333,6 +4333,18 @@ module Gembani
   end
 
   module MachineRole
+    # A command that cannot be done for want of something this machine does not have: a commit (not on origin, nor in a repository a job
+    # of its own worked in: `{ repository, commit }`) or a file of a result the server does not hold (`{ result, path, bytes, sha256 }`). It is not a refusal: the answer says what is needed (`needs`), the command is not kept as done, and it is done when the
+    # server hands it out again, once somebody who has it has put the commit on origin, or the file on the server.
+    class Needs < StandardError
+      attr_reader :needs
+
+      def initialize(message, repository: nil, commit: nil, file: nil)
+        super(message)
+        @needs = [ file || { "repository" => repository.to_s, "commit" => commit.to_s } ]
+      end
+    end
+
     STATE_FILE = "~/.local/state/factory/machine.json"
 
     # Nothing of Rails here: what it would have said, said plainly.
@@ -4803,6 +4815,8 @@ module Gembani
         found["work_refs"] = true
         # compare_commits: a read-only question about two commits, answered from the clone (Repositories#compare).
         found["compare_commits"] = true
+        # A command that lacks a commit or a result's file answers with class `needs` and what it needs, and is done when handed out again (Needs).
+        found["needs"] = true
         # queue_job's and run_check's `inputs` take `files`: the files of the results taken, fetched here (InputFiles).
         found["input_files"] = true
         # A check's whole output goes up as a file (Checks::OUTPUT) before its `check` event, which names it as `output_file`.
@@ -5070,7 +5084,7 @@ module Gembani
       def push!(name, branch:, commit:, base_branch:, workspace_path: nil, work_ref: false)
         directory = own_branch!(name, branch, base_branch)
         refresh(directory, workspace_path)
-        raise Error, "#{commit.to_s[0, 12]} is not on origin, nor on a branch of #{name}'s repository on this machine" unless has?(name, commit)
+        raise MachineRole::Needs.new("#{commit.to_s[0, 12]} is not on origin, nor on a branch of #{name}'s repository on this machine", repository: name, commit: commit) unless has?(name, commit)
 
         origin_base = "refs/remotes/origin/#{base_branch}"
         local_base = "refs/factory/workspace/#{base_branch}"
@@ -5115,7 +5129,7 @@ module Gembani
       def add!(name, branch:, commit:, start:, base_branch:, label:, workspace_path: nil, work_ref: false, resolution: nil)
         directory = own_branch!(name, branch, base_branch)
         refresh(directory, workspace_path)
-        raise Error, "#{commit.to_s[0, 12]} is not on origin, nor on a branch of #{name}'s repository on this machine" unless has?(name, commit)
+        raise MachineRole::Needs.new("#{commit.to_s[0, 12]} is not on origin, nor on a branch of #{name}'s repository on this machine", repository: name, commit: commit) unless has?(name, commit)
 
         commit = resolved!(name, directory, commit, resolution, label) if resolution
 
@@ -5156,7 +5170,7 @@ module Gembani
         directory = path(name)
         refresh(directory, workspace_path)
         theirs = commit_of(directory, "refs/remotes/origin/#{theirs}") || raise(Error, "#{theirs} is not a branch of origin") if theirs.to_s == base_branch.to_s && !theirs.to_s.match?(COMMIT)
-        [ ours, theirs ].each { |commit| raise Error, "#{commit.to_s[0, 12]} is not on origin, nor on a branch of #{name}'s repository on this machine" unless has?(name, commit) }
+        [ ours, theirs ].each { |commit| raise MachineRole::Needs.new("#{commit.to_s[0, 12]} is not on origin, nor on a branch of #{name}'s repository on this machine", repository: name, commit: commit) unless has?(name, commit) }
 
         ours = commit_of(directory, ours)
         theirs = commit_of(directory, theirs)
@@ -5241,7 +5255,7 @@ module Gembani
         raise Error, "resolution must say the commits it merges: { ours, theirs }" unless ours.to_s.match?(COMMIT) && theirs.to_s.match?(COMMIT)
 
         { "ours" => ours, "theirs" => theirs }.each do |side, id|
-          raise Error, "the resolution's #{side} (#{id[0, 12]}) is on neither origin nor this machine" unless has?(name, id)
+          raise MachineRole::Needs.new("the resolution's #{side} (#{id[0, 12]}) is on neither origin nor this machine", repository: name, commit: id) unless has?(name, id)
         end
 
         output, error, status = Open3.capture3(ENVIRONMENT, "git", "-C", directory, "grep", "-l", "-F", "-e", "<<<<<<< #{ours}", "-e", ">>>>>>> #{theirs}", commit)
@@ -5401,7 +5415,7 @@ module Gembani
         if !has?(directory, base_commit) && @repositories.bring(repository, base_commit, workspace_path: directory)
           git(directory, "fetch", "--quiet", "--no-tags", @repositories.path(repository), "+refs/*:refs/factory/machine/*")
         end
-        raise Error, "#{base_commit[0, 12]} is not on origin, nor on a branch of #{repository} on this machine" unless has?(directory, base_commit)
+        raise MachineRole::Needs.new("#{base_commit[0, 12]} is not on origin, nor on a branch of #{repository} on this machine", repository: repository, commit: base_commit) unless has?(directory, base_commit)
 
         detach!(directory, base_commit)
         branch!(directory, base_branch, base_commit)
@@ -5441,6 +5455,9 @@ module Gembani
             prepare_checkout!(each)
           end
           plan.each { |each| check_branch!(each) }
+        rescue MachineRole::Needs
+          made.each { |directory| FileUtils.rm_rf(directory) } # nothing is left half made while it waits for what it needs
+          raise
         rescue Error, Repositories::Error => error
           made.each { |directory| FileUtils.rm_rf(directory) }
           raise Error, error.message
@@ -5471,7 +5488,7 @@ module Gembani
         if !has?(directory, commit) && @repositories.bring(name, commit, workspace_path: directory)
           git(directory, "fetch", "--quiet", "--no-tags", @repositories.path(name), "+refs/*:refs/factory/machine/*")
         end
-        raise Error, "#{name}: #{commit[0, 12]} is not on origin, nor on a branch of #{name} on this machine" unless has?(directory, commit)
+        raise MachineRole::Needs.new("#{name}: #{commit[0, 12]} is not on origin, nor on a branch of #{name} on this machine", repository: name, commit: commit) unless has?(directory, commit)
       rescue Error, Repositories::Error => error
         raise Error, error.message.start_with?("#{name}:") || error.message.include?(name) ? error.message : "#{name}: #{error.message}"
       end
@@ -5760,7 +5777,8 @@ module Gembani
           retry if attempt < ATTEMPTS
           raise Error, "#{said} could not be fetched: #{error.message}"
         rescue ServerClient::Refused => error
-          raise Error, "#{said} could not be fetched: #{error.message}"
+          # The server does not hold it (gone, changed, not there yet): that is something needed, not a refusal.
+          raise MachineRole::Needs.new("#{said} could not be fetched: #{error.message}", file: file.slice("result", "path", "bytes", "sha256"))
         end
         raise Error, "#{said} is not what was said: #{size} bytes came, not #{file['bytes']}" unless size == file["bytes"]
         return if digest.hexdigest == file["sha256"]
@@ -9984,7 +10002,7 @@ module Gembani
         raise Refused, "this machine keeps no clone of #{name.inspect} to make the files commit in" unless @repositories && name.match?(Repositories::NAME) && File.directory?(@repositories.path(name))
 
         parent = spec.to_h["parent"].to_s
-        raise Refused, "files_commit's parent #{parent[0, 12]} is not on origin, nor on a branch of #{name} on this machine" unless @repositories.bring(name, parent, workspace_path: nil)
+        raise MachineRole::Needs.new("files_commit's parent #{parent[0, 12]} is not on origin, nor on a branch of #{name} on this machine", repository: name, commit: parent) unless @repositories.bring(name, parent, workspace_path: nil)
 
         made = FilesCommit.make!(@repositories.path(name), spec)
         unless made == arguments["base_commit"].to_s
@@ -10022,7 +10040,7 @@ module Gembani
             raise Refused, "#{name.inspect} at #{commit.inspect} is not a repository and a commit"
           end
           unless @repositories.bring(name, commit, workspace_path: workspace_path(workspace, name))
-            raise Refused, "#{commit[0, 12]} is not on origin, nor on a branch of #{name}'s repository on this machine"
+            raise MachineRole::Needs.new("#{commit[0, 12]} is not on origin, nor on a branch of #{name}'s repository on this machine", repository: name, commit: commit)
           end
           InputCheckouts.clone!(@repositories.path(name), commit, File.join(directory, InputCheckouts.directory_name(name, commit)))
         end
@@ -10102,7 +10120,7 @@ module Gembani
         return { "started" => true, "again" => true } if @checks.started?(key)
 
         unless @repositories.bring(repository, commit, workspace_path: workspace_path(arguments["workspace"], repository))
-          raise Refused, "#{commit[0, 12]} is not on origin, nor on a branch of #{repository}'s repository on this machine"
+          raise MachineRole::Needs.new("#{commit[0, 12]} is not on origin, nor on a branch of #{repository}'s repository on this machine", repository: repository, commit: commit)
         end
         command = if arguments["trial"].nil?
           @repositories.commands(repository, base)[name] or
@@ -10168,7 +10186,7 @@ module Gembani
           names << name
           raise Refused, "beside: this machine has no clone of #{name}" unless File.directory?(@repositories.path(name))
           unless @repositories.bring(name, commit, workspace_path: workspace_path(arguments["workspace"], name, only: true))
-            raise Refused, "beside: #{commit[0, 12]} is not on origin, nor on a branch of #{name}'s repository on this machine"
+            raise MachineRole::Needs.new("beside: #{commit[0, 12]} is not on origin, nor on a branch of #{name}'s repository on this machine", repository: name, commit: commit)
           end
 
           [ name, @repositories.path(name), commit ]
@@ -10512,6 +10530,11 @@ module Gembani
         payload = begin
           result = @worker.execute(op, arguments)
           { "key" => key, "ok" => true, "result" => result }
+        rescue Needs => error
+          # Not an answer to keep: handed out again, it is tried again.
+          payload = { "key" => key, "ok" => false, "class" => "needs", "needs" => error.needs, "error" => error.message }
+          say("#{op} #{key}: needs #{error.needs.map { |each| each['commit'] ? "#{each['commit'][0, 12]} of #{each['repository']}" : "result #{each['result']}'s file #{each['path']}" }.join(', ')}")
+          return payload
         rescue Worker::Refused => error
           { "key" => key, "ok" => false, "class" => "refused", "error" => error.message }
         rescue Worker::NoAnswer => error

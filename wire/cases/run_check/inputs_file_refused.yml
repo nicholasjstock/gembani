@@ -1,5 +1,5 @@
 says: a check whose input file does not match its SHA-256, is missing, or has an unsafe path is not started, and the refusal names the file and says why
-since: "2.17"
+since: "2.35"
 needs: [check_output, input_files]
 world:
   commits:
@@ -66,7 +66,12 @@ then:
     payload:
       key: check-step-3
       ok: false
-      class: refused
+      class: needs
+      needs:
+      - result: 512
+        path: gone.txt
+        bytes: 4
+        sha256: ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
       error: 'result 512''s file gone.txt could not be fetched: result 512 has no file gone.txt'
 leaves:
   origin: {}

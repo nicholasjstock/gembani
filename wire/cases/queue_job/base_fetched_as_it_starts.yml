@@ -1,5 +1,5 @@
-says: a run starts from origin's base as it is fetched when it starts, however new, and a commit origin does not have is refused
-since: "2.17"
+says: a run starts from origin's base as it is fetched when it starts, however new, and for a commit nobody here has the machine says what it needs
+since: "2.35"
 needs: [paneyard, paneyard.bundled]
 world:
   bundled: true
@@ -38,8 +38,11 @@ then:
     payload:
       key: cmd-2
       ok: false
-      class: refused
-      error: 'gembani''s own Paneyard could not take it: eeeeeeeeeeee is not on origin, nor on a branch of sim on this machine'
+      class: needs
+      needs:
+      - repository: sim
+        commit: eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+      error: eeeeeeeeeeee is not on origin, nor on a branch of sim on this machine
 - event:
     kind: job
     payload:
