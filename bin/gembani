@@ -4975,8 +4975,6 @@ AGENT_VIEW_STYLE
       HERDR_MAX_INSTRUCTIONS = 19_000
       # How long what queue_run's input schema said is remembered, in seconds.
       SCHEMA_FOR = 600
-      # The line a claude process session's transcript opens with: "[claude-sonnet-5 session <uuid>]".
-      SESSION_LINE = %r{\A\[([A-Za-z0-9][\w.:/\[\]@-]*) session \h{8}-\h{4}-\h{4}-\h{4}-\h{12}\]\z}.freeze
 
       # { url => [ takes files?, when read ] }
       @files_taken = {}
@@ -5042,16 +5040,18 @@ AGENT_VIEW_STYLE
         seconds < @timeout ? self.class.new(url: @url, timeout: seconds) : self
       end
 
-      # The model `run` (get_run's answer) says it started on, or nil. Paneyard says it only
-      # in the transcript of a live claude job on its process backend; the transcript itself
-      # is not kept.
+      # The model `run` (get_run's answer) says it started on, or nil: the `model` of the `session` status event among the
+      # session's structured events (get_run's `eventsFrom`, Paneyard's docs/session-events.md), where its CLI named it. Paneyard
+      # has it for a live claude job on its process backend. No rendered transcript line is read for it, and the events are not kept.
       def session_model(run, workspace:)
         return unless run["backend"] == "process" && run["driver"] == "claude" && run["session"].is_a?(Hash) && run["session"]["live"]
 
-        lines = call("get_run", runId: run["runId"], workspace: workspace, transcriptFrom: 0).dig("transcript", "lines")
-        Array(lines).each do |line|
-          found = line.to_s[SESSION_LINE, 1]
-          return found if found
+        events = call("get_run", runId: run["runId"], workspace: workspace, eventsFrom: 0).dig("events", "events")
+        Array(events).each do |event|
+          next unless event.is_a?(Hash) && event["kind"] == "status" && event["state"] == "session"
+
+          found = event["model"].to_s
+          return found unless found.empty?
         end
         nil
       rescue Error
@@ -10415,7 +10415,7 @@ AGENT_VIEW_STYLE
       # the server already has or has no use for (the task and its configuration, every
       # checkpoint but the last). `via`: "bundled" for a run queued in gembani's own
       # Paneyard; a run queued before it is in the Paneyard used before. The model the job
-      # started on is read here, from the transcript, which does not leave; `model` is what
+      # started on is read here, from the session's events, which are not sent with it; `model` is what
       # an earlier look found.
       def observe(run_id, workspace, via: nil, model: nil)
         paneyard = paneyard_of(via)

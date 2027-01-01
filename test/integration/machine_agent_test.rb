@@ -308,12 +308,14 @@ class MachineAgentTest < ClientTest
     assert_equal({ "runId" => "run-1", "status" => "running", "checkpoints" => [ 3 ] }, seen)
   end
 
-  test "the model a job started on is read from its transcript, and only that is said; the transcript stays here" do
+  test "the model a job started on is read from its session's events, and only that is said; the events stay here" do
     queue_command("queue-lab-1", driver: "claude")
     agent.turn
     run_id = @paneyard.runs.keys.first
     @paneyard.update(run_id, "status" => "running", "session" => { "status" => "running", "live" => true },
-                             "transcript" => [ "[claude-haiku-5-5 session 0f8fad5b-d9cb-469f-a165-70867728950e]", "something private" ])
+                             "transcript" => [ "[claude-opus-9 session 0f8fad5b-d9cb-469f-a165-70867728950e]" ], # a rendered line is not read for it
+                             "session_events" => [ { "kind" => "status", "state" => "launch", "attempt" => 1 }, { "kind" => "input", "text" => "something private" },
+                                                   { "kind" => "status", "state" => "session", "session" => "0f8fad5b-d9cb-469f-a165-70867728950e", "model" => "claude-haiku-5-5" } ])
     agent.turn
     run = @server.events.last["payload"]["run"]
     assert_equal "claude-haiku-5-5", run["actualModel"]
