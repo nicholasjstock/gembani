@@ -1,0 +1,54 @@
+says: with `resolution`, the job's commit is not added but its tree, as a merge of `ours` and `theirs`, with the message "Merge <label>": the commit holding the job's own history never enters the branch. The answer names the merge it made (`merged_as`)
+since: "2.35"
+needs: [merge_resolution]
+world:
+  commits:
+    base: { date: "2026-01-01T00:00:00Z", author: { name: Case, email: case@example.com }, files: { "README.md": "x\n" } }
+    ours: { parent: base, date: "2026-01-01T00:00:00Z", author: { name: Case, email: case@example.com }, files: { "f.txt": "ours\n" } }
+    theirs: { parent: base, date: "2026-01-01T00:00:00Z", author: { name: Case, email: case@example.com }, files: { "f.txt": "theirs\n" } }
+    resolved: { parent: ours, files: { "f.txt": "both\n" } }
+  origin:
+    sim: { main: base, lab/pr-greet: ours, lab/pr-other: theirs }
+  workspace: { paneyard/job-2: resolved }
+command:
+  op: add_to_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: lab/pr-greet, commit: resolved, start: base, label: the other change, resolution: { ours: ours, theirs: theirs } }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        head: "$merge"
+        merged_as: "$merge"
+- event:
+    kind: refs
+    payload:
+      repository: sim
+      origin: "<sandbox>/github/sim.git"
+      path: "<sandbox>/repos/sim.git"
+      refs:
+        main: base
+        lab/pr-greet: "$merge"
+        lab/pr-other: theirs
+      commands: {}
+      services: {}
+leaves:
+  origin:
+    lab/pr-greet:
+      is: "$merge"
+      parents:
+      - ours
+      - theirs
+      subject: Merge the other change
+      files:
+        f.txt: both
+  github: []
+  paneyard: []
+  machine:
+    refs:
+      repos/sim.git:
+        refs/factory/workspace/paneyard/job-2: resolved
+        refs/remotes/origin/lab/pr-greet: "$merge"
+        refs/remotes/origin/lab/pr-other: theirs

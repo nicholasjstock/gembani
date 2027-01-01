@@ -1,0 +1,31 @@
+says: a resolution whose `ours` or `theirs` is on neither origin nor this machine is refused in words, and nothing is made
+since: "2.35"
+needs: [merge_resolution]
+world:
+  commits:
+    base: { date: "2026-01-01T00:00:00Z", author: { name: Case, email: case@example.com }, files: { "README.md": "x\n" } }
+    ours: { parent: base, date: "2026-01-01T00:00:00Z", author: { name: Case, email: case@example.com }, files: { "f.txt": "ours\n" } }
+    theirs: { parent: base, date: "2026-01-01T00:00:00Z", author: { name: Case, email: case@example.com }, files: { "f.txt": "theirs\n" } }
+    resolved: { parent: ours, files: { "f.txt": "both\n" } }
+  origin:
+    sim: { main: base, lab/pr-greet: ours }
+  workspace: { paneyard/job-2: resolved }
+command:
+  op: add_to_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: lab/pr-greet, commit: resolved, start: base, label: the other change, resolution: { ours: ours, theirs: "0123456789abcdef0123456789abcdef01234567" } }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: "the resolution's theirs (0123456789ab) is on neither origin nor this machine"
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  machine:
+    refs:
+      repos/sim.git:
+        refs/factory/workspace/paneyard/job-2: resolved

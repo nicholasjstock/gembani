@@ -1,0 +1,31 @@
+says: a resolution whose tree still holds the merge's conflict markers (`<<<<<<< <ours>` or `>>>>>>> <theirs>`, naming the two commits as the job's checkout was made) is refused, with the files named, and nothing is made or pushed
+since: "2.35"
+needs: [merge_resolution]
+world:
+  commits:
+    base: { date: "2026-01-01T00:00:00Z", author: { name: Case, email: case@example.com }, files: { "README.md": "x\n" } }
+    ours: { parent: base, date: "2026-01-01T00:00:00Z", author: { name: Case, email: case@example.com }, files: { "f.txt": "ours\n" } }
+    theirs: { parent: base, date: "2026-01-01T00:00:00Z", author: { name: Case, email: case@example.com }, files: { "f.txt": "theirs\n" } }
+    resolved: { parent: ours, files: { "f.txt": "<<<<<<< cc75452b02f085f22506c2be273559cf175c23b2\nours\n=======\ntheirs\n>>>>>>> c17329ccebd6fa4e68574932dcc8d44c7193d9ca\n", "g.txt": "fine\n" } }
+  origin:
+    sim: { main: base, lab/pr-greet: ours, lab/pr-other: theirs }
+  workspace: { paneyard/job-2: resolved }
+command:
+  op: add_to_branch
+  arguments: { repository: sim, base_branch: main, workspace: sim, branch: lab/pr-greet, commit: resolved, start: base, label: the other change, resolution: { ours: ours, theirs: theirs } }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: "the resolution still holds the conflict markers of the merge, in: f.txt"
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  machine:
+    refs:
+      repos/sim.git:
+        refs/factory/workspace/paneyard/job-2: resolved
