@@ -1,5 +1,5 @@
 says: a check whose input file the server answers 409 for, or whose size is not what was said, is not started, and the refusal names the file and says why
-since: "2.17"
+since: "2.35"
 needs: [check_output, input_files]
 world:
   commits:
@@ -41,7 +41,12 @@ then:
     payload:
       key: check-step-1
       ok: false
-      class: refused
+      class: needs
+      needs:
+      - result: 512
+        path: a.txt
+        bytes: 4
+        sha256: 27dd8ed44a83ff94d557f9fd0412ed5a8cbca69ea04922d88c01184a07300a5a
       error: 'result 512''s file a.txt could not be fetched: result 512''s file a.txt is not ready: the run has not finished'
 - event:
     kind: command_result

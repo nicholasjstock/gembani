@@ -1,5 +1,5 @@
-says: one repository of the job that cannot be prepared (its base commit is nowhere) is a refusal that names it; nothing is queued, registered or left made, the repositories before it included
-since: "2.19"
+says: one repository of the job that cannot be prepared (its base commit is nowhere) is said as what the machine needs, naming it; nothing is queued, registered or left made, the repositories before it included
+since: "2.35"
 needs: [paneyard, paneyard.bundled, repository_sets]
 world:
   bundled: true
@@ -25,9 +25,11 @@ then:
     payload:
       key: cmd-1
       ok: false
-      class: refused
-      error: 'gembani''s own Paneyard could not take it: lib: dddddddddddd is not
-        on origin, nor on a branch of lib on this machine'
+      class: needs
+      needs:
+      - repository: lib
+        commit: dddddddddddddddddddddddddddddddddddddddd
+      error: 'lib: dddddddddddd is not on origin, nor on a branch of lib on this machine'
 leaves:
   origin: {}
   github: []

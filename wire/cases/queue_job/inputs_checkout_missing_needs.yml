@@ -1,5 +1,5 @@
-says: a checkout of a repository this machine has no clone of, or of a commit it has not, queues nothing, and the refusal says which
-since: "2.17"
+says: a checkout of a repository this machine has no clone of, or of a commit it has not, queues nothing, and the machine says which it needs
+since: "2.35"
 needs: [paneyard]
 world:
   commits:
@@ -35,7 +35,10 @@ then:
     payload:
       key: cmd-2
       ok: false
-      class: refused
+      class: needs
+      needs:
+      - repository: sim
+        commit: elsewhere
       error: elsewhere is not on origin, nor on a branch of sim's repository on this machine
 leaves:
   origin: {}
