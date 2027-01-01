@@ -1,0 +1,106 @@
+#!/usr/bin/env ruby
+# A stand-in for docker that is a box on this machine (agent boxes, test/integration/agent_boxes_test.rb): a container is a
+# directory ($FAKE_BOX_ROOT/containers/<name>/root), and `docker exec` runs the command in a chroot of it (a user and mount
+# namespace of `unshare -Urm`, with the system's /usr, /bin, /lib, /etc and the directories of $FAKE_BOX_BINDS bound in), so a
+# path in the box is the same path as here and a different file. It needs no network and no Docker. Everything asked of it is
+# written to $FAKE_BOX_ROOT/docker.log, one line each (its arguments: a credential given on stdin is never there).
+# FAKE_BOX_FAIL=info|run|... makes that command fail. FAKE_BOX_PATH: the directories the box's PATH holds (the box's own `claude`).
+require "fileutils"
+require "securerandom"
+
+root = ENV.fetch("FAKE_BOX_ROOT")
+FileUtils.mkdir_p(%w[containers networks images].map { |name| File.join(root, name) })
+File.open(File.join(root, "docker.log"), "a") { |log| log.puts("docker #{ARGV.join(' ')}") }
+command = ARGV.first
+if ENV["FAKE_BOX_FAIL"].to_s.split(",").include?(command)
+  warn "fake docker: #{command} failed"
+  exit 1
+end
+
+def container(root, name)
+  File.join(root, "containers", name)
+end
+
+case command
+when "info" then puts "27.0.0"
+when "network"
+  verb = ARGV[1]
+  name = ARGV.last
+  case verb
+  when "inspect" then exit(File.exist?(File.join(root, "networks", name)) ? 0 : 1)
+  when "create" then File.write(File.join(root, "networks", name), "")
+  when "rm" then ARGV[2..].each { |each| FileUtils.rm_f(File.join(root, "networks", each)) }
+  when "ls" then puts Dir.children(File.join(root, "networks")).first(0)
+  end
+when "image"
+  exit(File.exist?(File.join(root, "images", ARGV.last.tr("/", "_"))) ? 0 : 1)
+when "build"
+  tag = ARGV[ARGV.index("--tag") + 1]
+  File.write(File.join(root, "images", tag.tr("/", "_")), $stdin.read)
+when "run"
+  arguments = ARGV.drop(1)
+  with_value = %w[--name --label --network --entrypoint --cpus --memory --memory-swap --network-alias -e]
+  options = {}
+  labels = []
+  while arguments.first.to_s.start_with?("-")
+    flag = arguments.shift
+    next unless with_value.include?(flag)
+
+    value = arguments.shift
+    labels << value if flag == "--label"
+    options[flag] = value
+  end
+  image = arguments.shift
+  name = options.fetch("--name")
+  FileUtils.mkdir_p(File.join(container(root, name), "root"))
+  File.write(File.join(container(root, name), "image"), image)
+  File.write(File.join(container(root, name), "labels"), labels.join("\n"))
+  puts SecureRandom.hex(6) if defined?(SecureRandom)
+when "rm"
+  ARGV.drop(1).reject { |each| each.start_with?("-") }.each do |name|
+    # What runs in the container ends with it.
+    File.read(File.join(container(root, name), "pids")).split.each { |pid| Process.kill("KILL", pid.to_i) rescue nil } rescue nil
+    FileUtils.rm_rf(container(root, name))
+  end
+when "ps"
+  filter = ARGV[ARGV.index("--filter") + 1].to_s.sub("label=", "") if ARGV.include?("--filter")
+  Dir.children(File.join(root, "containers")).sort.each do |name|
+    labels = File.read(File.join(container(root, name), "labels")).split("\n")
+    puts name if filter.nil? || labels.include?(filter)
+  end
+when "top" then puts "PID\n1"
+when "inspect" then puts "running "
+when "logs", "kill", "commit" then nil
+when "exec"
+  arguments = ARGV.drop(1)
+  environment = {}
+  directory = "/"
+  until arguments.empty?
+    flag = arguments.first
+    case flag
+    when "-i" then arguments.shift
+    when "-u" then arguments.shift(2)
+    when "-w" then directory = arguments[1]; arguments.shift(2)
+    when "-e" then key, value = arguments[1].split("=", 2); environment[key] = value; arguments.shift(2)
+    else break
+    end
+  end
+  name = arguments.shift
+  box = File.join(container(root, name), "root")
+  abort "fake docker: no container #{name}" unless File.directory?(box)
+  FileUtils.mkdir_p(%w[tmp factory dev home/gembani usr bin lib etc].map { |each| File.join(box, each) })
+  paths = ENV["FAKE_BOX_PATH"].to_s.split(":").reject(&:empty?)
+  binds = ENV["FAKE_BOX_BINDS"].to_s.split(":").reject(&:empty?)
+  script = <<~'SH'
+    box=$1; shift
+    for d in usr bin sbin lib lib32 lib64 libx32 etc; do [ -e "/$d" ] && { mkdir -p "$box/$d"; mount --rbind "/$d" "$box/$d"; }; done
+    mkdir -p "$box/dev"
+    for f in null zero urandom; do : > "$box/dev/$f" 2> /dev/null; mount --bind "/dev/$f" "$box/dev/$f"; done
+    while [ "$1" != "--" ]; do mkdir -p "$box$1"; mount --rbind "$1" "$box$1"; shift; done; shift
+    exec /usr/sbin/chroot "$box" "$@"
+  SH
+  File.open(File.join(container(root, name), "pids"), "a") { |pids| pids.puts(Process.pid) }
+  inner = [ "/usr/bin/env", "-C", directory, "HOME=/home/gembani", "PATH=#{(paths + [ '/usr/local/bin', '/usr/bin', '/bin' ]).join(':')}",
+            *environment.map { |key, value| "#{key}=#{value}" }, *arguments ]
+  exec("unshare", "-Urm", "sh", "-c", script, "sh", box, *binds, "--", *inner)
+end

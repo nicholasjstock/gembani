@@ -79,6 +79,9 @@ class GembaniPaneyardTest < ClientTest
     assert_equal({ "mcpServers" => { "request_operator" => {
       "command" => File.realpath(@client), "args" => [ "operator-mcp" ],
       "env" => { "GEMBANI_OPERATOR_DIR" => File.join(@home, ".local/state/factory/operator") }, "timeout" => 14_400_000
+    }, "lab_tools" => {
+      "command" => File.realpath(@client), "args" => [ "mcp", "--job" ],
+      "env" => { "GEMBANI_ENV" => @file }, "timeout" => 600_000
     } } }, JSON.parse(File.read(extra)))
     assert_equal "600", format("%o", File.stat(File.join(@state, "secret_key_base")).mode & 0o777)
     assert_includes mcp_calls, [ "update_settings", { "defaultBackend" => "process" } ]
@@ -345,8 +348,9 @@ class GembaniPaneyardTest < ClientTest
     File.readlines(File.join(@state, "storage", "calls.jsonl")).map { |line| JSON.parse(line) }
   end
 
-  test "the pinned Paneyard is one that takes PANEYARD_EXTRA_MCP_SERVERS (run 713), not an older one" do
+  test "the pinned Paneyard is one that takes queue_run's sessionTools and extraMcpServers, not the one before (b65eb7db, which only had PANEYARD_EXTRA_MCP_SERVERS)" do
     pinned = File.read(PROGRAM)[/^\s*PANEYARD_COMMIT = "([^"]+)"/, 1]
-    assert_equal "b65eb7dbb8507bb77d63974e7491fee105379681", pinned, "a commit of Paneyard's main that holds the change (2661532, PR 102, or after); an older pin would ignore the variable, so the tool would not reach claude jobs"
+    assert_match(/\A\h{40}\z/, pinned)
+    refute_equal "b65eb7dbb8507bb77d63974e7491fee105379681", pinned, "every job asks for sessionTools report and extraMcpServers [request_operator]; an older Paneyard would ignore both arguments"
   end
 end

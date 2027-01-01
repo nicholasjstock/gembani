@@ -105,8 +105,8 @@ interchangeable: gembani keeps a box idle after a check and gives it to the next
 | op | arguments | answer (besides `ok`) |
 |----|-----------|-----------------------|
 | `hello` | `protocol` (1), `owner`, `state`, `check_timeout`, `gembani` (its version) | `protocol`, `providers`, `overflow`, `queue`, and anything else (`program`, `version`) |
-| `unavailable` | `provider` | `why`: null when it can make a box now, else why not in plain words |
-| `make` | `provider`, `spec`, `reserved`, `spill` | `box` (the handle), `box_id` (what the event names it by), `prepared` |
+| `unavailable` | `provider`, `for` (`"agent"`: for an agent box) | `why`: null when it can make a box now, else why not in plain words |
+| `make` | `provider`, `spec`, `reserved`, `spill`; for an agent box `purpose`, `max_age` | `box` (the handle), `box_id` (what the event names it by), `prepared`; for an agent box `user` |
 | `reserve` | `provider`, `spec` | `reserved`: whether there is room for one more box, now held for it |
 | `boxes_at_once` | `provider`, `spec` | `count`: how many boxes of the spec it runs at once, or null |
 | `keep` | `provider`, `box`, `spec` | `kept`: whether the box's prepared state was kept |
@@ -118,7 +118,9 @@ interchangeable: gembani keeps a box idle after a check and gives it to the next
 | `end_check` | `box` | |
 | `reusable` | `box` | `reusable`: whether it can take another check as it is |
 | `destroy` | `box` | |
-| `sweep` | `provider` | `removed`: how many boxes it removed |
+| `exec` | `box`, `argv`, `user`, `dir`, `env` | `command`: the command line gembani runs (agent boxes only) |
+| `remove` | `provider`, `box_id` | (agent boxes only) |
+| `sweep` | `provider`, `except` (agent boxes: ids to keep) | `removed`: how many boxes it removed |
 | `tidy` | `provider` | |
 | `status` | `provider` | `status`: what the provider holds now (below); only asked of a provider whose `hello` entry says `"status": true` |
 | `shutdown` | | |
@@ -134,7 +136,8 @@ output (a cache that could not be used, a name that could not be given), `timing
   gembani uses:
 
   ```json
-  {"name": "microvm", "counts": true, "keeps": false, "timed": true, "shallow_source": true, "local": false, "shards_most": 20, "status": true}
+  {"name": "microvm", "counts": true, "keeps": false, "timed": true, "shallow_source": true, "local": false, "shards_most": 20, "status": true,
+   "agent_boxes": true}
   ```
 
   `name` (letters, digits, `.`, `_`, `-`) is what the capability and the events say. `counts`: it keeps count of what its
@@ -144,6 +147,8 @@ output (a cache that could not be used, a name that could not be given), `timing
   whole clone (for a slow link). `local`: its boxes are this machine's own, so no more of a check's shards run at once
   than `GEMBANI_ENVIRONMENTS_MOST`. `shards_most`: the most shards one check may ask for (a check asking more is
   refused). `status`: it answers the `status` request. Missing flags are false; a missing `shards_most` is 10.
+  `agent_boxes`: it can make a box for a job's agent as well (below);
+  `agent_boxes_why`, when it cannot, says why in plain words (it goes into the machine's log).
 
   `overflow` may name a second provider of the list: a box that finds `queue` boxes already waiting for the first
   provider's room (null: one wave, as many as `boxes_at_once` says), or that the first refuses as `full`, is made there
@@ -221,3 +226,62 @@ reusable(b1)                                  -> reusable: true   (kept idle for
 ```
 
 A check whose environment says `shards: N` does the same in N boxes at once, each `start_check` with a key of its own.
+
+## Agent boxes
+
+gembani can also run a job's *agent* (Claude Code, for a job of `gembani work`) in a box instead of on the machine: `GEMBANI_AGENT_BOXES=plugin`
+in `machine.env` (with `GEMBANI_CLAUDE_TOKEN` and the same `GEMBANI_ENVIRONMENTS_PLUGIN`; the checks need not run in boxes: `GEMBANI_ENVIRONMENTS`
+is the checks' setting, and independent). What stays gembani's: the wrapper that copies the worktree, scratch and brief folders in and the agent's work
+out, the relay of the agent's Paneyard calls, the reaper, the setting, the capability. The program only makes and removes the box and says how to run
+a command in it. Nothing here is asked of a program that does not say, in its hello, that it can.
+
+**Why `exec` answers a command line.** The agent needs a process that runs for hours with stdin and stdout streamed both ways (a stream of JSON
+events each way, tar of the work in and out, a listener's calls). The JSON lines carry a `run`'s output one way, base64, with no stdin and no backpressure, and
+every byte would pass through the program. So the program answers `exec` with an **argv** (`["ssh", "-i", "/state/key", "root@203.0.113.7", "docker exec -i ..."]`, say), and gembani
+starts it itself as a process of its own, with its stdin and stdout pipes: the program keeps what a provider keeps (a key file, a socket, an address, quoting for its
+own shell), gembani never knows what is behind it, and ending the stream is ending the process. The same answer serves every use of the box (a copy in is `exec` of
+`tar -xf -`, a copy out `tar -cf -`). Nothing assumes ssh or an address: a box that has neither (a MicroVM, whose every command is a short request of its provider's API) answers
+with a client of the program itself (`["ruby", "gembani-cloud", "stream", "--socket", "/state/s.sock", "--ticket", "..."]`, say), which carries the same stdin, stdout, stderr and exit
+status over short requests, one polling loop for all of a box's streams, and ends the command when it is killed. Whatever the command line, it never holds a credential of the provider
+(a ticket may stand for the command), and the program says in its own README what the provider's API sees of what is streamed.
+
+- **hello**: the first provider's entry has `agent_boxes: true` when the program can do all that follows (making them in the overflow provider it names, when the
+  first cannot, counts), else false (or missing), with `agent_boxes_why` in plain words. A hello that does not offer agent boxes means the machine **cannot run
+  jobs now**: gembani never runs an agent on the computer when `GEMBANI_AGENT_BOXES` is set. It says so in the machine's log (`Agent boxes: <why>. This machine
+  reports that it cannot run jobs now ...`), reports no `agent_boxes` capability and `jobs_unavailable` with the words, and a job whose session reaches it anyway
+  fails in those words.
+- **owner**: gembani starts a program of its own for agent boxes (one more than the checks' one; several at once: the machine agent's tidy, each job's
+  wrapper, each reaper), with an `owner` that begins `agent-` (never the checks' owner), the same `state`, and does **not** have it sweep when it is started again.
+  Tag what you make with the owner, and never touch what another owner made. When its stdin closes (the wrapper ended), a program should let go of what it holds,
+  as any program should.
+- **unavailable** with `for: "agent"`: whether an agent box can be made now (null: yes). Asked each turn of the machine's agent (the capability is
+  reported only while it says null) and before each box.
+- **make** with `purpose: "agent"` and `max_age` (seconds): a box for one job's agent, built from `spec` (the repository's environment named by
+  `GEMBANI_AGENT_ENVIRONMENT`, else gembani's own Dockerfile, with a `claude`, `git`, `ruby` and `tar` in it). gembani never `reserve`s it, `keep`s it or gives
+  it to another job; `reserved` and `spill` are false. Answer `user`, "uid:gid" of the user commands run as by default in the box, besides `box`, `box_id`.
+  The box **must not outlive `max_age`** whatever gembani does (a droplet that is billed until deleted is deleted by the program's own sweep, and made to power off
+  at that age), and it must be taken down by `destroy`, `remove` and `sweep` alone: gembani counts on those. A program that cannot make one answers `refused`, in
+  words (one that can make it in a provider beside it, when it has no room or the environment is too big for it, makes it there and says so in the answer's `notes`, which gembani writes
+  in the job's log). Answer also `provider`, the name of the provider that really made the box (the overflow's, when it was made there): it is what a job's event says.
+  **A box made for an agent holds a person's Claude token while it runs, so the program must never keep it, checkpoint it, prepare it (no `prepare`, no `keep`,
+  no `reusable` for it) or hand it to anything else**: gembani never asks `keep`, `reserve`, `reusable` or `prepare` for one and a program must not do any of
+  them on its own. The token itself is never given to the program: it goes into the box by gembani, over `exec`, on stdin.
+- **status**, when the program answers it, lists the agent boxes too: each in `boxes` with `"for": "agent"` (and counted in `capacity` as any box is).
+  gembani adds its own view (the boxes of wrappers alive, from their records) over it, and tells both as `environment_status`.
+- **start_check** (key `agent`, `with` the environment's images) follows, as for a check: a new box has no way out until one starts in it, and the agent needs
+  Claude's API. Answer the directory as always.
+- **exec** (`box`, `argv`, `user`, `dir`, `env`): answer `command`, the argv (an array of strings) that runs `argv` in the box, as `user` (null: the box's own;
+  `"0"`: root) in the directory `dir` (null: the box's default) with `env` (names and values, to be added to the box's environment). gembani runs the
+  command on this machine with its own stdin, stdout and stderr, as many times as it needs, at the same time; the process ends with the command, and killing it
+  must end the command. It runs for as long as the agent does: not bounded by `check_timeout`. The environment may hold a credential (the one the
+  agent is given is never in it; it is written to a file of the box by a command whose stdin carries it): never log it.
+- **remove** (`box_id`; `provider` may be missing): remove the one agent box of this owner that `make` said was `box_id`, whoever holds it, and whatever sits beside it. Answer
+  `ok` also when there is no such box. This is the reaper's, a program of its own that outlives the wrapper that made the box and so does not hold its handle.
+- **sweep** with `except` (a list of `box_id`s): also removes the agent boxes of the owner it does not hold, except those in the list, which live wrappers
+  hold, and any past `max_age` in any case. asked every two minutes by the machine agent, with the owner `agent-...`.
+- **destroy** and **shutdown** as for a check's box. gembani never asks `tidy` of a program of agent boxes: a program's own periodic sweep (which would not know
+  which boxes live wrappers hold) is not run, and the `sweep` above is the whole of it.
+
+A program whose providers do not all do this says it for each in its hello (gembani asks the first only; a program whose first provider cannot, and whose overflow
+can, says `agent_boxes: true` for the first and makes the box in the overflow). A request of this section to a program that did not offer it
+is answered `failed`.

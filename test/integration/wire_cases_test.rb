@@ -194,6 +194,12 @@ class WirePaneyard < FakeMachinePaneyard
   end
 end
 
+# What Movement is to the agent when a newer gembani is there and nothing else runs in Paneyard.
+WaitingMovement = Struct.new(:found) do
+  def newer = found
+  def busy = 0
+end
+
 class WireCasesTest < ClientTest
   Role = Gembani::MachineRole
   IDENTITY = { "GIT_AUTHOR_NAME" => "t", "GIT_AUTHOR_EMAIL" => "t@example.com", "GIT_COMMITTER_NAME" => "t", "GIT_COMMITTER_EMAIL" => "t@example.com",
@@ -214,6 +220,7 @@ class WireCasesTest < ClientTest
     end
     @servers&.each(&:stop)
     ENV.update(@kept_env)
+    ENV.delete("GEMBANI_STATE")
   end
 
   WireCases.files.each do |file|
@@ -427,6 +434,8 @@ class WireCasesTest < ClientTest
     @server.repositories = [ { "name" => "sim", "origin" => @origin, "base_branch" => "main", "branches" => wanted } ] +
                            @others.map { |name, path| { "name" => name, "origin" => path, "base_branch" => "main", "branches" => server["branches"] || world["origin"][name].keys.grep(%r{\Alab/pr-}) } }
     @server.budget_drivers = server["budget_drivers"] || []
+    @server.hands_new_work_to_waiting = server["older"] # a server that does not know `waits`
+    @moving_to = world["moving_to"] # a newer gembani is there: the agent waits to move to it
     @paneyard = WirePaneyard.new(File.join(@sandbox, "paneyard"))
     @servers << @paneyard
     @paneyard.workspaces.first["repositoryPath"] = @workspace
@@ -444,6 +453,19 @@ class WireCasesTest < ClientTest
         StatusDirectoryProvider.new(root: File.join(@sandbox, "boxes")).tap { |provider| provider.answer = world["environments"]["status"] }
       else
         DirectoryProvider.new(root: File.join(@sandbox, "boxes"), available: world["environments"] != { "answers" => false })
+      end
+    end
+    # `agent_boxes: test`: this machine runs its jobs' agents in boxes of that provider; `agent_boxes: { unavailable: words }`: it is set to, and cannot
+    # (it says why it cannot run jobs now); `agent_boxes: { provider: test, runs: { run id: { name, provider, box, ready_seconds } } }`: the boxes the jobs' agents ran in.
+    boxes = world["agent_boxes"]
+    @agent_boxes = boxes.is_a?(Hash) ? boxes["provider"] : boxes
+    @jobs_unavailable = boxes["unavailable"] if boxes.is_a?(Hash)
+    if boxes
+      ENV["GEMBANI_STATE"] = File.join(@sandbox, "state", "machine.json")
+      records = Role::AgentBoxes::Records.new(Role::AgentBoxes.records_directory)
+      (boxes.is_a?(Hash) ? boxes.fetch("runs", {}) : {}).each do |run, where|
+        path = records.create(pid: Process.pid, kind: "docker", "run" => run, "name" => where["name"])
+        records.update(path, "id" => where["box"], "provider" => where["provider"], "ready_seconds" => where["ready_seconds"])
       end
     end
     @host = world["host"]
@@ -479,7 +501,7 @@ class WireCasesTest < ClientTest
     (@running || {}).each { |run, launch| state.watching[run] = { "workspace" => "sim", "launch" => launch } } # runs the agent follows, as queue_job made it
     own = @bundled ? { workspaces: Role::Workspaces.new(root: File.join(@sandbox, "workspaces"), repositories: kept) } : {}
     Role::Agent.new(server: server, state: state, worker: Role::Worker.new(paneyard: paneyard, repositories: kept, checks: checks, server: server, trials: Gembani::Trials.new(root: File.join(@sandbox, "trials")), operator: operator, **own),
-                    repositories: kept, checks: checks, operator: operator, capabilities: -> { Role::Capabilities.discover(paneyard: paneyard, environments: @service) }, disk: -> { @disk }, host: -> { @host || {} }, environment_status: -> { @service&.status? ? @service.status_now : nil }, log: ->(line) { @said << line })
+                    repositories: kept, checks: checks, operator: operator, capabilities: -> { Role::Capabilities.discover(paneyard: paneyard, environments: @service, agent_boxes: @agent_boxes, jobs_unavailable: @jobs_unavailable, bundled: (@bundled ? "paneyard-commit" : nil)) }, disk: -> { @disk }, host: -> { @host || {} }, movement: (WaitingMovement.new(@moving_to) if @moving_to), environment_status: -> { @service&.status? ? @service.status_now : nil }, agent_boxes: (Struct.new(:tidy).new if @agent_boxes), log: ->(line) { @said << line })
   end
 
   # Turns until one says nothing new and no check is running.
@@ -523,7 +545,7 @@ class WireCasesTest < ClientTest
         [ { "upload" => own.merge("path" => upload["path"], "content" => upload["bytes"].dup.force_encoding("UTF-8").scrub) } ]
       elsif request["method"] == "GET" && route.start_with?("/machine/results/")
         [ { "fetch" => request["path"] } ]
-      elsif route == "/machine/commands" && (told = JSON.parse(request["body"]).slice("disk", "host", "environment_status")).any?
+      elsif route == "/machine/commands" && (told = JSON.parse(request["body"]).slice("disk", "host", "environment_status", "waits")).any?
         [ { "claim" => told } ]
       else
         []
@@ -781,7 +803,7 @@ class WireCasesTest < ClientTest
     answers = []
     server = factory ? fake_factory(data) : TinyHttp.new do |method, path, headers, body|
       at = asked.size
-      asked << { "request" => { "method" => method, "path" => path, "headers" => headers.slice("authorization", "content-type", "x-gembani-client"),
+      asked << { "request" => { "method" => method, "path" => path, "headers" => headers.slice("authorization", "content-type", "x-gembani-client", "x-gembani-job"),
                                 "body" => (JSON.parse(body) unless body.empty?) } }
       answer = answers[at] or next [ "404 Not Found", "application/json", "{}" ]
       if answer["program"] # the client itself, as the server serves it, at the version the case says
@@ -798,9 +820,9 @@ class WireCasesTest < ClientTest
     @bound = {}
     settings = File.join(@sandbox, "machine.env")
     File.write(settings, "GEMBANI_URL=#{server.url}\nGEMBANI_TOKEN=fm_example\n") if data.dig("world", "signed_in")
-    env = { "GEMBANI_ENV" => settings, "GEMBANI_SOURCE" => File.join(@sandbox, "source"), "GEMBANI_POLL_SECONDS" => "0.1",
+    env = { "PANEYARD_CLIENT_KEY" => nil }.merge(data.dig("run", "env") || {}).merge("GEMBANI_ENV" => settings, "GEMBANI_SOURCE" => File.join(@sandbox, "source"), "GEMBANI_POLL_SECONDS" => "0.1",
            "CODEX_HOME" => nil, "CLAUDE_CONFIG_DIR" => nil, # no Codex here: nothing of the real machine's agents
-           "PATH" => ENV["PATH"].split(File::PATH_SEPARATOR).reject { |directory| File.executable?(File.join(directory, "codex")) }.join(File::PATH_SEPARATOR) }
+           "PATH" => ENV["PATH"].split(File::PATH_SEPARATOR).reject { |directory| File.executable?(File.join(directory, "codex")) }.join(File::PATH_SEPARATOR))
     program = PROGRAM
     if data.dig("run", "program") == "copy" # a copy of its own, which `update` may replace
       program = File.join(@sandbox, "bin", "gembani")
@@ -815,7 +837,7 @@ class WireCasesTest < ClientTest
         # `mcp` looks at the projects once, in a thread of its own, as it starts: its messages come after that look, as
         # a client's do, so that the order of the calls the case holds is not a race between that thread and the first message.
         Open3.popen2e(env, RbConfig.ruby, program, *argv) do |input, out, waiter|
-          wait_until("mcp to look at the projects", timeout: 30) { factory ? server.requests.any? : asked.any? }
+          wait_until("mcp to look at the projects", timeout: 30) { factory ? server.requests.any? : asked.any? } unless data.dig("run", "env", "PANEYARD_CLIENT_KEY") # a job's session looks at none
           input.write(stdin)
           input.close
           [ out.read, waiter.value ]
@@ -825,7 +847,7 @@ class WireCasesTest < ClientTest
       end
     end
     written = File.file?(settings) ? File.read(settings).lines.map { |line| line.chomp.split("=", 2) }.to_h.slice("GEMBANI_URL", "GEMBANI_TOKEN") : {}
-    asked = server.requests.map { |request| { "request" => { "method" => request["method"], "path" => request["path"], "headers" => request["headers"].slice("authorization", "content-type", "x-gembani-client"), "body" => (JSON.parse(request["body"]) unless request["body"].empty?) } } } if factory
+    asked = server.requests.map { |request| { "request" => { "method" => request["method"], "path" => request["path"], "headers" => request["headers"].slice("authorization", "content-type", "x-gembani-client", "x-gembani-job"), "body" => (JSON.parse(request["body"]) unless request["body"].empty?) } } } if factory
     actual = { "calls" => asked.map { |call| call["request"] }, "then" => { "exit" => status.exitstatus, "output" => output, "settings" => written } }
     expected = { "calls" => data["calls"].map { |call| call["request"] }, "then" => data["then"] }
     actual = deep(actual) { |text| text.gsub(server.url, "<server>").gsub(@sandbox, "<sandbox>") }

@@ -105,7 +105,7 @@ class GembaniWorkTest < ClientTest
     assert_equal 1, @server.events.count { |event| event["kind"] == "job" }
   end
 
-  test "an installed work finds the server's newer gembani while a job runs, takes nothing new, and moves once it has ended: same pid, lock and pid file kept" do
+  test "an installed work finds the server's newer gembani while a job runs, keeps calling in, takes nothing new, and moves once it has ended: same pid, lock and pid file kept" do
     served = File.join(@sandbox, "served")
     pin(served, @commit)
     @server.client = File.read(served)
@@ -128,7 +128,8 @@ class GembaniWorkTest < ClientTest
     assert_not_includes first[:said], "moving to gembani", "a job runs: it waits"
     assert_match(/VERSION = "0\.1"/, File.read(@client))
     assert_equal pid.to_s, File.read(File.join(@factory_state, "work.lock")).strip
-    assert_equal claims, @server.claims.size, "nothing new is asked for meanwhile"
+    assert_operator @server.claims.size, :>, claims, "it keeps calling in meanwhile"
+    assert_equal({ "moving_to" => Gembani::VERSION, "jobs" => 1, "checks" => 0 }, @server.claims.last["waits"], "and says what it waits for")
     capabilities = @server.events.select { |event| event["kind"] == "machine" }.last.dig("payload", "capabilities", "gembani")
     assert_equal({ "version" => "0.1", "moving_to" => Gembani::VERSION }, capabilities)
     old_agent = agent_pid

@@ -80,7 +80,7 @@ Read in `app/services/orchestrator/runner/session_args.rb`, `runner/process.rb`,
   a worktree is made fresh from the base branch anyway). Codex is believed to give its MCP servers a filtered environment, so
   `PANEYARD_SCRATCH` is forwarded explicitly (`env_vars = ["PANEYARD_SCRATCH"]`); that and the registration below were not run
   against a real Codex.
-* There is no job argument for extra MCP servers: `queue_run` has none, `jobConfig` has none, and Paneyard's
+* (When this was written there was no job argument for extra MCP servers; there now is: `queue_run`'s `extraMcpServers`, which gembani 2.34 sets to `["request_operator"]` for every job on its own Paneyard.) Paneyard's
   environment variables that bear on it (`PANEYARD_PROCESS_AGENT`) replace the agent command altogether. Paneyard's own
   variables are also dropped from what gembani passes it. A `claude` earlier on `PATH` is not a way either: Paneyard
   puts the operator's login-shell `PATH` (`ShellEnvironment`) before its own.
@@ -168,6 +168,8 @@ gembani's own Paneyard (`OwnPaneyard`, pinned at 2661532) is started with `PANEY
 {"mcpServers":{"request_operator":{"command":"<this gembani>","args":["operator-mcp"],
   "env":{"GEMBANI_OPERATOR_DIR":"<the machine agent's spool>"},"timeout":14400000}}}
 ```
+
+From 2.34 the machine agent also queues every job with `extraMcpServers: ["request_operator"]` (and `sessionTools: report`), so `request_operator` is the only extra server a job gets, whatever the server asked.
 
 So every job of that Paneyard, claude or codex, can call `request_operator`; the 4 h `timeout` matches the default
 `timeoutMinutes`. Not exercised against a real claude. A machine on its own Paneyard (`--own-paneyard`) is not given this:

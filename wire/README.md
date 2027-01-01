@@ -44,6 +44,28 @@ then:                    # the events and uploads the agent sent, in the order i
 leaves: { origin: {}, github: [], paneyard: [], machine: {} }   # what differs in the world afterwards
 ```
 
+### A job's session on gembani's own Paneyard (2.34)
+
+With gembani's own Paneyard (`bundled`) the agent adds `sessionTools: report` and `extraMcpServers: [request_operator]` to the `queue_run` of every `queue_job`, replacing
+whatever `queue_arguments` said of either: the job's session has only `report_idle`, `job_finished` and the permission prompt, and `request_operator` as its only extra MCP
+server. A machine on another Paneyard (not `bundled`) queues exactly the arguments it was sent. No capability: `needs: [paneyard.bundled]` says which.
+
+### A job that holds Lab's tools (2.34, capability `lab_tools`)
+
+`queue_job` may carry `lab_tools: true` (top level, beside `launch`; not inside `queue_arguments`). With gembani's own Paneyard the agent then queues the job with
+`extraMcpServers: [request_operator, lab_tools]` (`sessionTools: report` as ever): `lab_tools` is this machine's own `gembani mcp --job`, started by Paneyard for the job's
+session, with the machine's own settings file (the same server and token a person's session uses; nothing is copied or minted) and the job's key (`launch`, queue_run's
+`clientKey`) in `PANEYARD_CLIENT_KEY`. Without `lab_tools` the job's `extraMcpServers` is `[request_operator]`: its session config names no such server. A machine reports the
+capability `lab_tools: true` only with gembani's own Paneyard (the pinned commit takes `extraMcpServers` and gives each server the job's key); one that does not refuses the
+command in plain words (`this machine's jobs do not go to gembani's own Paneyard, so it cannot give a job Lab's tools; nothing was queued`), queuing nothing.
+Cases: `cases/queue_job/bundled_lab_tools_names_the_server.yml`, `lab_tools_refused_without_own_paneyard.yml`, `cases/machine/reports_lab_tools.yml`.
+
+`gembani mcp --job` (cases/mcp/job_session_sends_its_key.yml) sends `X-Gembani-Job: <key>` on every request to `/mcp` (initialize, tools/list, tools/call), beside `Authorization`
+and `X-Gembani-Client`; without `--job` nothing is added and a person's session is as before. It refuses to start without `PANEYARD_CLIENT_KEY`. What a job's session is given of gembani's
+LOCAL tools (`source`, `preview*`, `checkout*`): none. They serve a person at their own machine (this machine's clones, previews on its ports, throwaway copies), and the job
+already has a worktree of every repository, so `tools/list` leaves them out, a `tools/call` of one is answered `isError` here (nothing sent to the server), and the session
+does not look at the projects. Everything else (the server's own tools, `start_run` with `factory_file` as before) is passed on.
+
 ### Several repositories (2.19, capability `repository_sets`)
 
 `queue_job` may carry `repositories` (every repository of the project, the primary first: `{ name, base_branch, base_commit }`; `repository` and `base_commit` stay
@@ -89,6 +111,13 @@ it in a box. Elsewhere it is refused in plain words, saying how to switch it on,
 know, a missing image or Dockerfile, a check that serves. `run_check`'s arguments are unchanged. The `started` answer adds `environment: { name, provider }`; the `check` event adds
 `environment: { name, provider, box, ready_seconds }` (`box` and `ready_seconds` once a box was made; how long it took to be ready, in seconds; a check that ran in several boxes at once, `shards:` of its environment, adds `boxes: [{ box, ready_seconds }]`, one per box, `box` and `ready_seconds` being the first's and the longest). The log and files are the check's as ever.
 In a case, `world.environments: test` gives the machine a provider of the tests' own (a directory per box), and `{ answers: false }` one that does not answer. Cases: `cases/run_check/environment*.yml`.
+
+### Agents in boxes (2.33, capability `agent_boxes`)
+
+A machine whose person switched on `GEMBANI_AGENT_BOXES` (`docker`, or `plugin` with a program that offers them) and gave it Claude's token runs each job's agent CLI in a box it makes for that job, and never on the computer; the machine still does every fetch, push and PR write. While it works it reports `agent_boxes: { provider }`, the same shape as `environments: { provider }`.
+A machine so switched on that cannot work (the provider does not offer agent boxes or does not answer, the token is missing) reports no `agent_boxes` and `jobs_unavailable: <why, in words>`: Lab places it no job, and a job that reaches it anyway fails its session in those words.
+The `job` event of such a job carries `environment: { name, provider, box, ready_seconds }`, where its agent ran, as a check's event does (with an overflow, the provider that really made the box); `environment_status` lists the agents' boxes with `for: "agent"`. In a case, `world.agent_boxes: test` gives the machine the capability,
+`{ unavailable: <words> }` gives it `jobs_unavailable`, and `{ provider: test, runs: { <run id>: { name, provider, box, ready_seconds } } }` says where a run's agent ran. Cases: `cases/machine/reports_agent_boxes.yml`, `cases/machine/cannot_run_jobs_in_boxes.yml`, `cases/queue_job/bundled_in_a_box_says_where_it_ran.yml`.
 
 ### Operator requests (2.20, capability `operator_requests`; docs/request-operator.md)
 
@@ -162,6 +191,16 @@ files that were written (`mode`, `text`). Cases: `cases/deliver_operator_secret/
 * `agent: fresh`: the agent has not run before the case, so what it says on starting (its
   capabilities, where origin stands) is in `then`. Otherwise it has run one turn with no commands.
 
+### A machine that waits to move (2.31)
+
+Once the agent sees a newer gembani it waits to move (exit 75, the supervisor starts the new one) until nothing it started runs. Meanwhile it **keeps calling in every
+turn** (disk, host and environment_status as ever) and the call says it waits: `waits: { moving_to, jobs, checks }`, the version it moves to and how many jobs and checks it
+still follows. The commands that end what it waits for (`cancel_job`, `stop_check`, `answer_operator_request`, `deliver_operator_secret`, the PR operations of running work) are
+therefore handed out as ever. It takes no new work, enforced in both places: the **server** hands a call that says `waits` no `queue_job` and no `run_check` (and every other command), and the
+**agent** leaves a `queue_job` or `run_check` that a server hands it anyway (an older one, which ignores `waits`) unanswered: it stays queued there, is not failed, and is handed out to the new version.
+A server that does not know `waits` still works. `world.moving_to` makes a case's agent wait for that version; `server: { older: true }` makes the stand-in server ignore `waits`.
+Cases: `cases/waits_to_move/`.
+
 ### What a case checks
 
 The agent takes turns until one sends nothing and no check is still running. Then:
@@ -170,8 +209,8 @@ The agent takes turns until one sends nothing and no check is still running. The
    `{ kind, payload }` (its sequence number is only checked to count up by one). An upload is
    `{ launch, path, content }` for a job's file and `{ check, path, content }` for a check's. A
    `{ fetch: <path> }` is a file of a result it fetched from the server for `inputs`, and a
-   `{ claim: { disk, host } }` is a call in that told the server how much room the disk has and what the machine
-   reads of its load, memory and swap (each only when it can say).
+   `{ claim: { disk, host, environment_status, waits } }` is a call in that told the server how much room the disk has, what the machine
+   reads of its load, memory and swap, what its environments hold, and that it waits to move (each only when it can say).
 2. **`leaves`** is exactly what differs from `world`: `origin` maps a ref to the commit it is now
    at (`null` when it is gone; a commit no label names is `{ is, parents, files }`, the files
    being those it changes against its first parent); `github` lists the PR rows that changed (`number` and the

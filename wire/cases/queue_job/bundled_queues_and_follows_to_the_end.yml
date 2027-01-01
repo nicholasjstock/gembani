@@ -77,3 +77,6 @@ leaves:
       backend: process
       baseBranch: main
       clientKey: lab-1
+      sessionTools: report
+      extraMcpServers:
+      - request_operator

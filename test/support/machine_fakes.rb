@@ -76,6 +76,9 @@ class FakeFactory
   attr_accessor :refuse_path
   # `hand_again`: commands are handed out even once answered (as to a machine whose answer the server never got).
   attr_accessor :hand_again
+  # `hands_new_work_to_waiting`: it ignores `waits` in a call in, as a server older than 2.31 does; otherwise a machine that says it
+  # waits to move is handed no queue_job and no run_check, and every other command.
+  attr_accessor :hands_new_work_to_waiting
   # `client`: the program it serves at /client/gembani (nil: none).
   attr_accessor :client
   # `token`: the machine's token it takes; `machine`: its name; `minted`: the token a login hands out;
@@ -147,7 +150,8 @@ class FakeFactory
     when [ "POST", "/machine/commands" ]
       @claims << JSON.parse(body)
       answered = results.map { |result| result["key"] }
-      json(200, "machine" => "laptop", "commands" => commands.reject { |command| !hand_again && answered.include?(command["key"]) },
+      waiting = @claims.last["waits"] && !hands_new_work_to_waiting
+      json(200, "machine" => "laptop", "commands" => commands.reject { |command| (!hand_again && answered.include?(command["key"])) || (waiting && %w[queue_job run_check].include?(command["op"])) },
                 "repositories" => repositories, "budget_drivers" => budget_drivers)
     when [ "POST", "/machine/events" ]
       list = JSON.parse(body).fetch("events")
