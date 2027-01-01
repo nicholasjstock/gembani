@@ -501,7 +501,7 @@ class WireCasesTest < ClientTest
     (@running || {}).each { |run, launch| state.watching[run] = { "workspace" => "sim", "launch" => launch } } # runs the agent follows, as queue_job made it
     own = @bundled ? { workspaces: Role::Workspaces.new(root: File.join(@sandbox, "workspaces"), repositories: kept) } : {}
     Role::Agent.new(server: server, state: state, worker: Role::Worker.new(paneyard: paneyard, repositories: kept, checks: checks, server: server, trials: Gembani::Trials.new(root: File.join(@sandbox, "trials")), operator: operator, **own),
-                    repositories: kept, checks: checks, operator: operator, capabilities: -> { Role::Capabilities.discover(paneyard: paneyard, environments: @service, agent_boxes: @agent_boxes, jobs_unavailable: @jobs_unavailable) }, disk: -> { @disk }, host: -> { @host || {} }, movement: (WaitingMovement.new(@moving_to) if @moving_to), environment_status: -> { @service&.status? ? @service.status_now : nil }, agent_boxes: (Struct.new(:tidy).new if @agent_boxes), log: ->(line) { @said << line })
+                    repositories: kept, checks: checks, operator: operator, capabilities: -> { Role::Capabilities.discover(paneyard: paneyard, environments: @service, agent_boxes: @agent_boxes, jobs_unavailable: @jobs_unavailable, bundled: (@bundled ? "paneyard-commit" : nil)) }, disk: -> { @disk }, host: -> { @host || {} }, movement: (WaitingMovement.new(@moving_to) if @moving_to), environment_status: -> { @service&.status? ? @service.status_now : nil }, agent_boxes: (Struct.new(:tidy).new if @agent_boxes), log: ->(line) { @said << line })
   end
 
   # Turns until one says nothing new and no check is running.
@@ -803,7 +803,7 @@ class WireCasesTest < ClientTest
     answers = []
     server = factory ? fake_factory(data) : TinyHttp.new do |method, path, headers, body|
       at = asked.size
-      asked << { "request" => { "method" => method, "path" => path, "headers" => headers.slice("authorization", "content-type", "x-gembani-client"),
+      asked << { "request" => { "method" => method, "path" => path, "headers" => headers.slice("authorization", "content-type", "x-gembani-client", "x-gembani-job"),
                                 "body" => (JSON.parse(body) unless body.empty?) } }
       answer = answers[at] or next [ "404 Not Found", "application/json", "{}" ]
       if answer["program"] # the client itself, as the server serves it, at the version the case says
@@ -820,9 +820,9 @@ class WireCasesTest < ClientTest
     @bound = {}
     settings = File.join(@sandbox, "machine.env")
     File.write(settings, "GEMBANI_URL=#{server.url}\nGEMBANI_TOKEN=fm_example\n") if data.dig("world", "signed_in")
-    env = { "GEMBANI_ENV" => settings, "GEMBANI_SOURCE" => File.join(@sandbox, "source"), "GEMBANI_POLL_SECONDS" => "0.1",
+    env = { "PANEYARD_CLIENT_KEY" => nil }.merge(data.dig("run", "env") || {}).merge("GEMBANI_ENV" => settings, "GEMBANI_SOURCE" => File.join(@sandbox, "source"), "GEMBANI_POLL_SECONDS" => "0.1",
            "CODEX_HOME" => nil, "CLAUDE_CONFIG_DIR" => nil, # no Codex here: nothing of the real machine's agents
-           "PATH" => ENV["PATH"].split(File::PATH_SEPARATOR).reject { |directory| File.executable?(File.join(directory, "codex")) }.join(File::PATH_SEPARATOR) }
+           "PATH" => ENV["PATH"].split(File::PATH_SEPARATOR).reject { |directory| File.executable?(File.join(directory, "codex")) }.join(File::PATH_SEPARATOR))
     program = PROGRAM
     if data.dig("run", "program") == "copy" # a copy of its own, which `update` may replace
       program = File.join(@sandbox, "bin", "gembani")
@@ -837,7 +837,7 @@ class WireCasesTest < ClientTest
         # `mcp` looks at the projects once, in a thread of its own, as it starts: its messages come after that look, as
         # a client's do, so that the order of the calls the case holds is not a race between that thread and the first message.
         Open3.popen2e(env, RbConfig.ruby, program, *argv) do |input, out, waiter|
-          wait_until("mcp to look at the projects", timeout: 30) { factory ? server.requests.any? : asked.any? }
+          wait_until("mcp to look at the projects", timeout: 30) { factory ? server.requests.any? : asked.any? } unless data.dig("run", "env", "PANEYARD_CLIENT_KEY") # a job's session looks at none
           input.write(stdin)
           input.close
           [ out.read, waiter.value ]
@@ -847,7 +847,7 @@ class WireCasesTest < ClientTest
       end
     end
     written = File.file?(settings) ? File.read(settings).lines.map { |line| line.chomp.split("=", 2) }.to_h.slice("GEMBANI_URL", "GEMBANI_TOKEN") : {}
-    asked = server.requests.map { |request| { "request" => { "method" => request["method"], "path" => request["path"], "headers" => request["headers"].slice("authorization", "content-type", "x-gembani-client"), "body" => (JSON.parse(request["body"]) unless request["body"].empty?) } } } if factory
+    asked = server.requests.map { |request| { "request" => { "method" => request["method"], "path" => request["path"], "headers" => request["headers"].slice("authorization", "content-type", "x-gembani-client", "x-gembani-job"), "body" => (JSON.parse(request["body"]) unless request["body"].empty?) } } } if factory
     actual = { "calls" => asked.map { |call| call["request"] }, "then" => { "exit" => status.exitstatus, "output" => output, "settings" => written } }
     expected = { "calls" => data["calls"].map { |call| call["request"] }, "then" => data["then"] }
     actual = deep(actual) { |text| text.gsub(server.url, "<server>").gsub(@sandbox, "<sandbox>") }

@@ -48,11 +48,11 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.33"
+  VERSION = "2.34"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
-  PANEYARD_COMMIT = "b65eb7dbb8507bb77d63974e7491fee105379681"
+  PANEYARD_COMMIT = "ade435711e6b6401dd5736beb816cddfcb690c0d"
 
   USAGE = <<~TEXT
     #{PROGRAM} #{VERSION}: use Factory from this machine.
@@ -86,6 +86,7 @@ module Gembani
                                    (--watch: keep doing so, for a machine with no session open)
       #{PROGRAM} mcp                  the local MCP server an agent session is connected to (stdin/stdout)
       #{PROGRAM} operator-mcp         the MCP server with request_operator, for a job's agent (stdin/stdout)
+      #{PROGRAM} mcp --job            `mcp` for a job's agent: sends the job's key (PANEYARD_CLIENT_KEY) as X-Gembani-Job, and answers none of this machine's local tools
       #{PROGRAM} preview <project> <pr-number|branch> [service]
       #{PROGRAM} preview [project] run <number> [service]
       #{PROGRAM} preview [project] result <id> [service]
@@ -312,10 +313,12 @@ module Gembani
 
     attr_reader :url
 
-    def initialize(url, token = nil, wait: 30)
+    # `job`: the key of the job whose session this is (`mcp --job`); every message to /mcp then carries it as X-Gembani-Job.
+    def initialize(url, token = nil, wait: 30, job: nil)
       @url = url.to_s.chomp("/")
       @token = token.to_s
       @wait = wait
+      @job = job.to_s
     end
 
     def get(path)
@@ -349,7 +352,9 @@ module Gembani
 
     # One MCP message, passed on as it is.
     def mcp(line, wait = 300)
-      request = Net::HTTP::Post.new(URI("#{@url}/mcp"), headers.merge("Content-Type" => "application/json", "Accept" => "application/json"))
+      sent = headers.merge("Content-Type" => "application/json", "Accept" => "application/json")
+      sent["X-Gembani-Job"] = @job unless @job.empty?
+      request = Net::HTTP::Post.new(URI("#{@url}/mcp"), sent)
       request.body = line
       send_request(request, wait)
     end
@@ -1591,9 +1596,12 @@ module Gembani
     ].freeze
     LOCAL = ([ TOOL ] + PREVIEW_TOOLS + CHECKOUT_TOOLS).map { |tool| tool["name"] }.freeze
 
-    def initialize(settings, input: $stdin, output: $stdout)
+    # `job`: a job's session (`mcp --job`): its key goes to the server with every message (Server), and what serves a person at
+    # their own machine (LOCAL: source, preview*, checkout*) is neither listed nor answered: the job has a worktree of each repository.
+    def initialize(settings, input: $stdin, output: $stdout, job: nil)
       @settings = settings
-      @server = Server.new(settings.url, settings.token)
+      @job = job.to_s.empty? ? nil : job.to_s
+      @server = Server.new(settings.url, settings.token, job: @job)
       @source = Source.new(@server)
       @trials = Trials.new
       @start_dir = Dir.pwd # a factory_file given relative to where this server was started
@@ -1621,7 +1629,7 @@ module Gembani
     end
 
     def run
-      follow
+      follow unless @job
       while (line = @input.gets)
         line = line.strip
         next if line.empty?
@@ -1642,7 +1650,9 @@ module Gembani
     def handle(line, message)
       id = message["id"]
       name = message.dig("params", "name")
-      return say(id, local(name, message.dig("params", "arguments") || {})) if message["method"] == "tools/call" && LOCAL.include?(name) && id
+      if message["method"] == "tools/call" && LOCAL.include?(name) && id
+        return say(id, @job ? { "content" => [ { "type" => "text", "text" => "#{name} is not here: this session has a worktree of every repository of the job." } ], "isError" => true } : local(name, message.dig("params", "arguments") || {}))
+      end
       return refuse(id, "This machine is not connected to Factory: run `#{PROGRAM} setup` (or set GEMBANI_URL and GEMBANI_TOKEN in #{@settings.file}).") unless @settings.connected?
 
       trial = trial_for(message)
@@ -1768,7 +1778,7 @@ module Gembani
       tools = answer.dig("result", "tools")
       if tools.is_a?(Array)
         listed = tools.map { |tool| tool.is_a?(Hash) && tool["name"] == Trials::START_RUN ? with_factory_file(tool) : tool }
-        answer["result"]["tools"] = listed + [ TOOL ] + PREVIEW_TOOLS + CHECKOUT_TOOLS
+        answer["result"]["tools"] = @job ? listed : listed + [ TOOL ] + PREVIEW_TOOLS + CHECKOUT_TOOLS
       end
       JSON.generate(answer)
     rescue JSON::ParserError
@@ -2291,11 +2301,17 @@ module Gembani
 
     # Writes extra_mcp_servers_file: `gembani operator-mcp` (this program) as the server `request_operator`,
     # told where the machine agent's spool is, with a call timeout above a job's default (240 minutes).
-    def write_extra_mcp_servers!(program: File.realpath(__FILE__))
-      servers = { "mcpServers" => { "request_operator" => {
-        "command" => program, "args" => [ "operator-mcp" ],
-        "env" => { "GEMBANI_OPERATOR_DIR" => MachineRole::OperatorRequests.directory }, "timeout" => 14_400_000
-      } } }
+    # And `lab_tools`: `gembani mcp --job` (this program, with the settings file this machine's own sessions use: the same server
+    # and token, never copied here), which Paneyard starts for a job that names it (queue_job's lab_tools) with the job's key in
+    # PANEYARD_CLIENT_KEY. A job that does not name it is not given it (BUNDLED_JOB_TOOLS, LAB_TOOLS_JOB_TOOLS).
+    def write_extra_mcp_servers!(program: File.realpath(__FILE__), settings: Settings.new)
+      servers = { "mcpServers" => {
+        "request_operator" => {
+          "command" => program, "args" => [ "operator-mcp" ],
+          "env" => { "GEMBANI_OPERATOR_DIR" => MachineRole::OperatorRequests.directory }, "timeout" => 14_400_000
+        },
+        "lab_tools" => { "command" => program, "args" => [ "mcp", "--job" ], "env" => { "GEMBANI_ENV" => settings.file }, "timeout" => 600_000 }
+      } }
       FileUtils.mkdir_p(state)
       Gembani.write_file(extra_mcp_servers_file, "#{JSON.pretty_generate(servers)}\n")
     end
@@ -4819,6 +4835,9 @@ module Gembani
         found["environment_status"] = true if found["agent_boxes"]
         # The machine's CPUs, load, memory and swap are told with each call in (Host.load_report).
         found["host_load"] = true
+        # lab_tools: queue_job's `lab_tools` (a job's session also has this machine's `gembani mcp`, told the job's key): only
+        # with gembani's own Paneyard, whose pinned commit takes queue_run's extraMcpServers and gives each the job's key.
+        found["lab_tools"] = true if bundled
         found
       end
 
@@ -9820,10 +9839,21 @@ module Gembani
 
       private
 
+      # What every job queued in gembani's own Paneyard asks for, whatever the server sent in queue_arguments: a session
+      # with only what it needs to report (no queueing, listing or reading of jobs, no messages to other sessions), and
+      # `request_operator` as its only extra MCP server (OwnPaneyard#write_extra_mcp_servers!).
+      BUNDLED_JOB_TOOLS = { "sessionTools" => "report", "extraMcpServers" => [ "request_operator" ].freeze }.freeze
+      # With `lab_tools: true` (2.34): the same, and this machine's own `gembani mcp --job` as the server `lab_tools`.
+      LAB_TOOLS_JOB_TOOLS = { "sessionTools" => "report", "extraMcpServers" => [ "request_operator", "lab_tools" ].freeze }.freeze
+
       def queue_job(arguments)
         key = arguments.fetch("launch").to_s
+        lab_tools = arguments["lab_tools"] == true
+        raise Refused, "this machine's jobs do not go to gembani's own Paneyard, so it cannot give a job Lab's tools; nothing was queued" if lab_tools && !bundled?
+
         # With the brief files where this machine's Paneyard takes them.
         queue_arguments = @paneyard.with_brief(arguments.fetch("queue_arguments").to_h, arguments["brief"]).merge("clientKey" => key)
+        queue_arguments.merge!(lab_tools ? LAB_TOOLS_JOB_TOOLS : BUNDLED_JOB_TOOLS) if bundled?
         if (inputs = arguments["inputs"]) # after the brief, whose instructions name the checkouts too
           directory = reference_checkouts(inputs.to_h)
           input_files(inputs.to_h, directory) # all of them, or nothing is queued
@@ -10934,6 +10964,16 @@ module Gembani
       Gembani.instance
     end
 
+    # `mcp --job`: the key Paneyard gave this job's session (PANEYARD_CLIENT_KEY); nil without the flag, and then nothing is added.
+    def job_key
+      return nil unless @arguments.include?("--job")
+
+      key = ENV["PANEYARD_CLIENT_KEY"].to_s.strip
+      raise Problem, "mcp --job: PANEYARD_CLIENT_KEY is not set: it is for the session of a job" if key.empty?
+
+      key
+    end
+
     def renamed(called, shim)
       url = @settings.url.empty? ? "<server>" : @settings.url
       if shim
@@ -10947,7 +10987,7 @@ module Gembani
 
     def run
       case @arguments.first
-      when "mcp" then Mcp.new(@settings).run
+      when "mcp" then Mcp.new(@settings, job: job_key).run
       when "operator-mcp" then OperatorMcp.new.run
       when "agent-box" then MachineRole::AgentBoxes.main(@arguments.drop(1), @settings) # not in USAGE: what Paneyard runs in place of claude when agents run in boxes
       when "setup" then setup
