@@ -195,8 +195,10 @@ class SessionViewTest < ClientTest
                     capabilities: -> { { "git" => { "version" => "git v" } } }, log: ->(line) { @said << line }, session_view: session_view)
   end
 
-  def start_job(launch, events: [ { "kind" => "message", "text" => "hi #{launch}" } ])
-    @server.add_command("queue-#{launch}", "queue_job", { "launch" => launch, "queue_arguments" => { "workspace" => "sim", "task" => "t", "instructions" => "i", "driver" => "claude", "backend" => "process" } })
+  # `driver`: a live claude job's model is read from its session's events too (the `session` status event, once, by the look at the job): a test that
+  # counts or slows the reads of events starts codex jobs, so every such read is a read_session's.
+  def start_job(launch, events: [ { "kind" => "message", "text" => "hi #{launch}" } ], driver: "claude")
+    @server.add_command("queue-#{launch}", "queue_job", { "launch" => launch, "queue_arguments" => { "workspace" => "sim", "task" => "t", "instructions" => "i", "driver" => driver, "backend" => "process" } })
     @last_agent.turn
     run = @paneyard.runs.values.find { |each| each["arguments"]["clientKey"] == launch }
     run["status"] = "running"
@@ -292,7 +294,7 @@ class SessionViewTest < ClientTest
     @paneyard.stop
     @paneyard = SlowPaneyard.new(File.join(@sandbox, "slow"))
     @last_agent = agent
-    12.times { |at| start_job("job-#{at}") }
+    12.times { |at| start_job("job-#{at}", driver: "codex") }
     @paneyard.events_delay = 1.0 # only the reads of sessions are slow
     12.times { |at| @server.add_command("read-#{at}", "read_session", { "launch" => "job-#{at}", "from" => 0 }) }
     @server.add_command("read-again", "read_session", { "launch" => "job-0", "from" => 1 })
@@ -313,7 +315,7 @@ class SessionViewTest < ClientTest
 
   test "a command handed out again is answered as before with nothing read or sent again" do
     @last_agent = agent
-    start_job("job-a")
+    start_job("job-a", driver: "codex")
     @server.add_command("read-1", "read_session", { "launch" => "job-a", "from" => 0 })
     @last_agent.turn
     reads = @paneyard.calls.count { |name, arguments| name == "get_run" && arguments.key?("eventsFrom") }
