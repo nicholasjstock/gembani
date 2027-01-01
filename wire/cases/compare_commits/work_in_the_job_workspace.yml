@@ -1,0 +1,34 @@
+says: a commit only the job's workspace has (not pushed) is compared, brought in as add_to_branch brings it, under refs/factory/workspace/ and no branch of the clone
+since: "2.35"
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    side: { parent: base, files: { "side.txt": "aside\n" } }
+  origin:
+    sim: { main: base, lab/pr-greet: change }
+  workspace: { paneyard/job-2: side }
+command:
+  op: compare_commits
+  arguments: { repository: sim, base_branch: main, workspace: sim, ours: side, theirs: change }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        ours: side
+        theirs: change
+        ancestor: { ours_in_theirs: false, theirs_in_ours: false }
+        merge_base: base
+        cherry: { all_there: false, missing: 1, patches: 1 }
+        merge: { state: clean, tree: TREE_both }
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  machine:
+    refs:
+      repos/sim.git:
+        refs/factory/workspace/paneyard/job-2: side

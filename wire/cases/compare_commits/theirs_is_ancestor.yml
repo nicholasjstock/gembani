@@ -1,0 +1,36 @@
+says: the other way: theirs is in ours, ours has a patch theirs lacks, and the merge is clean with ours own tree
+since: "2.35"
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    more: { parent: change, files: { "more.txt": "again\n" } }
+    side: { parent: base, files: { "side.txt": "aside\n" } }
+    clash: { parent: base, files: { "ok.txt": "no\n" } }
+    copy: { parent: side, files: { "ok.txt": "yes\n" } }
+    squash: { parent: base, files: { "ok.txt": "yes\n", "more.txt": "again\n" } }
+    lost: { parent: base, files: { "lost.txt": "nowhere\n" } }
+  origin:
+    sim: { main: base, lab/pr-greet: change }
+  workspace: {}
+command:
+  op: compare_commits
+  arguments: { repository: sim, base_branch: main, workspace: sim, ours: change, theirs: base }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        ours: change
+        theirs: base
+        ancestor: { ours_in_theirs: false, theirs_in_ours: true }
+        merge_base: base
+        cherry: { all_there: false, missing: 1, patches: 1 }
+        merge: { state: clean, tree: TREE_change }
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  machine: {}

@@ -1,0 +1,29 @@
+says: a commit that is on neither origin nor this machine is refused in plain words, as add_to_branch refuses it, and nothing is compared
+since: "2.35"
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    change: { parent: base, files: { "ok.txt": "yes\n" } }
+    lost: { parent: base, files: { "lost.txt": "nowhere\n" } }
+  origin:
+    sim: { main: base, lab/pr-greet: change }
+  workspace: { paneyard/job-1: change }
+command:
+  op: compare_commits
+  arguments: { repository: sim, base_branch: main, workspace: sim, ours: lost, theirs: change }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: false
+      class: refused
+      error: lost is not on origin, nor on a branch of sim's repository on this machine
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  machine:
+    refs:
+      repos/sim.git:
+        refs/factory/workspace/paneyard/job-1: change

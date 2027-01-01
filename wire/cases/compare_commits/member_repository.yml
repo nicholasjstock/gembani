@@ -1,0 +1,39 @@
+says: compare_commits for a repository of the job's workspace that is not the primary compares in that repository's clone, with that repository's checkout as where the commit is brought from
+since: "2.35"
+needs: [repository_sets]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    libbase: { files: { "lib.rb": "y\n" } }
+    libchange: { parent: libbase, files: { "lib2.rb": "z\n" } }
+    libside: { parent: libbase, files: { "side.rb": "s\n" } }
+  origin:
+    sim: { main: base }
+    lib: { main: libbase, lab/pr-greet: libside }
+  workspace: {}
+  workspaces:
+    lib: { paneyard/job-1: libchange }
+command:
+  op: compare_commits
+  arguments: { repository: lib, base_branch: main, workspace: sim, ours: libchange, theirs: libside }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        ours: libchange
+        theirs: libside
+        ancestor: { ours_in_theirs: false, theirs_in_ours: false }
+        merge_base: libbase
+        cherry: { all_there: false, missing: 1, patches: 1 }
+        merge: { state: clean, tree: TREE_lib }
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  machine:
+    refs:
+      repos/lib.git:
+        refs/factory/workspace/paneyard/job-1: libchange
