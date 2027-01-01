@@ -1,5 +1,6 @@
 says: "the other way: theirs is in ours, ours has a patch theirs lacks, and the merge is clean with ours own tree"
 since: "2.35"
+needs: [compare_commits]
 world:
   commits:
     base: { files: { "README.md": "x\n" } }

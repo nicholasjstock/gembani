@@ -1,5 +1,6 @@
 says: "every patch of ours is already in theirs under another commit (picked in by hand): all_there, and the merge changes nothing"
 since: "2.35"
+needs: [compare_commits]
 world:
   commits:
     base: { files: { "README.md": "x\n" } }

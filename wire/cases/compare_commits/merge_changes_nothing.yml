@@ -1,5 +1,6 @@
 says: "ours was squashed into theirs: its patches are not there one by one, yet the merge is clean and leaves theirs own tree"
 since: "2.35"
+needs: [compare_commits]
 world:
   commits:
     base: { files: { "README.md": "x\n" } }

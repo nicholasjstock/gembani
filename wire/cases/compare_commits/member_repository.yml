@@ -1,6 +1,6 @@
 says: compare_commits for a repository of the job's workspace that is not the primary compares in that repository's clone, with that repository's checkout as where the commit is brought from
 since: "2.35"
-needs: [repository_sets]
+needs: [repository_sets, compare_commits]
 world:
   commits:
     base: { files: { "README.md": "x\n" } }

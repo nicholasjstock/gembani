@@ -1,5 +1,6 @@
 says: a commit only the job's workspace has (not pushed) is compared, brought in as add_to_branch brings it, under refs/factory/workspace/ and no branch of the clone
 since: "2.35"
+needs: [compare_commits]
 world:
   commits:
     base: { files: { "README.md": "x\n" } }

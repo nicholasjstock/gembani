@@ -1,5 +1,6 @@
 says: "two commits that diverged and merge cleanly: the merged tree is told, nothing is made"
 since: "2.35"
+needs: [compare_commits]
 world:
   commits:
     base: { files: { "README.md": "x\n" } }
