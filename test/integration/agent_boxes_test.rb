@@ -114,6 +114,35 @@ class AgentBoxesTest < ClientTest
     wait_until("the record to go") { Dir[File.join(@state, "agent-boxes", "*.json")].empty? }
   end
 
+  # What claude writes to stdout in a session, stream-json: a message, a tool call, its result, a message, as Paneyard's process backend records them.
+  STREAM = [
+    { "type" => "assistant", "timestamp" => "2026-01-01T10:00:00.000Z", "message" => { "role" => "assistant", "content" => [ { "type" => "text", "text" => "I will read it <b>now</b>." } ] } },
+    { "type" => "assistant", "message" => { "role" => "assistant", "content" => [ { "type" => "tool_use", "id" => "toolu_1", "name" => "Read", "input" => { "file_path" => "/work/a.rb" } } ] } },
+    { "type" => "user", "message" => { "role" => "user", "content" => [ { "type" => "tool_result", "tool_use_id" => "toolu_1", "is_error" => false, "content" => "class A; end\n" } ] } },
+    { "type" => "assistant", "message" => { "role" => "assistant", "content" => [ { "type" => "text", "text" => "It defines A." } ] } }
+  ].freeze
+
+  test "an agent in a box gives the stream Paneyard reads: the wrapper passes claude's output through whole, so the events are the same as without a box" do
+    plan(*STREAM.map { |event| { "say" => event } })
+    status = run_wrapper("hello claude")
+    assert_equal 0, status.exitstatus, @stderr
+    said = @stdout.lines.map { |line| JSON.parse(line) }
+    from = said.index(STREAM.first)
+    assert from, "the first event is there as claude wrote it"
+    assert_equal STREAM, said[from, STREAM.size], "each event in order, unchanged, with nothing between them"
+    assert_equal({ "type" => "result", "subtype" => "success" }, said.last)
+    normalizer = File.expand_path("../paneyard/app/services/orchestrator/runner/session_events.rb", ROOT)
+    skip "no Paneyard checkout beside this one (#{normalizer}): the stream passes through unchanged; its events were not normalized" unless File.file?(normalizer)
+    load normalizer
+    events = ->(lines) { lines.flat_map { |line| Orchestrator::Runner::SessionEvents.normalize(line) } }
+    direct = events.call(STREAM.map { |event| JSON.generate(event) })
+    # (its `result` line is left out: the normalizer is Rails code, and reads that one with ActiveSupport's `present?`)
+    through = events.call(@stdout.lines.select { |line| %w[assistant user].include?(JSON.parse(line)["type"]) })
+    assert_equal %w[message tool_call tool_result message], direct.map { |event| event["kind"] }
+    assert_equal direct, through, "Paneyard reads the same events from the box's stream as from claude's own"
+    assert_equal [ "toolu_1", "toolu_1" ], through.select { |event| event["kind"].start_with?("tool_") }.map { |event| event["id"] }, "a result pairs with its call by id"
+  end
+
   test "request_operator is a command of the machine: it runs here, and its stdio is carried to a stdio server of the same name in the box" do
     plan({ "operator" => "are you there" })
     status = run_wrapper("go")

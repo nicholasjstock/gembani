@@ -48,11 +48,11 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.34"
+  VERSION = "2.35"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
-  PANEYARD_COMMIT = "ade435711e6b6401dd5736beb816cddfcb690c0d"
+  PANEYARD_COMMIT = "dd0120fe3b21954ef46e95947833799b38579d73"
 
   USAGE = <<~TEXT
     #{PROGRAM} #{VERSION}: use Factory from this machine.
@@ -3273,9 +3273,12 @@ module Gembani
   class Now
     ENDED = %w[completed failed stopped].freeze
     FINISHED = 10
-    TAIL = 40
+    TAIL = 5
     SLOW_FINISH = 60 # Paneyard closes a finished job about 5 seconds after job_finished
-    READ = 500 # as much as Paneyard gives at once: the call still running may be above the tail shown
+    # How many of a running job's latest events are read for its doing line and tail. One get_run per running job, at most once per
+    # DETAIL_SECONDS (GEMBANI_DASHBOARD_DETAIL_SECONDS): a page's polls in between ask Paneyard nothing per job.
+    READ = 12
+    DETAIL_SECONDS = 10
 
     def initialize(paneyard)
       @paneyard = paneyard
@@ -3283,6 +3286,7 @@ module Gembani
     end
 
     def collect
+      @detail_seconds = Gembani.env("DASHBOARD_DETAIL_SECONDS")&.to_f || DETAIL_SECONDS
       view = { "at" => Time.now.utc.iso8601, "running" => [], "queued" => [], "finished" => [], "subscription" => [], "notes" => [] }
       view["machine"] = Host.read
       return view.merge!("paneyard" => { "problem" => "No Paneyard to read here (no PANEYARD_URL, no #{Cli::PANEYARD_FILE}, and #{PROGRAM}'s own is not running: `#{PROGRAM} work` starts it)." }) unless @paneyard
@@ -3373,6 +3377,8 @@ module Gembani
       view["slots"] = { "limit" => capacity && capacity["limit"], "in_flight" => capacity && capacity["inFlight"], "local_cap" => local["cap"],
         "elsewhere" => elsewhere.count { |_, run| run["status"] != "queued" } }
       view["running"] = running.map { |workspace, run| running_job(workspace, run) }.sort_by { |job| job["since"].to_s }
+      kept = view["running"].map { |job| "detail:#{job['run_id']}" }
+      @cache.delete_if { |key, _| key.start_with?("detail:") && !kept.include?(key) } # one entry per running job, gone with it
       slots_here = running.count { |_, run| run["kind"] != "command" }
       view["queued"] = queued.sort_by { |_, run| run["runId"] }.map do |workspace, run|
         job(workspace, run).merge("reason" => reason(run, view["slots"], slots_here), "since" => queued_at(run["runId"]), "cancel" => true)
@@ -3400,21 +3406,33 @@ module Gembani
       { "run_id" => run["runId"], "workspace" => workspace, "title" => title, "lab_key" => key, "driver" => run["driver"], "model" => run["model"], "status" => run["status"] }
     end
 
-    # A live job: its terminal's tail and worktree come from get_run.
+    # A live job: its worktree and its latest events come from get_run (eventsFrom), kept DETAIL_SECONDS.
     def running_job(workspace, run)
       session = run["session"] || {}
       entry = job(workspace, run).merge("agent_status" => session["agentStatus"], "since" => run["startedAt"],
-        "cost" => cost(session), "attach" => session.dig("attach", "command"), "tail" => [], "cancel" => true,
+        "cost" => cost(session), "attach" => session.dig("attach", "command"), "tail" => [], "cancel" => true, "box" => box_of(run["runId"]),
         "doing" => "what it is doing is not known", "live" => live(run, session))
-      detail = @paneyard.call("get_run", "runId" => run["runId"], "workspace" => workspace, "transcriptFrom" => -READ)
+      detail = cached("detail:#{run['runId']}", @detail_seconds) do
+        @paneyard.call("get_run", "runId" => run["runId"], "workspace" => workspace, "eventsFrom" => -READ)
+      end
       entry["worktree"] = detail["worktree"]
-      lines = detail.dig("transcript", "lines") || detail["transcriptTail"].to_s.lines
-      entry["doing"] = run["kind"] == "command" ? "running its command" : Doing.line(lines, entry["worktree"]) || entry["doing"]
-      entry["tail"] = lines.last(TAIL).map { |line| Now.plain(Doing.decoded(line))[0, 300] }
-      entry["tail_note"] = "Paneyard gives no log for a #{run['backend'] || 'herdr'} job: see it in herdr." if entry["tail"].empty? && run["backend"] != "process"
+      events = Array(detail.dig("events", "events"))
+      entry["doing"] = run["kind"] == "command" ? "running its command" : Doing.line(events, entry["worktree"]) || entry["doing"]
+      entry["tail"] = events.filter_map { |event| Doing.event_text(event, entry["worktree"]) }.last(TAIL)
+      if entry["tail"].empty?
+        why = detail.dig("events", "reason")
+        entry["tail_note"] = "Paneyard has no events for this #{run['backend'] || 'herdr'} job#{": #{why}" if why}." unless run["kind"] == "command"
+      end
       reported(entry, run, detail)
     rescue Problem => error
       reported(entry.merge("tail_note" => error.message), run, {})
+    end
+
+    # The box a job's agent runs in (its name as the provider gives it), when the agent runs in one on this machine.
+    def box_of(run_id)
+      MachineRole::AgentBoxes.environment_of(run_id)&.fetch("box", nil)
+    rescue StandardError
+      nil
     end
 
     # What Paneyard's "awaiting_review" means for a job that has not ended. Once job_finished
@@ -3515,84 +3533,67 @@ module Gembani
     end
   end
 
-  # What a running job's agent is doing now, in one line, from Paneyard's rendering of its
-  # transcript: "* Name {input as JSON, maybe clipped}" (codex: "$ command"), "  -> result",
-  # the agent's text and "[...]" notes. No line says when, and a result's later lines look
-  # like text: only what follows a clipped result, or the turn's start, is taken for text.
+  # What a running job's agent is doing now, in one line, from Paneyard's structured session events (get_run's `eventsFrom`,
+  # schema 1, docs/session-events.md there): the latest tool_call or message. Nothing is read out of rendered transcript lines.
   module Doing
-    CALL = /\A\* ([A-Za-z_][\w.-]*) (\{.*)\z/
     SHOWN = 100
+    THINKING = %w[input thinking].freeze
 
-    def self.line(lines, worktree = nil)
-      doing = nil
-      result = false
-      lines.each do |raw|
-        line = raw.to_s.scrub.chomp
-        if (call = CALL.match(line))
-          doing, result = describe(call[1], call[2], worktree), false
-        elsif line.start_with?("$ ")
-          doing, result = "running `#{cut(line[2..])}`", false
-        elsif line.start_with?("* changed ")
-          doing, result = "editing #{cut(short(line.delete_prefix('* changed '), worktree))}", false
-        elsif line.start_with?("  -> ")
-          result = true
-          result = :closed if line.end_with?(" [...]")
-        elsif line.start_with?("> ") || line.match?(MachineRole::Paneyard::SESSION_LINE) || line.start_with?("[codex thread ")
-          doing, result = "thinking", :closed
-        elsif line.match?(/\A\[(turn |session process exited)/)
-          doing, result = "its turn has ended", false
-        elsif result == :closed && !line.strip.empty?
-          doing = "writing its answer"
-        elsif result && line.end_with?(" [...]")
-          result = :closed
+    # The line for the newest event that says what the agent is at, or nil when there is none.
+    def self.line(events, worktree = nil)
+      events = Array(events).select { |event| event.is_a?(Hash) }
+      found = events.reverse_each.find do |event|
+        case event["kind"]
+        when "tool_call", "message", *THINKING then true
+        when "status" then %w[turn_end exit].include?(event["state"])
         end
       end
-      doing || ("writing its answer" if lines.any? { |line| !line.to_s.strip.empty? })
-    end
-
-    def self.describe(name, input, worktree)
-      path = field(input, "file_path") || field(input, "notebook_path") || field(input, "path")
-      case name
-      when "Bash" then (command = field(input, "command")) && "running `#{cut(command)}`"
-      when "Read" then path && "reading #{cut(short(path, worktree))}"
-      when "Edit", "MultiEdit", "NotebookEdit" then path && "editing #{cut(short(path, worktree))}"
-      when "Write" then path && "writing #{cut(short(path, worktree))}"
-      when "Grep", "Glob" then (pattern = field(input, "pattern")) && "searching for #{cut(pattern)}"
-      end || "using #{name.split('__').last}"
-    end
-
-    # One string field of a call's input, which Paneyard may have clipped part way.
-    def self.field(input, name)
-      found = input.match(/"#{name}":"((?:\\.|[^"\\])*)("?)/)
       return unless found
 
-      closed = !found[2].empty?
-      text = closed ? found[1] : found[1].delete_suffix(" [...]").sub(/\\(u\h{0,3})?\z/, "")
-      value = unescape(text) { |letter| " " if "nrtbf".include?(letter) }
-      closed ? value : "#{value}…"
-    end
-
-    # A call's line with its JSON escapes read (\n and \t stay, so it stays one line).
-    def self.decoded(line)
-      line.to_s.scrub.match?(CALL) ? unescape(line.scrub) : line
-    end
-
-    def self.unescape(text)
-      text.gsub(/\\u(\h{4})|\\(.)/) do
-        code, letter = Regexp.last_match(1), Regexp.last_match(2)
-        next [ code.hex ].pack("U").scrub if code
-
-        (block_given? && yield(letter)) || ('"\\/'.include?(letter) ? letter : "\\#{letter}")
+      case found["kind"]
+      when "tool_call" then describe(found, worktree)
+      when "message" then "writing its answer"
+      when "status" then "its turn has ended"
+      else "thinking"
       end
+    end
+
+    # One short line per event that moves the work along (for `status`'s tail): nil for a result, a session note and the like.
+    def self.event_text(event, worktree = nil)
+      case event["kind"]
+      when "tool_call" then describe(event, worktree)
+      when "message" then cut(event["text"], 160)
+      when "input" then "> #{cut(event['text'], 160)}"
+      when "status" then "[#{event['state']}#{" #{event['code']}" unless event['code'].nil?}]" if %w[turn_end exit launch].include?(event["state"])
+      end
+    end
+
+    def self.describe(call, worktree)
+      name = call["name"].to_s
+      input = call["input"].is_a?(Hash) ? call["input"] : {}
+      path = input["file_path"] || input["notebook_path"] || input["path"]
+      case name
+      when "Bash", "command_execution", "local_shell", "shell"
+        command = input["command"]
+        command = command.join(" ") if command.is_a?(Array)
+        command && "running `#{cut(command)}`"
+      when "Read" then path && "reading #{cut(short(path, worktree))}"
+      when "Edit", "MultiEdit", "NotebookEdit" then path && "editing #{cut(short(path, worktree))}"
+      when "file_change"
+        changed = Array(input["changes"]).filter_map { |change| change["path"] if change.is_a?(Hash) }.first
+        changed && "editing #{cut(short(changed, worktree))}"
+      when "Write" then path && "writing #{cut(short(path, worktree))}"
+      when "Grep", "Glob" then (pattern = input["pattern"]) && "searching for #{cut(pattern)}"
+      end || "using #{name.split(/__|\./).last}"
     end
 
     def self.short(path, worktree)
-      worktree ? path.gsub("#{worktree}/", "") : path
+      worktree ? path.to_s.gsub("#{worktree}/", "") : path.to_s
     end
 
-    def self.cut(text)
+    def self.cut(text, shown = SHOWN)
       text = Now.plain(text).split.join(" ")
-      text.length > SHOWN ? "#{text[0, SHOWN - 1]}…" : text
+      text.length > shown ? "#{text[0, shown - 1]}…" : text
     end
   end
 
@@ -3611,7 +3612,7 @@ module Gembani
         view["running"].each do |job|
           said << "  #{job['workspace']}  #{job['title']}"
           time = job["state"] ? "started #{age(job['since'])} ago" : "for #{age(job['since'])}"
-          said << "    #{job['run_id']}  #{model(job)}  #{state(job)}  #{time}#{"  #{job['cost']}" if job['cost']}"
+          said << "    #{job['run_id']}  #{model(job)}  #{state(job)}  #{time}#{"  #{job['cost']}" if job['cost']}#{"  in box #{job['box']}" if job['box']}"
           said << "    now: #{job['doing']}#{"  (#{job['live']})" if job['live']}"
           said << "    #{lab_line(job)}" if job["lab"]
           job["tail"].last(tail).each { |line| said << "    | #{line[0, 160]}" }
@@ -3734,6 +3735,381 @@ module Gembani
     end
   end
 
+  # ==== AGENT VIEW BEGIN ====
+  # The agent viewer: one implementation of how a session's structured events are shown, for every page that shows one (a page
+  # served from this program, a page served from a server). Plain browser JavaScript and CSS, no build, no dependency. This block is
+  # self-contained Ruby (two String constants and a number, no reference to anything outside it): a program holding this file's
+  # text can cut the lines between the BEGIN and END marker comments, eval them and serve AgentView::SCRIPT and AgentView::STYLE,
+  # or read each heredoc's body as it stands (it is not indented, so the bytes are the file's).
+  #
+  # Contract (VIEW_VERSION 1). The script defines one global, `AgentView`:
+  #
+  #   AgentView.mount(element, options) -> view
+  #     element   an empty DOM element the view fills (it sets its class and children; nothing else on the page is touched).
+  #     options
+  #       eventsUrl  (required) a URL, relative or absolute, that answers Paneyard's `get_run` `events` shape for `from=<n>` (the view
+  #                  adds `from` to the query: `?from=` or `&from=`). Answer: JSON
+  #                    { "schema": 1, "from": n, "next": m, "events": [ ... ], "exited": bool, "source": string|null, "reason": string }
+  #                  `next` is where the next read starts; the view pages by it (an empty `events` is the end for now). `exited` true:
+  #                  the session is over and the view stops asking. `source` null with a `reason` and no events: not available.
+  #                  An event is { "seq", "at" (time or null), "kind" } plus its kind's fields: message {text}, thinking {text},
+  #                  input {text}, tool_call {id, name, input}, tool_result {id, ok (true|false|null), text, code}, status {state:
+  #                  launch {attempt} | session {session, model} | turn_end {usage {input, output, cached, created}, cost, result,
+  #                  text, code} | exit {code}}, note {topic, text}; `clipped` {field: full size} says a field was cut. A kind or
+  #                  field it does not know is shown as a plain line or ignored, never an error. A body with an `error` string is
+  #                  shown as a failure to read.
+  #       rawUrl     a URL of the raw transcript, shown as a link (opens in a new tab); none: no link.
+  #       headers    an object of request headers sent with each read (default none).
+  #       interval   milliseconds between reads while it is active, visible and not ended (default 3000); 0: read only when asked.
+  #       active     whether it reads at all now (default true). setActive(false) stops it, (true) reads at once.
+  #       label      a line of text shown under the head (for example where the session ran).
+  #       fetch      a function with fetch's signature, used for the reads (default the page's own).
+  #   view.refresh()       read now (pages until caught up); returns a promise.
+  #   view.setActive(on)   start or stop reading; a view not active, or whose page is hidden, makes no request.
+  #   view.destroy()       stop for good; the element is emptied.
+  #   view.state()         { status, next, events }, status one of loading, empty, unavailable, error, running, ended.
+  #
+  # It shows: the agent's messages as readable text in order; what the session was told (input) apart from them; a run of
+  # consecutive tool calls and results folded into one line that opens to each call with its result paired by id (long results
+  # clipped, the size said), failed calls visible without opening; status events as thin markers with their time; and the states
+  # loading, no events yet, not available (with the reason), could not read, running and ended. Everything is set as text, never
+  # as markup. Pure functions for tests: AgentView.pure = { groupEvents, summarize, phrase, clipText }. Under Node the script
+  # is also `module.exports`.
+  module AgentView
+    VIEW_VERSION = 1
+
+    SCRIPT = <<'AGENT_VIEW_SCRIPT'
+(function (root) {
+"use strict";
+const VIEW_VERSION = 1;
+const RESULT_SHOWN = 2000, INPUT_SHOWN = 1500, TOLD_OPEN = 300, PAGES_PER_READ = 20;
+
+const str = (value) => value === null || value === undefined ? "" : typeof value === "string" ? value : JSON.stringify(value);
+const thousands = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+const plural = (n, one, many) => n + " " + (n === 1 ? one : many || one + "s");
+function cut(text, max) {
+  const flat = str(text).replace(/\s+/g, " ").trim();
+  return flat.length > max ? flat.slice(0, max - 1) + "\u2026" : flat;
+}
+// The text to show of a long one, and a sentence saying how much is not shown (null when all is).
+function clipText(text, max) {
+  const whole = str(text);
+  if (whole.length <= max) return {shown: whole, note: null, size: whole.length};
+  return {shown: whole.slice(0, max), size: whole.length, note: "\u2026 " + thousands(whole.length - max) + " more characters not shown (" + thousands(whole.length) + " in all)"};
+}
+function tokens(n) { return n >= 1000 ? (n / 1000).toFixed(1) + "k" : String(n); }
+function time(at) {
+  const when = at ? new Date(at) : null;
+  return when && !isNaN(when.getTime()) ? when.toLocaleTimeString() : "";
+}
+
+// ---- what a call is, in words ------------------------------------------------------------------------------------------------
+const KINDS = {Read: "read", NotebookRead: "read", Edit: "edit", MultiEdit: "edit", NotebookEdit: "edit", file_change: "edit", Write: "write",
+  Bash: "run", command_execution: "run", local_shell: "run", shell: "run", Grep: "search", Glob: "search", WebSearch: "search",
+  WebFetch: "fetch", Task: "delegate", Agent: "delegate", TodoWrite: "plan"};
+function kindOf(name) {
+  const known = KINDS[name];
+  if (known) return known;
+  return /^mcp__|\./.test(str(name)) ? "tool" : "other";
+}
+const last = (name) => str(name).split(/__|\./).pop() || str(name);
+function phrase(call) {
+  const name = str(call.name), input = call.input && typeof call.input === "object" ? call.input : {};
+  const path = input.file_path || input.notebook_path || input.path;
+  switch (kindOf(name)) {
+    case "read": return path ? "read " + cut(path, 100) : "read a file";
+    case "write": return path ? "wrote " + cut(path, 100) : "wrote a file";
+    case "edit": {
+      if (path) return "edited " + cut(path, 100);
+      const paths = Array.isArray(input.changes) ? input.changes.map((c) => c && c.path).filter(Boolean) : [];
+      return paths.length ? "edited " + cut(paths.join(", "), 100) : "edited files";
+    }
+    case "run": return input.command ? "ran `" + cut(Array.isArray(input.command) ? input.command.join(" ") : input.command, 100) + "`" : "ran a command";
+    case "search": return input.pattern || input.query ? "searched for " + cut(input.pattern || input.query, 80) : "searched";
+    case "fetch": return input.url ? "fetched " + cut(input.url, 100) : "fetched a page";
+    case "delegate": return input.description ? "handed off: " + cut(input.description, 100) : "handed off a task";
+    case "plan": return "updated its plan";
+    default: return "used " + last(name);
+  }
+}
+// "12 tool calls: read 5 files, ran 3 commands, ..." for the items of a run (a thought is not a call).
+function summarize(items) {
+  const calls = items.filter((item) => item.call || item.result), count = {};
+  for (const item of calls) { const kind = item.call ? kindOf(item.call.name) : "other"; count[kind] = (count[kind] || 0) + 1; }
+  const parts = [];
+  const say = (kind, make) => { if (count[kind]) parts.push(make(count[kind])); };
+  say("read", (n) => "read " + plural(n, "file"));
+  say("edit", (n) => "edited " + plural(n, "file"));
+  say("write", (n) => "wrote " + plural(n, "file"));
+  say("run", (n) => "ran " + plural(n, "command"));
+  say("search", (n) => "searched " + plural(n, "time"));
+  say("fetch", (n) => "fetched " + plural(n, "page"));
+  say("delegate", (n) => "handed off " + plural(n, "task"));
+  say("plan", (n) => "updated its plan" + (n > 1 ? " " + n + " times" : ""));
+  const rest = (count.tool || 0) + (count.other || 0);
+  if (rest) parts.push("used " + plural(rest, "other tool"));
+  const thoughts = items.length - calls.length;
+  if (thoughts) parts.push(plural(thoughts, "thought"));
+  return plural(calls.length, "tool call") + (parts.length ? ": " + parts.join(", ") : "");
+}
+const failed = (item) => !!(item.result && item.result.ok === false);
+
+// ---- events into blocks ------------------------------------------------------------------------------------------------------
+// A model is { blocks, byId }. A block is { type, event } (message, input, thinking, status, note, other) or
+// { type: "tools", items } where an item is { call, result } or { thought }. addEvents adds events in order and returns the
+// indexes of the blocks it made or changed.
+function newModel() { return {blocks: [], byId: new Map()}; }
+function addEvents(model, events) {
+  const touched = new Set();
+  const add = (block) => { block.index = model.blocks.length; model.blocks.push(block); touched.add(block.index); return block; };
+  const run = () => {
+    const tail = model.blocks[model.blocks.length - 1];
+    return tail && tail.type === "tools" ? tail : add({type: "tools", items: []});
+  };
+  for (const event of events) {
+    switch (event && event.kind) {
+      case "tool_call": {
+        const block = run(), item = {call: event, result: null, block};
+        block.items.push(item);
+        if (event.id !== null && event.id !== undefined) model.byId.set(event.id, item);
+        touched.add(block.index);
+        break;
+      }
+      case "tool_result": {
+        const item = model.byId.get(event.id);
+        if (item && !item.result) { item.result = event; touched.add(item.block.index); break; }
+        const block = run();
+        block.items.push({call: null, result: event, block});
+        touched.add(block.index);
+        break;
+      }
+      case "thinking": {
+        const tail = model.blocks[model.blocks.length - 1];
+        if (tail && tail.type === "tools") { tail.items.push({thought: event, block: tail}); touched.add(tail.index); } else add({type: "thinking", event});
+        break;
+      }
+      case "message": case "input": case "status": case "note": add({type: event.kind, event}); break;
+      default: add({type: "other", event: event || {}});
+    }
+  }
+  return [...touched].sort((a, b) => a - b);
+}
+function groupEvents(events) { const model = newModel(); addEvents(model, events); return model.blocks; }
+
+// ---- DOM -----------------------------------------------------------------------------------------------------------------------
+function h(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(attrs || {})) if (value !== null && value !== undefined && value !== false) node.setAttribute(name, value === true ? "" : value);
+  for (const child of children) if (child !== null && child !== undefined && child !== false) node.append(typeof child === "object" ? child : document.createTextNode(String(child)));
+  return node;
+}
+function clippedNote(event, field) {
+  const size = event.clipped && event.clipped[field];
+  return size ? h("div", {class: "av-dim"}, "Paneyard cut this " + field + " short; it was " + thousands(size) + " characters in all.") : null;
+}
+function textBlock(text, max, klass) {
+  const clip = clipText(text, max);
+  return [h("pre", {class: klass || "av-pre"}, clip.shown), clip.note ? h("div", {class: "av-dim"}, clip.note) : null];
+}
+function statusText(event) {
+  const usage = event.usage || {};
+  switch (event.state) {
+    case "launch": return "attempt " + (event.attempt || "?") + " started";
+    case "session": return "session started" + (event.model ? " (" + event.model + ")" : "");
+    case "turn_end": {
+      const facts = [];
+      if (usage.input !== undefined || usage.output !== undefined) facts.push(tokens(usage.input || 0) + " in, " + tokens(usage.output || 0) + " out");
+      if (typeof event.cost === "number") facts.push("$" + event.cost.toFixed(2));
+      if (event.result && event.result !== "success" && event.result !== "task_complete") facts.push(event.result);
+      if (event.code !== undefined && event.code !== null && event.code !== 0) facts.push("exit " + event.code);
+      return "turn ended" + (facts.length ? " \u00b7 " + facts.join(" \u00b7 ") : "") + (event.text ? " \u00b7 " + cut(event.text, 200) : "");
+    }
+    case "exit": return "exited" + (event.code !== undefined && event.code !== null ? " with code " + event.code : "");
+    default: return "status: " + str(event.state);
+  }
+}
+function renderItem(item, open) {
+  if (item.thought) return h("li", {class: "av-item av-thought"}, h("details", null, h("summary", null, "thinking"), h("div", {class: "av-pre"}, str(item.thought.text))));
+  const call = item.call, result = item.result, bad = failed(item);
+  const mark = bad ? "\u2717" : result ? "\u2713" : "\u2026";
+  const head = call ? phrase(call) : "a result with no call seen";
+  const summary = h("summary", null, h("span", {class: bad ? "av-bad" : "av-dim", "aria-label": bad ? "failed" : result ? "done" : "running"}, mark), " ", head,
+    call ? h("span", {class: "av-dim"}, " (" + str(call.name) + ")") : null);
+  const body = [];
+  if (call) {
+    const input = typeof call.input === "string" ? call.input : JSON.stringify(call.input, null, 2);
+    body.push(h("div", {class: "av-label"}, "input"), ...textBlock(input, INPUT_SHOWN), clippedNote(call, "input"));
+  }
+  if (result) {
+    const code = result.code !== undefined && result.code !== null ? ", exit code " + result.code : "";
+    body.push(h("div", {class: "av-label"}, (result.ok === false ? "error result" : "result") + code), ...textBlock(result.text, RESULT_SHOWN), clippedNote(result, "text"));
+  } else if (call) body.push(h("div", {class: "av-dim"}, "No result yet."));
+  return h("li", {class: "av-item"}, h("details", open ? {open: true} : null, summary, ...body));
+}
+function renderTools(block, before) {
+  const wasOpen = before ? before.querySelector("details.av-run").open : false;
+  const itemsOpen = before ? [...before.querySelectorAll("details.av-item-d")].map((d) => d.open) : [];
+  const bad = block.items.filter(failed);
+  const summary = h("summary", null, summarize(block.items), bad.length ? h("span", {class: "av-bad"}, " \u00b7 " + bad.length + " failed") : null);
+  const list = h("ol", {class: "av-items"}, ...block.items.map((item, i) => {
+    const node = renderItem(item, itemsOpen[i]);
+    const details = node.querySelector("details");
+    if (details) details.classList.add("av-item-d");
+    return node;
+  }));
+  const run = h("details", {class: "av-run"}, summary, list);
+  run.open = wasOpen;
+  const errors = bad.length ? h("ul", {class: "av-errors"}, ...bad.map((item) => h("li", null, h("span", {class: "av-bad"}, "\u2717 "), item.call ? phrase(item.call) : "a call",
+    ": " + cut(item.result.text, 200)))) : null;
+  return h("div", {class: "av-tools"}, run, errors);
+}
+function renderBlock(block, before) {
+  const event = block.event;
+  switch (block.type) {
+    case "tools": return renderTools(block, before);
+    case "message": return h("div", {class: "av-msg"}, str(event.text), clippedNote(event, "text"));
+    case "input": {
+      const text = str(event.text), small = text.length <= TOLD_OPEN && text.split("\n").length <= 4;
+      const details = h("details", {class: "av-input"}, h("summary", null, h("span", {class: "av-label"}, "Told"), " " + cut(text, 120)), ...textBlock(text, INPUT_SHOWN), clippedNote(event, "text"));
+      details.open = before ? before.open : small;
+      return details;
+    }
+    case "thinking": return h("details", {class: "av-think"}, h("summary", null, "thinking"), h("div", {class: "av-pre"}, str(event.text)));
+    case "status": return h("div", {class: "av-status"}, statusText(event), event.at ? h("span", {class: "av-dim"}, " \u00b7 " + time(event.at)) : null);
+    case "note": {
+      const error = /fail|error/.test(str(event.topic));
+      return h("div", {class: "av-note" + (error ? " av-bad" : "")}, str(event.topic) + ": " + cut(event.text, 600));
+    }
+    default: return h("div", {class: "av-note"}, "(" + str(event.kind) + " event)");
+  }
+}
+
+function mount(element, options) {
+  options = options || {};
+  if (!options.eventsUrl) throw new Error("AgentView.mount needs eventsUrl");
+  const get = options.fetch || ((...args) => root.fetch(...args));
+  const interval = options.interval === undefined ? 3000 : options.interval;
+  const model = newModel(), nodes = [];
+  const view = {status: "loading", next: 0, count: 0, active: options.active !== false, busy: false, timer: null, dead: false, follow: true, reason: "", problem: ""};
+  element.replaceChildren();
+  element.classList.add("av");
+  const state = h("span", {class: "av-state", role: "status"}, "Loading\u2026");
+  const reload = h("button", {type: "button", class: "av-btn"}, "refresh");
+  const raw = options.rawUrl ? h("a", {class: "av-btn", href: options.rawUrl, target: "_blank", rel: "noreferrer"}, "raw transcript") : null;
+  const jump = h("button", {type: "button", class: "av-btn"}, "jump to the end");
+  jump.hidden = true;
+  const head = h("div", {class: "av-head"}, state, " ", reload, " ", raw, " ", jump);
+  const label = options.label ? h("div", {class: "av-dim av-label-line"}, options.label) : null;
+  const list = h("div", {class: "av-list", role: "log", "aria-label": "Agent session", tabindex: "0"});
+  const end = h("div", {class: "av-status av-end"}, "Ended.");
+  end.hidden = true;
+  element.append(head, ...(label ? [label] : []), list, end);
+  list.addEventListener("scroll", () => { view.follow = list.scrollHeight - list.scrollTop - list.clientHeight < 8; jump.hidden = view.follow; });
+  jump.addEventListener("click", () => { view.follow = true; jump.hidden = true; list.scrollTop = list.scrollHeight; });
+  reload.addEventListener("click", () => view.refresh());
+
+  function show() {
+    const word = {loading: "Loading\u2026", empty: "No events yet.", unavailable: "Not available: " + view.reason, running: "Running", ended: "Ended",
+      error: "Could not read events: " + view.problem}[view.status];
+    state.textContent = word + (view.status === "running" || view.status === "ended" ? " \u00b7 " + plural(view.count, "event") : "");
+    state.classList.toggle("av-bad", view.status === "error");
+    end.hidden = view.status !== "ended";
+  }
+  function draw(touched) {
+    for (const index of touched) {
+      const block = model.blocks[index], node = renderBlock(block, nodes[index]);
+      if (nodes[index]) nodes[index].replaceWith(node); else list.append(node);
+      nodes[index] = node;
+    }
+    if (touched.length && view.follow) list.scrollTop = list.scrollHeight;
+  }
+  function settle() {
+    clearTimeout(view.timer);
+    view.timer = null;
+    if (view.dead || !view.active || !interval || view.status === "ended" || (root.document && root.document.hidden)) return;
+    view.timer = setTimeout(() => view.refresh(), interval);
+  }
+  view.refresh = async function () {
+    if (view.busy || view.dead) return;
+    view.busy = true;
+    try {
+      for (let page = 0; page < PAGES_PER_READ; page++) {
+        const url = options.eventsUrl + (options.eventsUrl.includes("?") ? "&" : "?") + "from=" + view.next;
+        const answer = await get(url, {headers: options.headers || {}});
+        const said = await answer.json();
+        if (view.dead) return;
+        if (said.error) throw new Error(said.error);
+        const events = Array.isArray(said.events) ? said.events : [];
+        if (events.length) {
+          view.count += events.length;
+          draw(addEvents(model, events));
+        }
+        view.next = typeof said.next === "number" ? said.next : view.next + events.length;
+        view.reason = said.reason || "no reason given";
+        view.problem = "";
+        view.status = said.exited ? "ended" : view.count ? "running" : said.source === null ? "unavailable" : "empty";
+        if (view.count && said.exited) view.status = "ended";
+        if (!events.length) break;
+      }
+    } catch (error) {
+      view.problem = error.message;
+      view.status = "error";
+    } finally {
+      view.busy = false;
+      if (!view.dead) { show(); settle(); }
+    }
+  };
+  view.setActive = function (on) {
+    view.active = !!on;
+    if (view.active) view.refresh(); else settle();
+  };
+  view.destroy = function () {
+    view.dead = true;
+    clearTimeout(view.timer);
+    if (root.document) root.document.removeEventListener("visibilitychange", onVisible);
+    element.replaceChildren();
+  };
+  view.state = () => ({status: view.status, next: view.next, events: view.count});
+  const onVisible = () => { if (root.document.hidden) settle(); else if (view.active && view.status !== "ended") view.refresh(); };
+  if (root.document) root.document.addEventListener("visibilitychange", onVisible);
+  show();
+  if (view.active && !(root.document && root.document.hidden)) view.refresh();
+  return view;
+}
+
+const api = {VIEW_VERSION, mount, pure: {groupEvents, addEvents, newModel, summarize, phrase, clipText, kindOf, statusText}};
+root.AgentView = api;
+if (typeof module === "object" && module.exports) module.exports = api;
+})(typeof window !== "undefined" ? window : globalThis);
+AGENT_VIEW_SCRIPT
+
+    STYLE = <<'AGENT_VIEW_STYLE'
+.av { font: 14px/1.5 system-ui, sans-serif; max-width: 100%; min-width: 0; overflow-wrap: anywhere; }
+.av-head { display: flex; flex-wrap: wrap; gap: .3rem .6rem; align-items: center; padding: .25rem 0; }
+.av-btn { font: inherit; font-size: 12px; cursor: pointer; }
+.av-dim { opacity: .7; font-size: 12px; }
+.av-bad { color: #c0392b; }
+.av-list { max-height: 70vh; overflow: auto; padding: .2rem .4rem .2rem 0; }
+.av-list:focus-visible, .av summary:focus-visible, .av-btn:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+.av-msg { font-size: 15px; line-height: 1.55; white-space: pre-wrap; margin: .7rem 0; }
+.av-input { border-left: 3px solid #8886; padding-left: .6rem; margin: .7rem 0; background: #8881; }
+.av-input summary, .av-think summary, .av-run > summary, .av-item summary { cursor: pointer; }
+.av-label { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; opacity: .7; }
+.av-think { opacity: .7; font-size: 13px; margin: .3rem 0; }
+.av-tools { margin: .4rem 0; font-size: 13px; }
+.av-run > summary { opacity: .85; }
+.av-items { list-style: none; margin: .2rem 0 0; padding: 0 0 0 .8rem; border-left: 2px solid #8884; }
+.av-item { margin: .15rem 0; }
+.av-errors { list-style: none; margin: .2rem 0 0; padding: 0 0 0 .8rem; }
+.av-pre { font: 12px/1.4 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; margin: .2rem 0; padding: .3rem; background: #8881; max-height: 20rem; overflow: auto; }
+pre.av-pre { margin: .2rem 0; }
+.av-status { font-size: 12px; opacity: .7; border-top: 1px solid #8884; margin: .5rem 0; padding-top: .1rem; }
+.av-note { font-size: 12px; margin: .3rem 0; }
+@media (max-width: 40rem) { .av-msg { font-size: 16px; } .av-list { max-height: 60vh; } }
+AGENT_VIEW_STYLE
+  end
+  # ==== AGENT VIEW END ====
+
   # `gembani dashboard`: the same view as a page, served on 127.0.0.1 unless told otherwise,
   # for as long as the command runs. The address carries a key made for this run: without it,
   # and without an accepted Host (a web page elsewhere cannot borrow the name), nothing is
@@ -3749,9 +4125,9 @@ module Gembani
     REFRESH = 3
     LAB_REFRESH = 15
     WATCHED = 30 # nothing is read once no page has asked for this long
-    # A running job's log as read so far: its lines from `base` (Paneyard's first position, 0 unless it cut the start) on,
-    # and the position after the last. Kept until the job leaves the Running list.
-    Kept = Struct.new(:lines, :base, :next_at)
+    # What the page asks for a run: Paneyard's events from a position (one get_run, at most 500 events) and its raw lines likewise.
+    # Nothing of either is kept here: a run's per-run state on this side is its doing line alone (Now's cache, one entry per running job).
+    RAW_PAGES = 20 # the raw text is read at most this many pages (10,000 lines) at once
 
     attr_reader :url
 
@@ -3771,8 +4147,6 @@ module Gembani
       @exact += [ "#{shown}:#{@port}", "#{Socket.gethostname.downcase}:#{@port}" ] unless self.class.loopback?(bind)
       @lock = Mutex.new
       @lab_lock = Mutex.new
-      @logs = {}
-      @log_lock = Mutex.new
       @asked = Time.now
     end
 
@@ -3816,8 +4190,6 @@ module Gembani
         @view = @now.collect unless @view && Time.now - Time.parse(@view["at"]) < REFRESH - 1
         @view
       end
-      running = found["running"].map { |job| job["run_id"] }
-      @log_lock.synchronize { @logs.select! { |run_id, _| running.include?(run_id) } }
       Now.join(found, @lab_lock.synchronize { @lab_view })
     end
 
@@ -3856,10 +4228,12 @@ module Gembani
       case [ method, target.path ]
       when [ "GET", "/" ]
         nonce = SecureRandom.hex(12)
-        [ 200, "text/html", PAGE.gsub("NONCE", nonce).gsub("TITLE_SUFFIX", Gembani.instance ? " (instance #{Gembani.instance})" : ""), "Content-Security-Policy: default-src 'none'; script-src 'nonce-#{nonce}'; " \
+        page = PAGE.gsub("VIEW_STYLE_HERE") { AgentView::STYLE }.gsub("VIEW_SCRIPT_HERE") { AgentView::SCRIPT }
+        [ 200, "text/html", page.gsub("NONCE", nonce).gsub("TITLE_SUFFIX", Gembani.instance ? " (instance #{Gembani.instance})" : ""), "Content-Security-Policy: default-src 'none'; script-src 'nonce-#{nonce}'; " \
           "style-src 'nonce-#{nonce}'; connect-src 'self'; frame-ancestors 'none'\r\n" ]
       when [ "GET", "/data" ] then [ 200, "application/json", JSON.generate(view) ]
-      when [ "GET", "/log" ] then [ 200, "application/json", JSON.generate(log(URI.decode_www_form(target.query.to_s).to_h)) ]
+      when [ "GET", "/events" ] then [ 200, "application/json", JSON.generate(events(URI.decode_www_form(target.query.to_s).to_h)) ]
+      when [ "GET", "/raw" ] then raw(URI.decode_www_form(target.query.to_s).to_h)
       when [ "POST", "/cancel" ], [ "POST", "/attach" ]
         # A header a page elsewhere cannot send without asking first (which is refused).
         return refused(403, "no key header") unless headers["x-gembani-key"] == @key
@@ -3910,42 +4284,61 @@ module Gembani
       { "opened" => Attach.open(command), "command" => Shellwords.join(command) }
     end
 
-    # A running job's log from the position the page has (0: its start). What Paneyard has
-    # past the kept lines is read here, to its end, so each read takes only what is new; the
-    # answer is the lines from that position on, and the position after them. `none`: Paneyard
-    # gives no transcript (a herdr job); `cut`: how many lines Paneyard left out at the start.
-    def log(query)
+    # A run the page may ask about: one on its Running list or its Finished list, as Paneyard has it now.
+    def known(query)
       run_id = query["run"].to_s
-      raise Problem, "from is a position in the log." unless query["from"].to_s.match?(/\A\d{1,12}\z/)
+      shown = view
+      found = (shown["running"] + shown["finished"]).find { |job| job["run_id"] == run_id }
+      raise Problem, "#{run_id} is not running or lately finished on this machine." unless found
 
-      job = view["running"].find { |found| found["run_id"] == run_id }
-      raise Problem, "#{run_id} is not running on this machine." unless job
-
-      from = query["from"].to_i
-      @log_lock.synchronize do
-        kept = (@logs[run_id] ||= Kept.new([], nil, 0))
-        read_log(job, kept)
-        base = kept.base || 0
-        start = [ from - base, 0 ].max
-        { "from" => base + start, "next" => kept.next_at, "lines" => kept.lines.drop(start),
-          "cut" => (base.positive? ? base : nil), "none" => kept.base.nil? }
-      end
+      found
     end
 
-    # Paneyard's transcript from where the kept lines end, page by page (500 at most each), until
-    # it has no more. Each line as the terminal shows it: escapes and control characters cleaned, not cut.
-    def read_log(job, kept)
-      loop do
-        transcript = @paneyard.call("get_run", "runId" => job["run_id"], "workspace" => job["workspace"],
-          "transcriptFrom" => kept.next_at)["transcript"]
-        return unless transcript
+    def position(query)
+      raise Problem, "from is a position: a number." unless query["from"].to_s.match?(/\A\d{1,12}\z/)
 
-        kept.base ||= transcript["from"].to_i
-        lines = Array(transcript["lines"])
-        kept.lines.concat(lines.map { |line| Now.plain(Doing.decoded(line)) })
-        kept.next_at = transcript["next"].to_i
-        return if lines.empty?
+      query["from"].to_i
+    end
+
+    # Paneyard's events for a run, as it answers them (`events` of get_run: schema, from, next, events, exited, source ...), from the
+    # position asked: running or finished. One call, at most 500 events; the viewer pages by `next`.
+    def events(query)
+      job = known(query)
+      from = position(query)
+      found = @paneyard.call("get_run", "runId" => job["run_id"], "workspace" => job["workspace"], "eventsFrom" => from)["events"]
+      found || { "schema" => 1, "from" => from, "next" => from, "events" => [], "exited" => false, "source" => nil,
+                 "reason" => "this Paneyard gives no session events (it is older than this #{PROGRAM})" }
+    end
+
+    # The raw rendered transcript lines of a run, running or finished, each as the terminal shows it (escapes and control characters
+    # cleaned, not cut): { from, next, lines, exited }. `format=text` answers the lines as plain text, up to RAW_PAGES pages from `from`.
+    def raw(query)
+      job = known(query)
+      from = position(query)
+      pages = query["format"] == "text" ? RAW_PAGES : 1
+      lines = []
+      first = nil
+      last = from
+      exited = false
+      more = false
+      pages.times do |page|
+        transcript = @paneyard.call("get_run", "runId" => job["run_id"], "workspace" => job["workspace"], "transcriptFrom" => last)["transcript"]
+        break unless transcript
+
+        first ||= transcript["from"].to_i
+        found = Array(transcript["lines"]).map { |line| Now.plain(line) }
+        lines.concat(found)
+        last = transcript["next"].to_i
+        exited = transcript["exited"] == true
+        break if found.empty?
+
+        more = page == pages - 1
       end
+      return [ 200, "application/json", JSON.generate("from" => first || from, "next" => last, "lines" => lines, "exited" => exited, "none" => first.nil?) ] unless query["format"] == "text"
+
+      text = first.nil? ? "Paneyard gives no raw transcript for this run.\n" : lines.map { |line| "#{line}\n" }.join
+      text += "[more lines follow: ask again from #{last}]\n" if more
+      [ 200, "text/plain", text ]
     end
   end
 
@@ -3999,61 +4392,27 @@ module Gembani
         h1 { font-size: 1.2rem; } h2 { font-size: 1rem; margin: 1.4rem 0 .4rem; }
         .job { border: 1px solid var(--line); border-radius: 6px; padding: .5rem .7rem; margin: .5rem 0; }
         .dim { opacity: .7; } .problem { color: #c0392b; }
-        pre { font-size: 12px; height: 60vh; overflow: auto; background: #8881; padding: .5rem; white-space: pre-wrap; word-break: break-word; }
         button { margin-right: .4rem; } table { border-collapse: collapse; } td { padding: .15rem .8rem .15rem 0; vertical-align: top; }
         meter { width: 10rem; vertical-align: middle; }
+        .row { border: 1px solid var(--line); border-radius: 6px; margin: .3rem 0; }
+        .row > summary { display: grid; grid-template-columns: minmax(7rem, 2fr) minmax(4rem, 1fr) minmax(8rem, 3fr) 4rem 4.5rem 6rem; gap: .2rem .6rem; padding: .35rem .6rem; cursor: pointer; align-items: baseline; }
+        .row > summary > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .row > summary:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+        .rowbody { padding: 0 .7rem .6rem; }
+        @media (max-width: 40rem) { .row > summary { grid-template-columns: 1fr 1fr; } .row > summary .doing { grid-column: 1 / -1; white-space: normal; } }
+      VIEW_STYLE_HERE
       </style></head>
-      <body><h1>This machineTITLE_SUFFIX</h1><p id="status" class="dim">Reading...</p><p id="told"></p><div id="view"><div id="top"></div><div id="running"></div><div id="bottom"></div></div>
+      <body><h1>This machineTITLE_SUFFIX</h1><p id="status" class="dim">Reading...</p><p id="told"></p><div id="view"><div id="top"></div><div id="running"></div><div id="bottom"></div><h2 id="donehead" hidden>Finished lately</h2><div id="done"></div><div id="rest"></div></div>
+      <script nonce="NONCE">
+      VIEW_SCRIPT_HERE
+      </script>
       <script nonce="NONCE">
       "use strict";
       const key = new URLSearchParams(location.search).get("key");
-      // Kept between refreshes: a running job's box and its log (the element the operator scrolls,
-      // selects text in and folds), so a refresh only adds the lines the log does not have yet.
-      const boxes = new Map(), logs = new Map();
+      // Kept between refreshes: each job's row (running or finished), made once, so what the operator opened stays open and
+      // a refresh only sets its text. An open row's viewer reads its own events; a closed one asks for none.
+      const rows = new Map();
       const kids = (...nodes) => nodes.filter((node) => node !== null && node !== undefined);
-      // A log is open until the operator folds it; it follows its end until scrolled up from it.
-      function logOf(runId) {
-        if (logs.has(runId)) return logs.get(runId);
-        const status = el("div", {class: "dim"}), cut = el("div", {class: "dim"}), failed = el("div", {class: "problem"});
-        const pre = el("pre", null), jump = el("button", {type: "button"}, "jump to the end");
-        cut.hidden = failed.hidden = jump.hidden = true;
-        const details = el("details", null, el("summary", {class: "dim"}, "log"), status, cut, failed, pre, jump);
-        details.open = true;
-        const log = {runId, next: 0, busy: false, follow: true, details, status, cut, failed, pre, jump};
-        pre.addEventListener("scroll", () => {
-          log.follow = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 8;
-          jump.hidden = log.follow;
-        });
-        jump.addEventListener("click", () => { log.follow = true; jump.hidden = true; pre.scrollTop = pre.scrollHeight; });
-        details.addEventListener("toggle", () => { if (details.open && log.follow) pre.scrollTop = pre.scrollHeight; });
-        logs.set(runId, log);
-        return log;
-      }
-      // Asks for the lines from the log's position on, and adds them at its end.
-      async function readLog(runId) {
-        const log = logs.get(runId);
-        if (!log || log.busy || !log.details.open) return;
-        log.busy = true;
-        try {
-          const answer = await fetch("/log?run=" + encodeURIComponent(runId) + "&from=" + log.next, {headers: {"X-Gembani-Key": key}});
-          const said = await answer.json();
-          if (said.error) throw new Error(said.error);
-          log.failed.hidden = true;
-          log.cut.hidden = !said.cut;
-          log.cut.textContent = said.cut ? "Paneyard cut the start of this log: its first " + said.cut + " lines are not in it." : "";
-          log.pre.hidden = said.none;
-          if (said.lines.length) {
-            log.pre.append(document.createTextNode(said.lines.map((line) => line + "\n").join("")));
-            if (log.follow) log.pre.scrollTop = log.pre.scrollHeight;
-          }
-          log.next = said.next;
-        } catch (error) {
-          log.failed.textContent = "This log could not be read: " + error.message;
-          log.failed.hidden = false;
-        } finally {
-          log.busy = false;
-        }
-      }
       function el(tag, attrs, ...children) {
         const node = document.createElement(tag);
         for (const [name, value] of Object.entries(attrs || {})) node.setAttribute(name, value);
@@ -4102,27 +4461,63 @@ module Gembani
           el("div", null, job.reason), el("div", {class: "dim"}, facts.filter(Boolean).join("  \u00b7  ")), labLine(job),
           el("div", null, job.cancel ? button("cancel", job, true) : null));
       }
-      // A running job's box is made once and then only its text is set, so its log stays as it was.
-      function runningBox(job) {
-        let box = boxes.get(job.run_id);
-        if (!box) {
-          const log = logOf(job.run_id);
-          const parts = {head: el("div"), doing: el("div"), facts: el("div", {class: "dim"}), lab: el("div"),
-            note: el("div", {class: "dim"}), actions: el("div"), log};
-          parts.node = el("div", {class: "job"}, parts.head, parts.doing, parts.facts, parts.lab, log.details, parts.note, parts.actions);
-          boxes.set(job.run_id, box = parts);
+      // A job's row: one line (title, workspace, what it is doing, age, cost, state) that opens to its facts, buttons and viewer.
+      function rowOf(kind, job) {
+        const id = kind + ":" + job.run_id;
+        let row = rows.get(id);
+        if (!row) {
+          row = {kind, cells: [el("strong"), el("span", {class: "dim"}), el("span", {class: "doing"}), el("span", {class: "dim"}), el("span", {class: "dim"}), el("span", {class: "dim"})],
+            facts: el("div", {class: "dim"}), lab: el("div"), note: el("div", {class: "dim"}), actions: el("div"), viewer: el("div"), view: null};
+          row.node = el("details", {class: "row"}, el("summary", null, ...row.cells), el("div", {class: "rowbody"}, row.facts, row.lab, row.note, row.actions, row.viewer));
+          row.node.addEventListener("toggle", () => opened(row));
+          rows.set(id, row);
         }
-        box.head.replaceChildren(el("strong", null, job.title || job.run_id), " " + job.workspace);
-        box.doing.textContent = job.doing;
-        box.facts.textContent = [job.run_id, [job.driver, job.model].filter(Boolean).join("/"),
-          job.state ? "started " + ago(job.since) + " ago" : (job.agent_status || (job.status === "launching" ? "starting" : "running")) + " for " + ago(job.since),
-          job.cost, job.live].filter(Boolean).join("  \u00b7  ");
-        box.lab.replaceChildren(...kids(labLine(job)));
-        box.note.textContent = job.tail_note || "";
-        box.note.hidden = !job.tail_note;
-        box.log.status.textContent = "Paneyard status: " + job.status;
-        box.actions.replaceChildren(...kids(job.attach ? button("attach", job, false) : null, job.cancel ? button("cancel", job, false) : null));
-        return box.node;
+        row.job = job;
+        return row;
+      }
+      // Opening a row makes its viewer (reading events from Paneyard through this page's server); closing it stops the reads.
+      function opened(row) {
+        if (row.node.open && !row.view) {
+          const run = encodeURIComponent(row.job.run_id);
+          row.view = AgentView.mount(row.viewer, {eventsUrl: "/events?run=" + run, rawUrl: "/raw?format=text&from=0&run=" + run + "&key=" + encodeURIComponent(key),
+            headers: {"X-Gembani-Key": key}, label: row.job.box ? "Its agent ran in box " + row.job.box + "." : null});
+        } else if (row.view) row.view.setActive(row.node.open);
+      }
+      function runningRow(job) {
+        const row = rowOf("running", job), c = row.cells;
+        c[0].textContent = job.title || job.run_id;
+        c[1].textContent = job.workspace;
+        c[2].textContent = job.doing;
+        c[3].textContent = ago(job.since);
+        c[4].textContent = job.cost || "";
+        c[5].textContent = job.state || job.agent_status || (job.status === "launching" ? "starting" : "running");
+        row.facts.textContent = [job.run_id, [job.driver, job.model].filter(Boolean).join("/"), job.box ? "in box " + job.box : null,
+          job.state ? "started " + ago(job.since) + " ago" : "running for " + ago(job.since), job.live, "Paneyard status: " + job.status].filter(Boolean).join("  \u00b7  ");
+        row.lab.replaceChildren(...kids(labLine(job)));
+        row.note.textContent = job.tail_note || "";
+        row.note.hidden = !job.tail_note;
+        row.actions.replaceChildren(...kids(job.attach ? button("attach", job, false) : null, job.cancel ? button("cancel", job, false) : null));
+        return row;
+      }
+      function finishedRow(job) {
+        const row = rowOf("finished", job), c = row.cells;
+        c[0].textContent = job.title || job.run_id;
+        c[1].textContent = job.workspace;
+        c[2].textContent = job.outcome;
+        c[3].textContent = ago(job.ended) + " ago";
+        c[4].textContent = "took " + duration(job.seconds);
+        c[5].textContent = job.cost || "cost not known";
+        row.facts.textContent = [job.run_id, [job.driver, job.model].filter(Boolean).join("/")].filter(Boolean).join("  \u00b7  ");
+        row.lab.replaceChildren(...kids(job.lab ? link(job.lab.url || job.lab.job_url, "Lab") : null));
+        return row;
+      }
+      // The rows of one kind stay where they are: only the ones that left are removed, and one that moved is put back in order.
+      function syncRows(kind, container, rowsNow) {
+        const ids = new Set(rowsNow.map((row) => kind + ":" + row.job.run_id));
+        for (const [id, row] of [...rows]) if (row.kind === kind && !ids.has(id)) { row.node.remove(); if (row.view) row.view.destroy(); rows.delete(id); }
+        const nodes = rowsNow.map((row) => row.node);
+        for (const node of [...container.children]) if (!nodes.includes(node)) node.remove();
+        nodes.forEach((node, i) => { if (container.children[i] !== node) container.insertBefore(node, container.children[i] || null); });
       }
       function waitBox(item) {
         return el("div", {class: "job"}, el("strong", null, link(item.url, item.title)),
@@ -4142,12 +4537,7 @@ module Gembani
           "Slots: " + slots.in_flight + " of " + slots.limit + " in use" + (slots.elsewhere ? " (" + slots.elsewhere + " on other machines)" : "")));
         if (data.running.length) out.push(el("h2", null, "Running (" + data.running.length + ")"));
         document.getElementById("top").replaceChildren(...out);
-        // The running boxes stay where they are: only the ones that left are removed, and one that moved is put back in order.
-        const ids = new Set(data.running.map((job) => job.run_id));
-        for (const runId of [...boxes.keys()]) if (!ids.has(runId)) { boxes.get(runId).node.remove(); boxes.delete(runId); logs.delete(runId); }
-        const running = document.getElementById("running"), nodes = data.running.map(runningBox);
-        for (const node of [...running.children]) if (!nodes.includes(node)) node.remove();
-        nodes.forEach((node, i) => { if (running.children[i] !== node) running.insertBefore(node, running.children[i] || null); });
+        syncRows("running", document.getElementById("running"), data.running.map(runningRow));
         const bottom = [], waiting = data.queued.length + data.held.length;
         if (waiting) bottom.push(el("h2", null, "Waiting (" + waiting + ")"), ...data.queued.map(queuedBox),
           ...data.held.map((job) => el("div", {class: "job"}, el("strong", null, job.title), el("div", null, job.reason), link(job.url, "In Lab"))));
@@ -4167,12 +4557,10 @@ module Gembani
         if (machine.disk) bottom.push(meter("Disk", machine.disk.used / machine.disk.total, gb(machine.disk.free) + " free"));
         if ((machine.checkouts || []).length) bottom.push(el("table", null, ...machine.checkouts.map((each) =>
           el("tr", null, el("td", null, each.workspace), el("td", null, each.worktrees + (each.worktrees === 1 ? " worktree" : " worktrees")), el("td", null, each.idle + " with no live job")))));
-        bottom.push(el("h2", null, "Finished lately"), el("table", null, ...data.finished.map((job) => el("tr", null,
-          el("td", null, job.outcome), el("td", null, job.workspace), el("td", null, job.title),
-          el("td", null, ago(job.ended) + " ago"), el("td", null, "took " + duration(job.seconds)), el("td", null, job.cost || "cost not known"),
-          el("td", null, job.lab ? link(job.lab.url || job.lab.job_url, "Lab") : "")))));
-        for (const note of data.notes.concat(lab.notes || [])) bottom.push(el("p", {class: "dim"}, note));
         document.getElementById("bottom").replaceChildren(...bottom);
+        document.getElementById("donehead").hidden = !data.finished.length;
+        syncRows("finished", document.getElementById("done"), data.finished.map(finishedRow));
+        document.getElementById("rest").replaceChildren(...data.notes.concat(lab.notes || []).map((note) => el("p", {class: "dim"}, note)));
       }
       let timer;
       async function refresh() {
@@ -4184,7 +4572,6 @@ module Gembani
           if (data.error) throw new Error(data.error);
           draw(data);
           status.textContent = "Updated " + new Date().toLocaleTimeString();
-          await Promise.all(data.running.map((job) => readLog(job.run_id)));
         } catch (error) {
           status.textContent = "Not updating: " + error.message + ". Is `gembani dashboard` still running?";
         }
