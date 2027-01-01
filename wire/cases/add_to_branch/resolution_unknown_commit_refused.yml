@@ -1,4 +1,4 @@
-says: a resolution whose `ours` or `theirs` is on neither origin nor this machine is refused in words, and nothing is made
+says: "a resolution whose `ours` or `theirs` is on neither origin nor this machine is refused in words, and nothing is made"
 since: "2.35"
 needs: [merge_resolution]
 world:

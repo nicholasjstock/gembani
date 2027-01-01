@@ -40,6 +40,7 @@ then:
         check_output: true
         pull_requests: true
         files_commit: true
+        merge_resolution: true
         repository_sets: true
         operator_requests: true
         operator_secrets: true

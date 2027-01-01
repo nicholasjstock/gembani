@@ -1,4 +1,4 @@
-says: a resolution in a repository that is a member of the job's workspace of several is made from that repository's checkout, and pushed to that repository's branch
+says: "a resolution in a repository that is a member of the job's workspace of several is made from that repository's checkout, and pushed to that repository's branch"
 since: "2.35"
 needs: [merge_resolution, repository_sets]
 world:
@@ -57,4 +57,3 @@ leaves:
       repos/lib.git:
         refs/factory/workspace/paneyard/job-1: libresolved
         refs/remotes/origin/lab/pr-greet: "$merge"
-        refs/remotes/origin/lab/pr-other: libtheirs

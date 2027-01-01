@@ -1,4 +1,4 @@
-says: a resolution whose tree still holds the merge's conflict markers (`<<<<<<< <ours>` or `>>>>>>> <theirs>`, naming the two commits as the job's checkout was made) is refused, with the files named, and nothing is made or pushed
+says: "a resolution whose tree still holds the merge's conflict markers (`<<<<<<< <ours>` or `>>>>>>> <theirs>`, naming the two commits as the job's checkout was made) is refused, with the files named, and nothing is made or pushed"
 since: "2.35"
 needs: [merge_resolution]
 world:

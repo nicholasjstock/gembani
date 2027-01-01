@@ -81,6 +81,15 @@ private still never leaves. `push_branch` and `add_to_branch` stay one repositor
 where the commit is brought from), and a name the workspace has not is refused. `run_check` may carry `beside: [{ repository, commit }]`: each a scratch clone at exactly
 that commit at `../<name>` from the checkout the command runs in; a repository or commit the machine lacks is a refusal naming it, before the command runs.
 
+`add_to_branch` may carry `resolution: { ours, theirs }` (2.35, capability `merge_resolution`): `commit` is then a merge job's commit (found in the job's workspace as
+every commit is), and what goes into the branch is not it but a merge the machine makes from its tree, with parents `ours` and `theirs` and the message
+`Merge <label>`, so the job's own commit is never in the branch's history. It is refused, with nothing made, when `ours` or `theirs` is on neither origin nor the machine,
+or when any file of `commit`'s tree still holds that merge's conflict markers (a line `<<<<<<< <ours>` or `>>>>>>> <theirs>` with the two full ids, as `git merge-tree`
+writes them when given the ids); the refusal names the files. The merge is then added as any commit is (a fast-forward, or a merge; a conflict there, the branch having moved
+since the job started, is answered `{ conflict }` and nothing is pushed) and pushed. The answer is `{ head, merged_as }`. The merge is dated as `theirs` was committed, so
+the same `commit`, `ours`, `theirs` and `label` make the same merge commit every time. The server must not send `resolution` to a machine that does not report
+`merge_resolution`: an older agent ignores an argument it does not know and would add the job's own commit, conflict markers and all.
+
 In a case's world: `origin` may name other repositories than `sim` (their changes are `leaves.origins.<name>`); `workspaces: { lib: { branch: commit } }` are the job's
 workspace's other repositories' own checkouts (non-bundled); `paneyard.queued_run` may say `candidates` and `branches: { repository: { branch: commit } }` (landed in each
 registered repository of the workspace).

@@ -1,4 +1,4 @@
-says: the branch moved since the job started, so the resolution itself conflicts with it: that is the answer, as for any commit, and nothing is pushed
+says: "the branch moved since the job started, so the resolution itself conflicts with it: that is the answer, as for any commit, and nothing is pushed"
 since: "2.35"
 needs: [merge_resolution]
 world:

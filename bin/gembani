@@ -48,7 +48,7 @@ module Gembani
   # beside it, or an installed copy an older `factory update` left under that name).
   OLD_NAMES = %w[factory factory-mcp].freeze
   # Sent with every request; the server answers one it no longer accepts with how to update.
-  VERSION = "2.34"
+  VERSION = "2.35"
   # The Paneyard this version of gembani works with and runs as its own (OwnPaneyard): a
   # commit of PANEYARD_REPOSITORY. `update` moves it with gembani.
   PANEYARD_REPOSITORY = "nicholasjstock/paneyard"
@@ -4812,6 +4812,8 @@ module Gembani
         # queue_job's `repositories`: one job across several repositories (Workspaces#prepare_set!); push_branch and add_to_branch
         # take any repository of the job's workspace, and run_check's `beside` puts others beside the commit under test.
         found["repository_sets"] = true
+        # add_to_branch's `resolution: { ours, theirs }`: a merge job's commit added as a merge made here (Repositories#add!).
+        found["merge_resolution"] = true
         # A job's agent can ask the operator and wait (request_operator): operator_request events out, answer_operator_request in (OperatorRequests).
         found["operator_requests"] = true
         # request_operator's `secret_destination`: the operator's secret delivered by this machine to a file, never through the job's agent (OperatorSecrets).
@@ -5104,10 +5106,16 @@ module Gembani
       # repository the job worked in has it when that is further on, or new at `start`. A
       # conflict changes nothing and is the answer: { "conflict" => files }. Otherwise
       # { "head" => commit }, pushed.
-      def add!(name, branch:, commit:, start:, base_branch:, label:, workspace_path: nil, work_ref: false)
+      # With `resolution` ({ "ours", "theirs" }, 2.35, capability merge_resolution) `commit` is a merge job's
+      # commit: what is added is the merge of `ours` and `theirs` made here with its tree, so the job's own
+      # commit never enters the branch; { "head" => commit, "merged_as" => the merge }. A tree that still holds
+      # that merge's conflict markers is refused with its files named, before anything is made.
+      def add!(name, branch:, commit:, start:, base_branch:, label:, workspace_path: nil, work_ref: false, resolution: nil)
         directory = own_branch!(name, branch, base_branch)
         refresh(directory, workspace_path)
         raise Error, "#{commit.to_s[0, 12]} is not on origin, nor on a branch of #{name}'s repository on this machine" unless has?(name, commit)
+
+        commit = resolved!(name, directory, commit, resolution, label) if resolution
 
         there = origin_head(directory, branch)
         here = commit_of(directory, "refs/factory/workspace/#{branch}")
@@ -5126,9 +5134,10 @@ module Gembani
           tree, account = MachineRole.utf8(output).split("\n", 2)
           return { "conflict" => account.to_s.strip } unless status.success?
 
-          git(directory, "commit-tree", tree, "-p", head, "-p", commit, "-m", "Merge #{MachineRole.cut(label.to_s.gsub(/\s+/, ' ').strip, 200)}").strip
+          git(directory, "commit-tree", tree, "-p", head, "-p", commit, "-m", merge_message(label)).strip
         end
-        { "head" => push!(name, branch: branch, commit: made, base_branch: base_branch, workspace_path: workspace_path, work_ref: work_ref) }
+        pushed = { "head" => push!(name, branch: branch, commit: made, base_branch: base_branch, workspace_path: workspace_path, work_ref: work_ref) }
+        resolution ? pushed.merge("merged_as" => commit) : pushed
       end
 
       # When each clone was last brought into step with origin without trouble:
@@ -5180,6 +5189,34 @@ module Gembani
         Array(workspace_path).reverse.select { |each| !MachineRole.blank?(each) && File.directory?(each) }.each do |each| # the first one's branches win
           git(directory, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", each, "+refs/heads/*:refs/factory/workspace/*")
         end
+      end
+
+      def merge_message(label) = "Merge #{MachineRole.cut(label.to_s.gsub(/\s+/, ' ').strip, 200)}"
+
+      # The merge a merge job's commit stands for: its tree, with parents `ours` and `theirs`, made without a
+      # working tree and not yet on any ref. Refused while a file of that tree has a conflict marker naming the
+      # two commits (`<<<<<<< <ours>` ... `>>>>>>> <theirs>`, as git merge-tree writes them when given the ids).
+      # Dated as `theirs` was committed, so the same three things always make the same commit.
+      def resolved!(name, directory, commit, resolution, label)
+        ours, theirs = resolution.is_a?(Hash) ? resolution.values_at("ours", "theirs").map(&:to_s) : []
+        raise Error, "resolution must say the commits it merges: { ours, theirs }" unless ours.to_s.match?(COMMIT) && theirs.to_s.match?(COMMIT)
+
+        { "ours" => ours, "theirs" => theirs }.each do |side, id|
+          raise Error, "the resolution's #{side} (#{id[0, 12]}) is on neither origin nor this machine" unless has?(name, id)
+        end
+
+        output, error, status = Open3.capture3(ENVIRONMENT, "git", "-C", directory, "grep", "-l", "-F", "-e", "<<<<<<< #{ours}", "-e", ">>>>>>> #{theirs}", commit)
+        raise Error, "git grep failed: #{MachineRole.git_reason(error)}" unless [ 0, 1 ].include?(status.exitstatus)
+
+        files = MachineRole.utf8(output).lines.map { |line| line.chomp.delete_prefix("#{commit}:") }
+        raise Error, "the resolution still holds the conflict markers of the merge, in: #{files.join(', ')}" if status.success?
+
+        date = git(directory, "log", "-1", "--format=%cI", theirs).strip
+        made, error, status = Open3.capture3(ENVIRONMENT.merge("GIT_AUTHOR_DATE" => date, "GIT_COMMITTER_DATE" => date), "git", "-C", directory,
+                                             "commit-tree", "#{commit}^{tree}", "-p", ours, "-p", theirs, "-m", merge_message(label))
+        raise Error, "git commit-tree failed: #{MachineRole.git_reason(error)}" unless status.success?
+
+        made.strip
       end
 
       # "<short> <subject>" of each commit on `tip` and not on `other`, merges left out.
@@ -10139,7 +10176,8 @@ module Gembani
 
         repository, base, branch, commit, start, label = arguments.values_at("repository", "base_branch", "branch", "commit", "start", "label").map(&:to_s)
         @repositories.add!(repository, branch: branch, commit: commit, start: start, base_branch: base, label: label,
-                                       workspace_path: workspace_path(arguments["workspace"], repository), work_ref: arguments["work_ref"] == true)
+                                       workspace_path: workspace_path(arguments["workspace"], repository), work_ref: arguments["work_ref"] == true,
+                                       resolution: arguments["resolution"])
       end
 
       # A person's PR opened, made ready, retargeted or merged with this machine's own `gh`

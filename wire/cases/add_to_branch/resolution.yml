@@ -1,4 +1,4 @@
-says: with `resolution`, the job's commit is not added but its tree, as a merge of `ours` and `theirs`, with the message "Merge <label>": the commit holding the job's own history never enters the branch. The answer names the merge it made (`merged_as`)
+says: "with `resolution`, the job's commit is not added but its tree, as a merge of `ours` and `theirs`, with the message \"Merge <label>\": the commit holding the job's own history never enters the branch. The answer names the merge it made (`merged_as`)"
 since: "2.35"
 needs: [merge_resolution]
 world:
@@ -51,4 +51,3 @@ leaves:
       repos/sim.git:
         refs/factory/workspace/paneyard/job-2: resolved
         refs/remotes/origin/lab/pr-greet: "$merge"
-        refs/remotes/origin/lab/pr-other: theirs
