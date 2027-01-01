@@ -493,6 +493,7 @@ The agent keeps the state, clones and checks it kept as Lab's `bin/machine` (`~/
   `add_to_branch` take any repository of the job's workspace as `repository` (the commit is brought from that repository's checkout; every branch rule holds per repository),
   and `run_check` may name `beside: [{repository, commit}]`: a scratch clone of each at exactly that commit at `../<name>` from the code, gone when the check ends (2.27: they, and the code, keep origin's branches as `refs/remotes/origin/*`, so a check can tell whether a commit is on its base).
   A repository or commit the machine lacks is a refusal naming it. Capabilities say `repository_sets: true`; see `wire/README.md`.
+  (2.35) `add_to_branch` may carry `resolution: { ours, theirs }`: `commit` is a merge job's commit, and the machine adds a merge of `ours` and `theirs` with that commit's tree (refusing one that still has the merge's conflict markers); see wire/README.md.
 - **A question about two commits** (2.35, capability `compare_commits`). The machine has the clones, so it answers what GitHub's API cannot: `compare_commits`
   `{repository, workspace, base_branch, ours, theirs}` is read-only (it fetches origin and the job's workspace as `add_to_branch` does, makes no ref, pushes nothing) and
   says whether either commit is in the other, their merge base, whether every patch of `ours` is already in `theirs` under other commits (`git cherry`), and whether

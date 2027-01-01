@@ -153,6 +153,34 @@ class MachineClonesTest < ClientTest
     assert_equal [ "lab/pr-greet-1234", "main" ], remote_branches
   end
 
+  test "a resolution is added as a merge of ours and theirs made here with the job's tree, the same merge each time, and one still holding the merge's markers is refused (wire/cases/add_to_branch/resolution*.yml)" do
+    synced
+    ours = commit_on(@checkout, "side/ours", { "f.txt" => "ours\n" })
+    theirs = commit_on(@checkout, "side/theirs", { "f.txt" => "theirs\n" })
+    git(@checkout, "push", "--quiet", "origin", "#{ours}:refs/heads/lab/pr-greet-1234", "#{theirs}:refs/heads/lab/pr-other-1234")
+    job = commit_on(@checkout, "paneyard/job-1", { "f.txt" => "both\n" }, from: ours)
+    marked = commit_on(@checkout, "paneyard/job-2", { "f.txt" => "<<<<<<< #{ours}\nours\n=======\ntheirs\n>>>>>>> #{theirs}\n", "g.txt" => "fine\n" }, from: ours)
+    resolution = { "ours" => ours, "theirs" => theirs }
+
+    error = assert_raises(Role::Worker::Refused) { worker.execute("add_to_branch", add("lab/pr-greet-1234", marked, label: "the other").merge("resolution" => resolution)) }
+    assert_equal "the resolution still holds the conflict markers of the merge, in: f.txt", error.message
+    assert_equal ours, git(@remote, "rev-parse", "refs/heads/lab/pr-greet-1234")
+
+    first = worker.execute("add_to_branch", add("lab/pr-greet-1234", job, label: "the other").merge("resolution" => resolution))
+    assert_equal first["head"], first["merged_as"]
+    assert_equal first["head"], git(@remote, "rev-parse", "refs/heads/lab/pr-greet-1234")
+    assert_equal "#{ours} #{theirs}", git(@remote, "rev-list", "--parents", "-n", "1", first["head"]).split.drop(1).join(" ")
+    assert_equal git(@checkout, "rev-parse", "#{job}^{tree}"), git(@remote, "rev-parse", "#{first['head']}^{tree}")
+    assert_equal "Merge the other", git(@remote, "log", "-1", "--format=%s", first["head"])
+    refute_includes git(@remote, "rev-list", first["head"]).lines.map(&:strip), job
+
+    sleep 1.1 # a merge dated by the clock would differ now
+    assert_equal first, worker.execute("add_to_branch", add("lab/pr-greet-1234", job, label: "the other").merge("resolution" => resolution))
+
+    unknown = worker.execute("add_to_branch", add("lab/pr-greet-1234", job).merge("resolution" => { "ours" => ours, "theirs" => "0" * 40 })) rescue $!
+    assert_match(/theirs \(000000000000\) is on neither origin nor this machine/, unknown.message)
+  end
+
   test "the machine says where work kept beside the branches stands, under its branch's name; origin's branch of that name is said where there is one" do
     @server.repositories = [ wanted(branches: [ "lab/pr-one-abcd", "lab/pr-two-abcd" ]) ]
     machine = agent

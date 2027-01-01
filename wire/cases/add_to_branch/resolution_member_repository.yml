@@ -1,0 +1,59 @@
+says: "a resolution in a repository that is a member of the job's workspace of several is made from that repository's checkout, and pushed to that repository's branch"
+since: "2.35"
+needs: [merge_resolution, repository_sets]
+world:
+  commits:
+    base: { files: { "README.md": "x\n" } }
+    libbase: { date: "2026-01-01T00:00:00Z", author: { name: Case, email: case@example.com }, files: { "lib.rb": "y\n" } }
+    libours: { parent: libbase, date: "2026-01-01T00:00:00Z", author: { name: Case, email: case@example.com }, files: { "f.txt": "ours\n" } }
+    libtheirs: { parent: libbase, date: "2026-01-01T00:00:00Z", author: { name: Case, email: case@example.com }, files: { "f.txt": "theirs\n" } }
+    libresolved: { parent: libours, files: { "f.txt": "both\n" } }
+  origin:
+    sim: { main: base }
+    lib: { main: libbase, lab/pr-greet: libours, lab/pr-other: libtheirs }
+  workspace: {}
+  workspaces:
+    lib: { paneyard/job-1: libresolved }
+command:
+  op: add_to_branch
+  arguments: { repository: lib, base_branch: main, workspace: sim, branch: lab/pr-greet, commit: libresolved, start: libbase, label: the library change, resolution: { ours: libours, theirs: libtheirs } }
+then:
+- event:
+    kind: command_result
+    payload:
+      key: cmd-1
+      ok: true
+      result:
+        head: "$merge"
+        merged_as: "$merge"
+- event:
+    kind: refs
+    payload:
+      repository: lib
+      origin: "<sandbox>/github/lib.git"
+      path: "<sandbox>/repos/lib.git"
+      refs:
+        main: libbase
+        lab/pr-greet: "$merge"
+        lab/pr-other: libtheirs
+      commands: {}
+      services: {}
+leaves:
+  origin: {}
+  github: []
+  paneyard: []
+  origins:
+    lib:
+      lab/pr-greet:
+        is: "$merge"
+        parents:
+        - libours
+        - libtheirs
+        subject: Merge the library change
+        files:
+          f.txt: both
+  machine:
+    refs:
+      repos/lib.git:
+        refs/factory/workspace/paneyard/job-1: libresolved
+        refs/remotes/origin/lab/pr-greet: "$merge"
