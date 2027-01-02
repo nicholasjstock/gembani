@@ -15,6 +15,9 @@ class FactoryNowTest < ClientTest
     attr_accessor :fresh, :capacity
     # The transcript as Paneyard holds it: `cut` lines it left out at the start, `fail_reads` an error for every read.
     attr_accessor :cut, :fail_reads
+    # The session's structured events (Paneyard's `eventsFrom`: schema 1) of every run, `exited` once over, `source` of them,
+    # `many` running jobs in all (the first is the usual one) and `finished_many` finished ones (default: the one).
+    attr_accessor :events, :exited, :source, :many, :finished_many
 
     def initialize(checkout, worktree)
       @checkout = checkout
@@ -25,6 +28,10 @@ class FactoryNowTest < ClientTest
       @reported = {}
       @detail = {}
       @lines = [ "older line", "\e[31mred\e[0m line\a", "newest <script>line" ]
+      @events = [ { "kind" => "input", "text" => "Do the thing" }, { "kind" => "message", "text" => "newest <script>line" } ]
+      @source = "process_stream"
+      @many = 1
+      @finished_many = 1
       @calls = []
       @heads = []
       @server = FakeServer.new do |_, path, head, body|
@@ -54,13 +61,23 @@ class FactoryNowTest < ClientTest
       { "observedAt" => Time.now.utc.iso8601, "windows" => [ { "id" => "weekly", "usedFraction" => 0.25, "resetAt" => (Time.now + 7200).utc.iso8601 } ] }
     end
 
-    def running
+    def running(number = 1)
+      return running_more(number) if number > 1
+
       { "runId" => "run-20260101-000001-aaaa", "status" => "running", "driver" => "claude", "model" => "opus", "runner" => "local",
         "clientKey" => LAB_KEY, "task" => "Lab launch #{LAB_KEY}: build: Make the thing", "startedAt" => (Time.now - 600).utc.iso8601,
         "backend" => "process",
         "session" => { "agentStatus" => agent_status, "attach" => { "command" => "paneyard attach run-20260101-000001-aaaa" }, "usage" => usage }
           .merge(reported.fetch("session", {})).compact }.merge(reported.except("session"))
     end
+
+    # The job number `number` of `many`: as the first, with a run id and title of its own.
+    def running_more(number)
+      running.merge("runId" => format("run-20260101-0001%02d-aaaa", number), "clientKey" => nil, "task" => "Job number #{number}",
+        "startedAt" => (Time.now - 600 + number).utc.iso8601, "session" => { "agentStatus" => agent_status })
+    end
+
+    def all_running = (1..many).map { |number| running(number) }
 
     def queued
       { "runId" => "run-20260101-000002-bbbb", "status" => queued_status, "driver" => "codex", "runner" => "local", "task" => "Wait your turn" }
@@ -75,21 +92,24 @@ class FactoryNowTest < ClientTest
       { "runId" => "run-20260101-000004-dddd", "status" => "running", "runner" => "laptop", "task" => "On the laptop" }
     end
 
-    def done
-      { "runId" => "run-20260101-000000-eeee", "status" => "completed", "runner" => "local", "task" => "Done before",
-        "startedAt" => "2026-01-01T10:00:00Z", "stoppedAt" => "2026-01-01T10:07:00Z",
+    def done(number = 0)
+      { "runId" => format("run-20260101-0000%02d-eeee", number), "status" => "completed", "runner" => "local", "task" => number.zero? ? "Done before" : "Done before #{number}",
+        "startedAt" => "2026-01-01T10:00:00Z", "stoppedAt" => format("2026-01-01T10:%02d:00Z", 7 + number),
         "session" => { "outcome" => "done", "usage" => { "costUsd" => 1.5 } } }
     end
 
+    def all_done = (0...finished_many).map { |number| done(number) }
+
     def list_runs(arguments)
-      runs = idle ? [] : [ running, queued, waiting, elsewhere ]
-      runs += [ done ] if arguments["includeFinished"]
+      runs = idle ? [] : [ *all_running, queued, waiting, elsewhere ]
+      runs += all_done if arguments["includeFinished"]
       { "runs" => runs, "capacity" => { "limit" => limit, "inFlight" => 2 } }
     end
 
     # As Paneyard answers it: from the position asked (clamped; negative counts from the end), at most 500 lines.
     def get_run(arguments)
-      run = [ running, queued, waiting ].find { |found| found["runId"] == arguments["runId"] }
+      run = [ *all_running, queued, waiting, *all_done ].find { |found| found["runId"] == arguments["runId"] }
+      return events_of(run, arguments["eventsFrom"]) if arguments["eventsFrom"]
       return run unless arguments["transcriptFrom"]
       return { "error" => "transcript_unavailable", "message" => "the transcript is unavailable" } if fail_reads
       return run.merge("worktree" => @worktree) if run["backend"] == "herdr" # a herdr job has no transcript for Paneyard to give
@@ -98,7 +118,20 @@ class FactoryNowTest < ClientTest
       first = [ [ start.negative? ? [ lines.size + start, 0 ].max : start, cut.to_i ].max, lines.size ].min
       shown = lines[first, 500]
       run.merge("worktree" => @worktree, "transcript" => { "from" => first, "next" => first + shown.size, "lines" => shown,
-        "agentStatus" => agent_status, "exited" => false }).merge(run["runId"] == running["runId"] ? detail : {})
+        "agentStatus" => agent_status, "exited" => run["status"] == "completed" }).merge(run["runId"] == running["runId"] ? detail : {})
+    end
+
+    # As Paneyard answers `eventsFrom`: from the position (clamped; negative counts from the end), at most 500 events, each with its seq.
+    def events_of(run, start)
+      return { "error" => "events_unavailable", "message" => "the events are unavailable" } if fail_reads
+
+      all = events.each_with_index.map { |event, seq| { "seq" => seq, "at" => nil }.merge(event) }
+      first = [ [ start.negative? ? [ all.size + start, 0 ].max : start, 0 ].max, all.size ].min
+      shown = source ? all[first, 500] : []
+      found = { "schema" => 1, "from" => first, "next" => first + shown.size, "events" => shown, "agentStatus" => agent_status,
+                "exited" => exited || run["status"] == "completed", "source" => source }
+      found["reason"] = "the CLI has no log file" unless source
+      run.merge("worktree" => @worktree, "events" => found).merge(run["runId"] == running["runId"] ? detail : {})
     end
   end
 
@@ -133,47 +166,52 @@ class FactoryNowTest < ClientTest
     @deaf&.close
   end
 
-  # A tool call's line as Paneyard renders it: the input as Rails writes JSON, clipped.
-  def call(name, **input)
-    json = JSON.generate(input).gsub(/[<>&]/) { |char| format("\\u%04x", char.ord) }
-    "* #{name} #{json.length > 300 ? "#{json[0, 300]} [...]" : json}"
-  end
+  # Paneyard's events (schema 1) for a tool call, and for the other kinds the line reads.
+  def call(name, **input) = { "kind" => "tool_call", "id" => "t1", "name" => name, "input" => JSON.parse(JSON.generate(input)) }
+  def said(text) = { "kind" => "message", "text" => text }
+  def result(text = "ok") = { "kind" => "tool_result", "id" => "t1", "ok" => true, "text" => text }
+  def turn_end = { "kind" => "status", "state" => "turn_end" }
 
-  def doing(*lines) = Gembani::Doing.line(lines, "/work/tree")
+  def doing(*events) = Gembani::Doing.line(events, "/work/tree")
 
-  test "the line says the command a Bash call runs, unescaped and cut" do
+  test "the line says the command a Bash call runs, cut" do
     bash = call("Bash", command: %(cd a && bin/rails test 2>&1 | grep "x" \\n\nhead), description: "Run")
-    assert_equal %(running `cd a && bin/rails test 2>&1 | grep "x" \\n head`), doing("[claude-sonnet-5 session 0]", bash)
+    assert_equal %(running `cd a && bin/rails test 2>&1 | grep "x" \\n head`), doing({ "kind" => "status", "state" => "session" }, bash)
     long = doing(call("Bash", command: "echo #{'>' * 400}"))
     assert_match(/\Arunning `echo >+…`\z/, long)
     assert_operator long.length, :<, 120
-    assert_equal "running `bin/test`", doing("$ bin/test", "  -> ok")
+    assert_equal "running `bin/test`", doing(call("command_execution", command: "bin/test"), result)
   end
 
   test "the line says what is edited, read or searched for, by its path in the worktree" do
     assert_equal "editing lib/client_source.rb", doing(call("Edit", replace_all: false, file_path: "/work/tree/lib/client_source.rb", old_string: "a" * 400))
-    assert_equal "reading app/models/launch.rb", doing(call("Read", file_path: "/work/tree/app/models/launch.rb"), "  -> 1\tclass Launch", "end")
+    assert_equal "reading app/models/launch.rb", doing(call("Read", file_path: "/work/tree/app/models/launch.rb"), result("1\tclass Launch"))
     assert_equal "searching for def <=>", doing(call("Grep", pattern: "def <=>"))
+    assert_equal "editing a/b.rb", doing(call("file_change", changes: [ { "path" => "/work/tree/a/b.rb", "kind" => "update" } ]))
     assert_equal "using get_run", doing(call("mcp__paneyard__get_run", runId: "x"))
+    assert_equal "using search", doing(call("docs.search", query: "x"))
+    assert_equal "using Bash", doing({ "kind" => "tool_call", "id" => "t", "name" => "Bash", "input" => "{\"command\":\"#{'x' * 20}" }), "a clipped input (a string) says the name only"
   end
 
   test "the line says thinking, writing or done when the last thing is not a tool call" do
     read = call("Read", file_path: "a.rb")
-    assert_equal "thinking", doing("> Do the thing")
-    assert_equal "writing its answer", doing("[claude-sonnet-5 session 01234567-0123-0123-0123-0123456789ab]", "Here is what I found.")
-    assert_equal "writing its answer", doing(read, "  -> long output [...]", "Now the fix.")
-    assert_equal "writing its answer", doing(read, "  -> two", "lines, clipped [...]", "Now the fix.")
-    assert_equal "its turn has ended", doing(read, "[turn success, total $0.1000]")
+    assert_equal "thinking", doing({ "kind" => "input", "text" => "Do the thing" })
+    assert_equal "thinking", doing(read, { "kind" => "thinking", "text" => "hm" })
+    assert_equal "writing its answer", doing({ "kind" => "status", "state" => "session" }, said("Here is what I found."))
+    assert_equal "writing its answer", doing(read, result("long output"), said("Now the fix."))
+    assert_equal "reading a.rb", doing(said("First I read it."), read, result)
+    assert_equal "its turn has ended", doing(read, result, turn_end)
     assert_nil doing
+    assert_nil doing({ "kind" => "status", "state" => "session" }, result, { "kind" => "note", "topic" => "raw", "text" => "x" })
   end
 
   test "status and the dashboard say what a running job is doing, decoded, and never 0 turns" do
     fake_lab
-    @paneyard.lines = [ call("Bash", command: "bin/rails test 2>&1 | tail -15") ]
+    @paneyard.events = [ call("Bash", command: "bin/rails test 2>&1 | tail -15") ]
     @paneyard.usage = { "turns" => 0, "inputTokens" => 0, "outputTokens" => 0 }
     said = status
     assert_match "now: running `bin/rails test 2>&1 | tail -15`  (first turn, 10m so far, tokens and cost not known until it ends)", said
-    assert_match %(| * Bash {"command":"bin/rails test 2>&1 | tail -15"}), said
+    assert_match "| running `bin/rails test 2>&1 | tail -15`", said
     assert_no_match(/u003e|0 turns/, said)
 
     @paneyard.usage = { "turns" => 2, "costUsd" => 0.4 }
@@ -238,7 +276,7 @@ class FactoryNowTest < ClientTest
     assert_match "Paneyard's side alone", said
     assert_match "Slots: 2 of 1 in use (1 on other machines)", said
     assert_match(/Running \(1\):\n  sim  build: Make the thing\n.*claude\/opus  working  for 10m/, said)
-    assert_match "| red line", said
+    assert_match "| > Do the thing", said
     assert_no_match(/[\e\a]/, said)
     assert_match "attach: paneyard attach run-20260101-000001-aaaa", said
     assert_match(/Wait your turn\n.*no slot: 2 of 1 in use/, said)
@@ -266,7 +304,7 @@ class FactoryNowTest < ClientTest
     @paneyard.limit = 10
     said = status("--lines", "1")
     assert_match "| newest <script>line", said
-    assert_no_match(/red line/, said)
+    assert_no_match(/Do the thing/, said)
     assert_match(/Wait your turn\n.*next for a free slot/, said)
     assert_match "Lab: not signed in to Factory", said
   end
@@ -546,7 +584,8 @@ class FactoryNowTest < ClientTest
     found = data
     assert_operator Time.now - started, :<, 4
     assert_equal [ "build: Make the thing" ], found["running"].map { |job| job["title"] }
-    assert_equal "newest <script>line", found["running"][0]["tail"].last
+    assert_equal [ "> Do the thing", "newest <script>line" ], found["running"][0]["tail"]
+    assert_equal "writing its answer", found["running"][0]["doing"]
     assert_equal 2, found["queued"].size
     assert found["lab"]["problem"]
     assert_equal "403", ask("/data", headers: {}).code
@@ -630,114 +669,318 @@ class FactoryNowTest < ClientTest
   end
 
   RUN = "run-20260101-000001-aaaa".freeze
+  DONE = "run-20260101-000000-eeee".freeze
+  REAL_HOME = Dir.home
+  NODE = ENV["PATH"].split(File::PATH_SEPARATOR).map { |dir| File.join(dir, "node") }.find { |path| File.executable?(path) && !File.directory?(path) }
 
-  # A long job's transcript: each line says its number, and one is longer than the 300 characters the status cuts to.
-  def long_transcript(count)
-    Array.new(count) { |number| format("line %04d", number) }.tap { |all| all[7] = "line 0007 #{'w' * 400}" }
+  # A long session: each event says its number.
+  def many_events(count)
+    Array.new(count) { |number| number.even? ? { "kind" => "message", "text" => "event #{number}" } : call("Read", file_path: "f#{number}.rb") }
   end
 
-  # The start positions Paneyard was asked for by the log's reads (the dashboard's own get_run calls are negative).
-  def log_reads(calls)
-    calls.filter_map { |name, arguments| arguments["transcriptFrom"] if name == "get_run" && arguments.key?("transcriptFrom") && arguments["transcriptFrom"] >= 0 }
+  # A long job's transcript: each line says its number.
+  def long_transcript(count) = Array.new(count) { |number| format("line %04d", number) }
+
+  # The positions the viewer asked Paneyard for (the list's own reads are negative: the end of the session).
+  def event_reads(calls) = calls.filter_map { |name, arguments| arguments["eventsFrom"] if name == "get_run" && arguments["eventsFrom"].to_i >= 0 && arguments.key?("eventsFrom") }
+
+  def raw_reads(calls) = calls.filter_map { |name, arguments| arguments["transcriptFrom"] if name == "get_run" && arguments.key?("transcriptFrom") }
+
+  test "a running job's events come through as Paneyard gives them, in pages, and the viewer pages by next" do
+    @paneyard.events = many_events(1234)
+    start_dashboard
+    @paneyard.calls.clear
+    pages = []
+    from = 0
+    loop do
+      found = JSON.parse(ask("/events?run=#{RUN}&from=#{from}").body)
+      pages << found
+      break if found["events"].empty?
+
+      assert_equal from, found["events"].first["seq"]
+      from = found["next"]
+    end
+    assert_equal [ 500, 500, 234, 0 ], pages.map { |page| page["events"].size }
+    assert_equal [ 0, 500, 1000, 1234 ], pages.map { |page| page["from"] }
+    assert_equal [ 0, 500, 1000, 1234 ], event_reads(@paneyard.calls), "one Paneyard call per page, nothing kept or read ahead here"
+    assert_equal [ 1, "process_stream", false ], pages.first.values_at("schema", "source", "exited")
+    assert_equal (0...1234).to_a, pages.flat_map { |page| page["events"].map { |event| event["seq"] } }, "no event lost or repeated"
+    assert_equal %w[message tool_call], pages.first["events"].first(2).map { |event| event["kind"] }
+    assert_empty raw_reads(@paneyard.calls)
   end
 
-  test "a running job's whole log comes in order, in pages from Paneyard, uncut, and the page follows it" do
+  test "a finished job's events come through too, ended, and its raw lines" do
+    @paneyard.events = many_events(7)
+    start_dashboard
+    assert_equal [ DONE ], data["finished"].map { |job| job["run_id"] }
+    found = JSON.parse(ask("/events?run=#{DONE}&from=3").body)
+    assert_equal [ 3, 7, true ], found.values_at("from", "next", "exited")
+    assert_equal (3...7).to_a, found["events"].map { |event| event["seq"] }
+    raw = JSON.parse(ask("/raw?run=#{DONE}&from=1").body)
+    assert_equal [ 1, 3, [ "red line", "newest <script>line" ], true ], raw.values_at("from", "next", "lines", "exited"), "the finished run's raw transcript is reachable"
+  end
+
+  test "the raw route gives the rendered lines cleaned, as JSON or as text, for a running job" do
+    @paneyard.lines = [ "\e[31mred\e[0m line\a", "tab\there", *long_transcript(3) ]
+    start_dashboard
+    raw = JSON.parse(ask("/raw?run=#{RUN}&from=0").body)
+    assert_equal [ "red line", "tab here", "line 0000", "line 0001", "line 0002" ], raw["lines"]
+    assert_equal [ 0, 5, false, false ], raw.values_at("from", "next", "exited", "none")
+    assert_equal [ "line 0001", "line 0002" ], JSON.parse(ask("/raw?run=#{RUN}&from=3").body)["lines"]
+    text = ask("/raw?run=#{RUN}&from=0&format=text")
+    assert_equal "text/plain; charset=utf-8", text["content-type"]
+    assert_equal "red line\ntab here\nline 0000\nline 0001\nline 0002\n", text.body
+  end
+
+  test "the raw text reads Paneyard page by page, at most 20 pages, and says where it stopped" do
     @paneyard.lines = long_transcript(1234)
     start_dashboard
     @paneyard.calls.clear
-    found = JSON.parse(ask("/log?run=#{RUN}&from=0").body)
-    assert_equal @paneyard.lines, found["lines"]
-    assert_equal [ 1234, nil, false ], found.values_at("next", "cut", "none")
-    assert_equal [ 0, 500, 1000, 1234 ], log_reads(@paneyard.calls)
-    assert_equal @paneyard.lines, JSON.parse(ask("/log?run=#{RUN}&from=0").body)["lines"], "another page gets the whole log too"
-    page = ask("/?key=#{@key}", headers: {}).body
-    assert_match "height: 60vh", page
-    assert_match "jump to the end", page
-    assert_no_match(/innerHTML/, page)
-  end
-
-  test "a later read gives only the lines the page does not have, and reads Paneyard from where the log ends" do
-    @paneyard.lines = long_transcript(1234)
-    start_dashboard
-    ask("/log?run=#{RUN}&from=0")
-    @paneyard.lines += [ "new one", "new two" ]
+    text = ask("/raw?run=#{RUN}&from=0&format=text").body
+    assert_equal @paneyard.lines.map { |line| "#{line}\n" }.join, text
+    assert_equal [ 0, 500, 1000, 1234 ], raw_reads(@paneyard.calls)
+    @paneyard.lines = long_transcript(12_000)
     @paneyard.calls.clear
-    found = JSON.parse(ask("/log?run=#{RUN}&from=1234").body)
-    assert_equal [ "new one", "new two" ], found["lines"]
-    assert_equal 1236, found["next"]
-    assert_equal [ 1234, 1236 ], log_reads(@paneyard.calls)
-    assert_equal [], JSON.parse(ask("/log?run=#{RUN}&from=1236").body)["lines"]
+    text = ask("/raw?run=#{RUN}&from=0&format=text").body
+    assert_equal 20, raw_reads(@paneyard.calls).size
+    assert_match "[more lines follow: ask again from 10000]\n", text.lines.last
   end
 
-  test "a log's lines have their escapes and control characters cleaned, as the status does" do
-    @paneyard.lines = [ "\e[31mred\e[0m line\a", "tab\there" ]
-    start_dashboard
-    assert_equal [ "red line", "tab here" ], JSON.parse(ask("/log?run=#{RUN}&from=0").body)["lines"]
-  end
-
-  test "a log is refused without the key, with another key, or from another Host, as /data is" do
+  test "events and raw lines are refused without the key, from another Host, and for a run the page does not list" do
     start_dashboard
     @paneyard.calls.clear
-    path = "/log?run=#{RUN}&from=0"
-    assert_equal "403", ask(path, headers: {}).code
-    assert_equal "403", ask(path, headers: { "X-Gembani-Key" => "0" * 32 }).code
-    assert_equal "403", ask(path, headers: { "X-Gembani-Key" => @key, "Host" => "evil.example" }).code
-    assert_equal "403", ask("/log?run=#{RUN}&from=0&key=#{'0' * 32}", headers: {}).code
-    assert_empty @paneyard.calls, "the refused requests asked Paneyard for nothing"
-    assert_equal "200", ask(path).code
+    %w[events raw].each do |route|
+      path = "/#{route}?run=#{RUN}&from=0"
+      assert_equal "403", ask(path, headers: {}).code
+      assert_equal "403", ask(path, headers: { "X-Gembani-Key" => "0" * 32 }).code
+      assert_equal "403", ask(path, headers: { "X-Gembani-Key" => @key, "Host" => "evil.example" }).code
+      assert_equal "403", ask("#{path}&key=#{'0' * 32}", headers: {}).code
+      assert_equal "422", ask("/#{route}?run=#{RUN}&from=-1").code
+      assert_equal "422", ask("/#{route}?run=#{RUN}").code
+      assert_equal "422", ask("/#{route}?run=run-20260101-000002-bbbb&from=0").code, "a queued job has no session"
+      assert_equal "422", ask("/#{route}?run=run-20260101-000009-zzzz&from=0").code
+      assert_equal "200", ask(path).code
+      assert_equal "200", ask("#{path}&key=#{@key}", headers: {}).code, "the key in the address, as a link to the raw text needs"
+    end
+    assert_equal [ 0, 0 ], event_reads(@paneyard.calls), "only the allowed requests read events"
+    assert_equal [ 0, 0 ], raw_reads(@paneyard.calls), "and raw lines"
   end
 
-  test "a log's position must be a number, and a job not running has no log" do
+  test "/data says what a job is doing from its events, reading the latest ones and no transcript lines" do
+    @paneyard.events = many_events(100) + [ call("Bash", command: "bin/test") ]
+    @paneyard.lines = [ "* Bash {\"command\":\"not read\"}" ]
     start_dashboard
-    assert_equal "422", ask("/log?run=#{RUN}&from=-1").code
-    assert_equal "422", ask("/log?run=#{RUN}").code
-    assert_equal "422", ask("/log?run=run-20260101-000009-zzzz&from=0").code
+    job = data["running"][0]
+    assert_equal "running `bin/test`", job["doing"]
+    assert_equal 5, job["tail"].size
+    assert_equal "running `bin/test`", job["tail"].last
+    reads = @paneyard.calls.select { |name, arguments| name == "get_run" && arguments["runId"] == RUN }.map(&:last)
+    assert_equal [ -12 ], reads.map { |arguments| arguments["eventsFrom"] }.uniq
+    assert_empty raw_reads(@paneyard.calls)
+    assert_operator ask("/data").body.bytesize, :<, 20_000
   end
 
-  test "/data carries the end of a log, not the whole of it" do
-    @paneyard.lines = long_transcript(1234)
+  test "a job Paneyard has no events for keeps its note and answers the viewer with the reason" do
+    @paneyard.source = nil
+    @paneyard.events = []
     start_dashboard
-    body = ask("/data").body
-    assert_operator body.bytesize, :<, 20_000
-    assert_match "line 1233", body
-    assert_no_match "line 0100", body
+    assert_equal "Paneyard has no events for this process job: the CLI has no log file.", data["running"][0]["tail_note"]
+    assert_equal "what it is doing is not known", data["running"][0]["doing"]
+    found = JSON.parse(ask("/events?run=#{RUN}&from=0").body)
+    assert_equal [ [], nil, "the CLI has no log file" ], found.values_at("events", "source", "reason")
   end
 
-  test "a herdr job, which Paneyard gives no log for, keeps its note and no log lines" do
-    @paneyard.reported = { "backend" => "herdr" }
+  test "an older Paneyard with no events is answered as not available, not as a failure" do
     start_dashboard
-    assert_equal "Paneyard gives no log for a herdr job: see it in herdr.", data["running"][0]["tail_note"]
-    found = JSON.parse(ask("/log?run=#{RUN}&from=0").body)
-    assert_equal [ true, [] ], [ found["none"], found["lines"] ]
+    @paneyard.define_singleton_method(:events_of) { |run, _| run.merge("worktree" => @worktree) }
+    found = JSON.parse(ask("/events?run=#{RUN}&from=0").body)
+    assert_equal [ [], nil, 0 ], found.values_at("events", "source", "next")
+    assert_match "older", found["reason"]
   end
 
-  test "a transcript Paneyard cut at its start says how many lines it left out" do
-    @paneyard.lines = long_transcript(30)
-    @paneyard.cut = 5
-    start_dashboard
-    found = JSON.parse(ask("/log?run=#{RUN}&from=0").body)
-    assert_equal 5, found["cut"]
-    assert_equal @paneyard.lines.drop(5), found["lines"]
-    assert_equal 30, found["next"]
-  end
-
-  test "a log Paneyard fails to read is said there, and the rest of the dashboard still answers" do
+  test "events Paneyard fails to read are said there, and the rest of the dashboard still answers" do
     @paneyard.fail_reads = true
     start_dashboard
-    failed = ask("/log?run=#{RUN}&from=0")
+    failed = ask("/events?run=#{RUN}&from=0")
     assert_equal "422", failed.code
-    assert_match "the transcript is unavailable", failed.body
+    assert_match "the events are unavailable", failed.body
     assert_equal "200", ask("/data").code
-    assert_match "the transcript is unavailable", data["running"][0]["tail_note"]
+    assert_match "the events are unavailable", data["running"][0]["tail_note"]
     assert_equal "200", ask("/?key=#{@key}", headers: {}).code
   end
 
-  test "a job that leaves the Running list is no longer read, and its log is dropped" do
+  test "a job that leaves the Running list and is not finished is no longer asked about" do
     start_dashboard
-    assert_equal "200", ask("/log?run=#{RUN}&from=0").code
+    assert_equal "200", ask("/events?run=#{RUN}&from=0").code
     @paneyard.idle = true
     wait_until("the dashboard to re-read Paneyard (it does after 2 seconds)") { data["running"].empty? }
-    assert_empty data["running"]
-    assert_equal "422", ask("/log?run=#{RUN}&from=0").code
+    assert_equal "422", ask("/events?run=#{RUN}&from=0").code
+    assert_equal "422", ask("/raw?run=#{RUN}&from=0").code
+  end
+
+  # Calls to Paneyard by one /data read, by tool, and the ones the viewer's own reads make.
+  def counts(calls) = calls.map(&:first).tally
+
+  test "twelve running and ten finished jobs: a poll asks Paneyard for their list, and a job once per detail read, never a transcript or the viewer's events" do
+    @paneyard.many = 12
+    @paneyard.finished_many = 10
+    start_dashboard
+    @paneyard.calls.clear
+    @paneyard.calls.clear
+    first = data
+    assert_equal 12, first["running"].size
+    assert_equal 10, first["finished"].size
+    calls = @paneyard.calls.dup
+    by = counts(calls)
+    assert_equal 12, by["get_run"], "one detail read per running job"
+    assert_equal({ "list_workspaces" => 1, "list_runners" => 1, "list_runs" => 2, "get_subscription_usage" => 2, "get_run" => 12 }, by,
+      "the first poll: the lists, what is read once a minute, and one detail read per running job")
+    assert_empty raw_reads(calls)
+    assert_empty event_reads(calls)
+    File.write(File.join(@sandbox, "measured-first-poll"), by.inspect)
+    @paneyard.calls.clear
+    sleep 2.1 # the page's next poll, after the view is older than two seconds
+    data
+    by = counts(@paneyard.calls)
+    assert_equal({ "list_workspaces" => 1, "list_runs" => 1 }, by, "between detail reads a poll asks for the lists only")
+    assert_empty event_reads(@paneyard.calls)
+    File.write(File.join(@sandbox, "measured-later-poll"), by.inspect)
+    @paneyard.calls.clear
+    JSON.parse(ask("/events?run=run-20260101-000105-aaaa&from=0").body)
+    assert_equal({ "get_run" => 1 }, counts(@paneyard.calls), "a viewer that is open costs one call per page, for its own job")
+    puts "\n12 running + 10 finished: first poll #{File.read(File.join(@sandbox, 'measured-first-poll'))}, later poll #{File.read(File.join(@sandbox, 'measured-later-poll'))}"
+  end
+
+  test "the detail of a job is read again once it is older than the detail seconds, and dropped with the job" do
+    start_dashboard(env: { "GEMBANI_DASHBOARD_DETAIL_SECONDS" => "0" })
+    @paneyard.calls.clear
+    data
+    sleep 2.1
+    data
+    assert_operator counts(@paneyard.calls)["get_run"], :>=, 2
+  end
+
+  test "the page has rows that open to the viewer, and the viewer script and style are the block's own" do
+    start_dashboard
+    page = ask("/?key=#{@key}", headers: {}).body
+    assert_includes page, Gembani::AgentView::SCRIPT
+    assert_includes page, Gembani::AgentView::STYLE
+    assert_match "AgentView.mount(row.viewer", page
+    assert_match '"/events?run="', page
+    assert_match '"/raw?format=text', page
+    assert_no_match(/innerHTML|transcriptFrom|\/log\b/, page)
+    assert_no_match(/VIEW_SCRIPT_HERE|VIEW_STYLE_HERE/, page)
+    assert_equal 2, page.scan("<script nonce=").size
+  end
+
+  test "a job whose agent runs in a box says which one, in status and on the page" do
+    records = File.join(@sandbox, "state", "agent-boxes")
+    FileUtils.mkdir_p(records)
+    File.write(File.join(records, "1-abc.json"), JSON.generate("run" => RUN, "id" => "box-77", "provider" => "docker", "name" => "agent", "pid" => 1, "made_at" => Time.now.to_i))
+    @env["GEMBANI_STATE"] = File.join(@sandbox, "state", "machine.json")
+    assert_match(/claude\/opus  working  for 10m  in box box-77\n/, status)
+    start_dashboard
+    assert_equal "box-77", data["running"][0]["box"]
+    assert_match '"in box " + job.box', ask("/?key=#{@key}", headers: {}).body
+    assert_match "Its agent ran in box ", ask("/?key=#{@key}", headers: {}).body
+  end
+
+  # ---- the viewer block -------------------------------------------------------------------------------------------------------
+
+  BLOCK = /^  # ==== AGENT VIEW BEGIN ====\n(.*?)^  # ==== AGENT VIEW END ====\n/m
+
+  test "the viewer is one block between markers that another program can cut out, run alone and serve" do
+    text = File.read(PROGRAM)
+    assert_equal 1, text.scan("AGENT VIEW BEGIN").size
+    block = text[BLOCK, 0]
+    assert block, "the markers are in the program"
+    out, status = Open3.capture2e(RbConfig.ruby, "-I", ".", "-e", 'eval(STDIN.read); print JSON.generate(v: AgentView::VIEW_VERSION, s: AgentView::SCRIPT, c: AgentView::STYLE)', stdin_data: "require \"json\"\n#{block}")
+    assert status.success?, out
+    found = JSON.parse(out)
+    assert_equal [ 1, Gembani::AgentView::SCRIPT, Gembani::AgentView::STYLE ], found.values_at("v", "s", "c"), "alone, the block defines the same script and style"
+    assert_equal Gembani::AgentView::SCRIPT, block[/<<'AGENT_VIEW_SCRIPT'\n(.*?)^AGENT_VIEW_SCRIPT\n/m, 1], "its bytes in the file are the script's"
+    assert_equal Gembani::AgentView::STYLE, block[/<<'AGENT_VIEW_STYLE'\n(.*?)^AGENT_VIEW_STYLE\n/m, 1]
+    assert_equal 1, Gembani::AgentView::VIEW_VERSION
+    assert_no_match(/\b(Gembani|Dashboard|Doing|Now|PROGRAM)\b/, block.gsub(/^\s*#.*$/, ""), "no reference outside the block in its code")
+  end
+
+  test "the viewer names no route, key, header or global of the dashboard" do
+    script = Gembani::AgentView::SCRIPT + Gembani::AgentView::STYLE
+    [ %r{/events}, %r{/raw}, %r{/data}, %r{/log\b}, %r{/cancel}, %r{/attach}, /gembani/i, /dashboard/i, /\bkey\b/, /X-Gembani/, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(/,
+      /localStorage|sessionStorage|location\./, /\brefresh\(true\)|\bboxes\b|\blogs\b/ ].each do |pattern|
+      assert_no_match(pattern, script)
+    end
+    assert_match(/\AAgentView/, Gembani::AgentView::SCRIPT[/AgentView/].to_s)
+    assert_no_match(/<\/script/i, script)
+  end
+
+  # What only loading the page shows: the DOM the functions build (the rows, open and closed, the keyboard, the look). Node runs the pure ones.
+  test "the viewer's pure functions: grouping tool runs, pairing results, phrases, summaries, clipping" do
+    skip "node is not installed here: the viewer's pure functions (grouping, pairing, phrases, summary, clipping) were not run; only loading the page shows them" unless NODE
+    file = File.join(@sandbox, "agent_view.js")
+    File.write(file, Gembani::AgentView::SCRIPT)
+    check = File.join(@sandbox, "check.js")
+    File.write(check, <<~JS)
+      const view = require(#{file.to_json});
+      const p = view.pure;
+      const call = (id, name, input) => ({kind: "tool_call", id, name, input});
+      const result = (id, ok, text) => ({kind: "tool_result", id, ok, text});
+      const events = [
+        {kind: "input", text: "do it"}, {kind: "message", text: "Starting."},
+        call("a", "Read", {file_path: "lib/a.rb"}), call("b", "Bash", {command: "npm test"}), result("b", false, "boom\\nsecond line"),
+        {kind: "thinking", text: "hm"}, result("a", true, "contents"), call("c", "Bash", {command: "ls"}),
+        {kind: "message", text: "Done."}, {kind: "status", state: "turn_end", usage: {input: 1200, output: 300}, cost: 0.1234},
+        result("c", true, "late result for an earlier block"), result("zzz", true, "orphan")
+      ];
+      const blocks = p.groupEvents(events);
+      const out = {};
+      out.types = blocks.map((b) => b.type);
+      const tools = blocks[2];
+      out.pairs = tools.items.filter((i) => i.call).map((i) => [i.call.id, i.result && i.result.text]);
+      out.summary = p.summarize(tools.items);
+      out.thoughts = tools.items.filter((i) => i.thought).length;
+      out.late = blocks[5].items.map((i) => [i.call && i.call.id, i.result && i.result.text]);
+      // incremental: the same events in three batches make the same blocks, and say which changed
+      const model = p.newModel();
+      const touched = [p.addEvents(model, events.slice(0, 3)), p.addEvents(model, events.slice(3, 7)), p.addEvents(model, events.slice(7))];
+      out.touched = touched;
+      out.sameTypes = JSON.stringify(model.blocks.map((b) => b.type)) === JSON.stringify(out.types);
+      out.phrases = [
+        p.phrase(call("1", "Bash", {command: "bin/test " + "x".repeat(300)})), p.phrase(call("1", "Read", {file_path: "a/b.rb"})),
+        p.phrase(call("1", "Edit", {file_path: "a/b.rb"})), p.phrase(call("1", "command_execution", {command: "ls"})),
+        p.phrase(call("1", "mcp__paneyard__get_run", {})), p.phrase(call("1", "Grep", {pattern: "def x"})), p.phrase(call("1", "Bash", "{\\"command\\":\\"clip")),
+        p.phrase(call("1", "file_change", {changes: [{path: "x.rb"}, {path: "y.rb"}]})), p.phrase(call("1", "Whatever", {}))
+      ];
+      const many = []; for (let i = 0; i < 5; i++) many.push({call: call("r" + i, "Read", {file_path: "f"}), result: null});
+      for (let i = 0; i < 3; i++) many.push({call: call("b" + i, "Bash", {command: "x"}), result: null});
+      many.push({call: call("t", "mcp__x__y", {}), result: null});
+      out.many = p.summarize(many);
+      out.one = p.summarize([{call: call("r", "Read", {file_path: "f"}), result: null}]);
+      out.clip = p.clipText("x".repeat(5000), 2000);
+      out.clip.shown = out.clip.shown.length;
+      out.short = p.clipText("abc", 2000);
+      out.status = p.statusText(events[9]);
+      out.exit = [p.statusText({kind: "status", state: "exit", code: 2}), p.statusText({kind: "status", state: "launch", attempt: 2}), p.statusText({kind: "status", state: "session", model: "opus"})];
+      out.unknown = p.groupEvents([{kind: "surprise"}, null]).map((b) => b.type);
+      console.log(JSON.stringify(out));
+    JS
+    said, status = Open3.capture2e({ "HOME" => REAL_HOME }, NODE, check)
+    assert status.success?, said
+    out = JSON.parse(said)
+    assert_equal %w[input message tools message status tools], out["types"]
+    assert_equal [ [ "a", "contents" ], [ "b", "boom\nsecond line" ], [ "c", "late result for an earlier block" ] ], out["pairs"].sort, "results are paired by id, whatever their order and read"
+    assert_equal "3 tool calls: read 1 file, ran 2 commands, 1 thought", out["summary"]
+    assert_equal 1, out["thoughts"]
+    assert_equal [ [ nil, "orphan" ] ], out["late"], "a result with no call is its own item"
+    assert_equal [ [ 0, 1, 2 ], [ 2 ], [ 2, 3, 4, 5 ] ], out["touched"], "each read says which blocks it made or changed"
+    assert out["sameTypes"], "batches make the same blocks as one read"
+    assert_equal [ "ran `bin/test " + "x" * 90 + "…`", "read a/b.rb", "edited a/b.rb", "ran `ls`", "used get_run", "searched for def x", "ran a command", "edited x.rb, y.rb", "used Whatever" ], out["phrases"].itself
+    assert_equal "9 tool calls: read 5 files, ran 3 commands, used 1 other tool", out["many"]
+    assert_equal "1 tool call: read 1 file", out["one"]
+    assert_equal [ 2000, 5000, "… 3,000 more characters not shown (5,000 in all)" ], out["clip"].values_at("shown", "size", "note")
+    assert_nil out["short"]["note"]
+    assert_equal "turn ended \u00b7 1.2k in, 300 out \u00b7 $0.12", out["status"]
+    assert_equal [ "exited with code 2", "attempt 2 started", "session started (opus)" ], out["exit"]
+    assert_equal %w[other other], out["unknown"], "a kind it does not know is a plain line, never an error"
   end
 end

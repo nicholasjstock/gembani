@@ -608,8 +608,9 @@ show what it is doing:
 - then, **Stopped**: the runs that stopped by themselves (Factory's "stopped" badge, as its Runs page lists them), each
   with why and its page, under a heading of its own with its own count; it is not counted in Needs you
 - jobs running: workspace, title, driver and model, for how long, in one line what its agent is doing now (the
-  command it runs, the file it edits or reads), and its terminal (on the dashboard, its whole log, open and following
-  its end until scrolled up from it). A job that
+  command it runs, the file it edits or reads: from Paneyard's structured session events, the latest tool call or
+  message), where its agent runs when that is a box (`in box <id>`), and the last few steps (`status`). On the dashboard each is one
+  compact row that opens in place to the agent viewer (below). A job that
   ended itself (`job_finished`) says it is finishing, with the commit it hands over, and after a minute that Paneyard
   has not closed it yet
 - under them (or in their place), what waits, each with why in plain words: a queued job (another job first, no free
@@ -618,16 +619,55 @@ show what it is doing:
   page. With neither, "Nothing running and nothing waiting."
 - slots in use, the 5-hour and weekly subscription windows, and Factory's budget pools
 - load, memory, disk, and the worktrees each repository has, with how many no live job is using
-- what finished lately: outcome, how long it took, what it cost
+- what finished lately: outcome, how long it took, what it cost; on the dashboard each finished job opens to the same viewer, for its ended session
 
 The machine agent also tells Lab, with each check-in (2.27, capability `host_load`), its CPUs, its 1, 5 and 15 minute load averages, its memory (total, available) and its swap (total, used), in bytes: read from /proc on Linux, from sysctl and vm_stat on macOS. What it cannot read is left out, never guessed.
 
 A machine that switched environments on also tells Lab what its provider holds, with each check-in (2.30, capability `environment_status`, optional: only when the provider answers the status question; the built-in `docker` provider does). The key is `environment_status` (not `environments`, which is the capability that says a provider runs here; this is a reading of it, as `host` is of `host_load`): `provider`; `boxes` (`id`, `environment`, `state` of making, ready, running or stopping, `since`, `cpus`, `memory` in GB, and `for`: the key of the check running in it, `idle` while kept for the next check, or `checkpoint`); `capacity` (`cpus` and `boxes`, each `in_use` and `limit`) where the provider knows it; `counts` since the agent started (`made`, `reused` from a kept prepared state, `failed`, `lost`, `swept`, `rate_refused`); `last_error` (`message` in one line, `at`); `ready_seconds` of the last few boxes; and `age`, the seconds since it was read. The agent asks at its own pace (every 15 seconds at most, in a thread of its own, so a slow or failing provider never holds a check or the call in): it sends the last reading with its age, and nothing once that is older than two minutes. gembani keeps only those keys, cuts the words, and never asks for a token, a credential or a file's content.
 
-`status` prints it once (`--lines N` of each terminal, 3 by default). `dashboard` serves the same as a page that
-updates itself, until ctrl-c. A running job's log there is read from Paneyard only while a page is open, a page gets
-only the lines it does not have yet, and it is dropped when the job leaves the Running list. It listens on 127.0.0.1 only, and its address carries a key made for that run: use
+`status` prints it once (`--lines N` of each job's latest steps, 3 by default). `dashboard` serves the same as a page that
+updates itself, until ctrl-c. It listens on 127.0.0.1 only, and its address carries a key made for that run: use
 the address the command prints.
+
+### The agent viewer (2.35)
+
+A session is shown by **one viewer**, plain browser JavaScript and CSS with no build and no dependency, kept in `bin/gembani` as one block
+between the marker comments `# ==== AGENT VIEW BEGIN ====` and `# ==== AGENT VIEW END ====`: `AgentView::VIEW_VERSION`, `AgentView::SCRIPT` and
+`AgentView::STYLE` (two heredocs, not indented, so their bytes in the file are the script and the style). The block is self-contained Ruby: a program
+that holds this file's text (for instance from a git object) cuts the lines between the markers, evals them alone and serves the same script
+and style; a test holds it to that, and to naming nothing of the dashboard (no route, key or global). The dashboard uses it, and a server's page can.
+
+The script defines one global. **`AgentView.mount(element, options)`** fills `element` and returns a `view`:
+
+| option | |
+| --- | --- |
+| `eventsUrl` (required) | a URL that answers Paneyard's `get_run` `events` shape for `from=<n>` (the viewer adds the query) |
+| `rawUrl` | a link to the raw transcript (new tab); none, no link |
+| `headers` | request headers for each read (default none) |
+| `interval` | ms between reads while active, visible and not ended (default 3000; 0: only when asked) |
+| `active` | reads at all (default true) |
+| `label` | a line under the head, for example where the session ran |
+| `fetch` | a function with `fetch`'s signature (default the page's) |
+
+`view.refresh()` reads now, `view.setActive(on)` starts or stops reading, `view.destroy()` stops for good and empties the element, `view.state()` says
+`{ status, next, events }` (`loading`, `empty`, `unavailable`, `error`, `running`, `ended`). A view that is not active, or on a hidden page, makes no request.
+
+It expects JSON `{ "schema": 1, "from": n, "next": m, "events": [...], "exited": bool, "source": string|null, "reason": string }`, each event
+`{ "seq", "at", "kind" }` with its kind's fields as Paneyard's `docs/session-events.md` gives them (`message`, `thinking`, `input`, `tool_call`
+`{id, name, input}`, `tool_result` `{id, ok, text, code}`, `status` `{state: launch|session|turn_end|exit ...}`, `note`, and `clipped` for a field Paneyard cut). It pages by
+`next` until a read has no events; `exited: true` ends it; `source: null` with a `reason` and no events says "Not available: <reason>"; a body
+with an `error` says it could not read. It shows the agent's messages as readable text in order, what the session was told apart from them, a run of
+consecutive tool calls and results as one folded line (`12 tool calls: read 5 files, ran 3 commands, ...`) that opens to each call (a short phrase, its input,
+its result paired by id, long results clipped with their size said), failed calls without opening, status events as thin markers with their times, and a link to the raw
+transcript. Everything is set as text, never as markup; it works with the keyboard (`details`/`summary` and buttons) and in a narrow column.
+
+On the dashboard a running or finished job's row opens the viewer in place. Its routes, each needing the key like `/data`: `/events?run=ID&from=N` answers
+Paneyard's events for a running **or lately finished** run as they are (one `get_run`, at most 500 events; the viewer pages), and `/raw?run=ID&from=N` its rendered transcript lines
+cleaned (`{from, next, lines, exited}`; `&format=text` as plain text, up to 20 pages, which is what the viewer's raw link opens). Events are asked for
+only by a viewer that is open on a visible page, and the server keeps nothing of them. The one thing kept per running job is its doing line, read from the
+latest events (`eventsFrom` -12) at most every 10 seconds (`GEMBANI_DASHBOARD_DETAIL_SECONDS`), one entry per running job, gone with it. With 12 running and 10 finished jobs the first poll is
+18 calls to Paneyard (the lists, the subscription and runners once, 12 for the jobs) and a later one 2, before 42 and 26 with the page's 12 open logs; an open viewer adds one call per page of 500 events.
+The transcript reads are Paneyard's `eventsFrom` and `transcriptFrom` (Paneyard at or after the commit `PANEYARD_COMMIT` names).
 
 To reach it through an SSH tunnel or over Tailscale, set (environment or `machine.env`; a flag wins):
 
@@ -856,6 +896,8 @@ With `GEMBANI_AGENT_BOXES` set in `machine.env`, `gembani work` runs each job's 
 standing machine: it keeps the clones, the `gh` login and the machine token, and does every fetch, push and PR write. It says so as a capability, `agent_boxes: { provider: "<name>" }` (the shape of
 `environments`), reported only while it works, and each job's event says where its agent ran: `environment: { name, provider, box, ready_seconds }`, as a check's event does (`environment_status` lists the
 agents' boxes with `for: "agent"`).
+
+The wrapper passes the CLI's stream through unchanged (a test holds it), so Paneyard on the standing machine reads the same session events as for an agent on the computer, and `status` and the dashboard name the box on the job's row (`in box <id>`, the viewer says it too).
 
 **Never on the machine.** A machine whose `machine.env` says `GEMBANI_AGENT_BOXES` never runs an agent on the computer. If its provider does not offer agent boxes, does not answer, the token is missing or
 the setting is wrong, the machine reports `jobs_unavailable` with the reason in words (so Lab places it no job and hands it none, a job for it waiting there until it can, and its Machines page says the words), `gembani work` and `gembani status` say it, and a job that
