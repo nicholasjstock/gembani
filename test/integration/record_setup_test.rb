@@ -78,7 +78,7 @@ class RecordSetupTest < Minitest::Test
     factory = YAML.safe_load(File.read(File.join(ROOT, "factory.yml")))
     flow = factory.fetch("workflows").fetch("record-setup")
     assert_equal [ { "agent" => "record-setup" } ], flow["then"]
-    assert_equal false, flow["make"]
+    refute flow.key?("make"), "record-setup makes nothing because its then has no make step; a make key is not written"
     assert_equal [ { "name" => "work", "type" => "work" } ], flow["inputs"]
     refute_includes flow.to_s, "combine"
     assert_operator flow["description"].length, :<=, 200
