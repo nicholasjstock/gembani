@@ -28,7 +28,7 @@ workflows:
   default:
     then:
     - test
-    - { command: docker_tests, level: pr }
+    - { command: docker_tests, once: true }
   # record-setup makes no change and queues no make job: it takes the code to record as one work input and its one
   # step is the record-setup agent on exactly that. Start it with start_run, workflow record-setup, inputs
   # { work: [ { branch: "main" } ] }. The agent runs script/record-setup and asks the operator for each sign-in;
@@ -45,8 +45,8 @@ workflows:
   # once merged, so it starts from main as it then is), combines them, tests, proposes and merges.
   dangerous-merge:
     description: "DANGEROUS, only on the operator's word: takes finished results, combines them, tests, proposes and merges on GitHub without asking."
-    then: [combine, test, { command: docker_tests, level: pr }, propose, merge]
+    then: [combine, test, { command: docker_tests, once: true }, propose, merge]
   # dangerous-make makes the change it is asked for, tests it, proposes and merges it without asking.
   dangerous-make:
     description: "DANGEROUS, only on the operator's word: makes the change, tests it, proposes and merges it on GitHub without asking."
-    then: [test, { command: docker_tests, level: pr }, propose, merge]
+    then: [test, { command: docker_tests, once: true }, propose, merge]
