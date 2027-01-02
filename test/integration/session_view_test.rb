@@ -277,13 +277,14 @@ class SessionViewTest < ClientTest
 
   # A Paneyard that takes its time over every get_run (the agent's look at each job it follows, and its read of a session).
   class SlowPaneyard < FakeMachinePaneyard
-    attr_accessor :delay, :events_delay
+    attr_accessor :delay, :events_delay, :at_look
 
     def initialize(root) = super(root, threaded: true)
 
     private
 
     def tool(name, arguments)
+      at_look&.call if name == "get_run" && !arguments.key?("eventsFrom")
       sleep delay.to_f if name == "get_run"
       sleep events_delay.to_f if name == "get_run" && arguments.key?("eventsFrom")
       super
@@ -311,6 +312,19 @@ class SessionViewTest < ClientTest
     assert_equal answered.uniq, answered
     reads = @paneyard.calls.count { |name, arguments| name == "get_run" && arguments.key?("eventsFrom") }
     assert_equal 13, reads, "one read of Paneyard per command"
+  end
+
+  test "the answer is held by the server before the turn looks at the jobs it follows: a person does not wait for those Paneyard calls" do
+    @paneyard.stop
+    @paneyard = SlowPaneyard.new(File.join(@sandbox, "slow"))
+    @last_agent = agent
+    start_job("job-a", driver: "codex")
+    held = []
+    @paneyard.at_look = -> { held << @server.events.any? { |event| event["kind"] == "command_result" && event["payload"]["key"] == "read-1" } }
+    @server.add_command("read-1", "read_session", { "launch" => "job-a", "from" => 0 })
+    @last_agent.turn
+    refute_empty held, "the turn looked at the job it follows"
+    assert_equal [ true ], held.uniq, "the answer had gone up before each look"
   end
 
   test "a command handed out again is answered as before with nothing read or sent again" do

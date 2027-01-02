@@ -10908,7 +10908,7 @@ AGENT_VIEW_STYLE
         # what ends what it waits for), says that it waits, and takes no new job or check: what is queued waits for the new version.
         asked = @server.claim(looked: (@repositories && @repositories.looked) || {}, disk: disk, host: host, environment_status: @environment_status.call, waits: waits)
         take_commands(asked.fetch("commands"))
-        flush if started_check?(asked.fetch("commands"))
+        flush if started_check?(asked.fetch("commands")) || read_session?(asked.fetch("commands"))
         report_budget(asked["budget_drivers"])
         sync_repositories(asked["repositories"])
         sweep_trials
@@ -11045,6 +11045,12 @@ AGENT_VIEW_STYLE
       # check or does other work keeps the order its cases say (wire/cases/stop_check, wire/cases/sequence).
       def started_check?(commands)
         commands.any? && commands.all? { |command| command["op"] == "run_check" }
+      end
+
+      # A claim with a read_session in it: its answer goes up at once, not after the look at every job this machine follows (each a
+      # Paneyard call or two, which may be slow), since a person is waiting for the page.
+      def read_session?(commands)
+        commands.any? { |command| command["op"] == "read_session" }
       end
 
       NEW_WORK = %w[queue_job run_check].freeze

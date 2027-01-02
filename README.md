@@ -663,7 +663,8 @@ events). A job's agent can still print what it can read: the person should not l
 operator delivered is forgotten when the process restarts, so a restart forgets to redact it (the shapes still apply).
 
 While a person is watching (a `read_session` was answered in the last 30 seconds) the agent calls in every 0.5 s instead of every 2 s, so the next page is held
-by the server in about half a second; idle, a first page takes up to the 2 s pause. A turn answers at most 6 reads, at the same time (a turn waits for the slowest, not for
+by the server in about half a second; idle, a first page takes up to the 2 s pause. The answer goes up as soon as it is made, before the turn's look at the jobs
+the machine follows, so a slow Paneyard call for another job does not hold it back. A turn answers at most 6 reads, at the same time (a turn waits for the slowest, not for
 each: Paneyard is asked with a 5 s wait), at most one per job; the rest are handed out again and answered the next turn.
 
 ### The agent viewer (2.35)
